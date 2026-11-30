@@ -66,6 +66,10 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-enabled notifications for tasks on a paired computer" />
         </service>
+        <service android:name=".PhoneKeepAliveService" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-authorized local Codex virtual display automation during its task" />
+        </service>
         <activity
             android:name=".ScannerActivity"
             android:exported="false"

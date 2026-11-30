@@ -324,6 +324,15 @@ internal class MainActivity : ComponentActivity() {
     private var snapshotRequestVersion = 0
     private val detachedThreads = DetachedThreadState()
     private val handler = Handler(Looper.getMainLooper())
+    private var phoneBackgroundUntil = 0L
+    private val checkPhoneBackground = object : Runnable {
+        override fun run() {
+            if (started) return
+            if (android.os.SystemClock.elapsedRealtime() < phoneBackgroundUntil && client?.keepLocalPhoneInBackground() == true) {
+                handler.postDelayed(this, 5_000)
+            } else disconnect()
+        }
+    }
     private val elapsedTicker = object : Runnable {
         override fun run() {
             if (running && startedAt > 0) {
@@ -387,6 +396,8 @@ internal class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        handler.removeCallbacks(checkPhoneBackground)
+        client?.localPhoneReturnedToForeground()
         TaskMonitor.stop(this)
         started = true
         appearance.start()
@@ -446,7 +457,10 @@ internal class MainActivity : ComponentActivity() {
         saveDraft()
         devicePopup?.dismiss()
         handler.removeCallbacks(snapshotTicker)
-        disconnect()
+        if (!isFinishing && !isChangingConfigurations && client?.keepLocalPhoneInBackground() == true) {
+            phoneBackgroundUntil = android.os.SystemClock.elapsedRealtime() + 30 * 60_000L
+            handler.postDelayed(checkPhoneBackground, 5_000)
+        } else disconnect()
         super.onStop()
     }
     override fun onDestroy() {
@@ -1293,6 +1307,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun disconnect() {
+        handler.removeCallbacks(checkPhoneBackground)
         generation++
         activePendingSendId.takeIf { it.isNotEmpty() }?.let {
             outbox.failed(it, outcomeUnknown = true)
@@ -3854,6 +3869,11 @@ internal class MainActivity : ComponentActivity() {
                     add(SettingsPage.Section("权限", actions = listOf(
                         SettingsPage.Action("工作区设置", ::showSettings) { "文件访问与审批策略" },
                     )))
+                    if (local) add(SettingsPage.Section("手机操作", actions = listOf(
+                        SettingsPage.Action("本机虚拟屏", ::showLocalPhoneControl) {
+                            if (LocalPhoneControl.enabled(this@MainActivity)) "已开启 · KernelSU" else "未开启"
+                        },
+                    )))
                     if (current != null) {
                         add(SettingsPage.Section("服务与模型", actions = buildList {
                             add(providers)
@@ -3980,6 +4000,30 @@ internal class MainActivity : ComponentActivity() {
             }
         }
         styledDialog(builder)
+    }
+
+    private fun showLocalPhoneControl() {
+        val enabled = LocalPhoneControl.enabled(this)
+        if (!enabled && !LocalPhoneControl.supported(this)) {
+            toast("手机操作需要主用户、Android 11+ ARM64 与本机运行扩展 1.0.6 或更新版本")
+            return
+        }
+        if (!enabled && (running || sending || threadList.activeIds.isNotEmpty())) {
+            toast("请等本机任务结束后再开启手机操作")
+            return
+        }
+        styledDialog(MiuixDialog.Builder(this)
+            .setTitle(if (enabled) "关闭本机虚拟屏？" else "开启本机虚拟屏？")
+            .setMessage(if (enabled) "关闭后会立即释放虚拟屏并重连本机 Codex，正在运行的本机任务会停止。"
+                else "只在 KernelSU 中给 CodexRM 主应用授权，不要给本机运行扩展授权。Codex 只操作独立虚拟屏，不访问物理屏幕或截图。虚拟屏上的文字和控件状态可能随对话发送给所选的模型服务，请勿打开有敏感内容的页面。任务进行中退到后台最多保活 30 分钟。开启后本机 Codex 会重连。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton(if (enabled) "关闭" else "开启") { _, _ ->
+                LocalPhoneControl.setEnabled(this, !enabled)
+                disconnect()
+                connect()
+                settingsPage?.refreshActionSummaries()
+                toast(if (enabled) "已关闭本机虚拟屏" else "已开启；请在 KernelSU 中授权给 CodexRM")
+            })
     }
 
     private fun confirmAgentUpdate() {

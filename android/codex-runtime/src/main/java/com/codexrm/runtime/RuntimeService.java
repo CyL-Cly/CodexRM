@@ -27,16 +27,19 @@ public final class RuntimeService extends Service {
     private final IBinder endpoint = new Binder() {
         @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
             if (code == INTERFACE_TRANSACTION) { reply.writeString(DESCRIPTOR); return true; }
-            if (code != FIRST_CALL_TRANSACTION) return super.onTransact(code, data, reply, flags);
+            if (code != FIRST_CALL_TRANSACTION && code != FIRST_CALL_TRANSACTION + 1) return super.onTransact(code, data, reply, flags);
             data.enforceInterface(DESCRIPTOR);
             // Recheck at the transaction boundary: a binder handle can be passed to another process.
             enforceCallingPermission("com.codexrm.runtime.BIND_LOCAL_CODEX", "Untrusted Codex runtime client");
             if (!Environment.isExternalStorageManager()) {
                 reply.writeNoException(); reply.writeInt(2); return true;
             }
+            PhoneBridge phone = null;
             try {
-                openSession(reply);
+                if (code == FIRST_CALL_TRANSACTION + 1) phone = readPhoneBridge(data);
+                openSession(reply, phone);
             } catch (IOException error) {
+                PhoneBridge.closeQuietly(phone);
                 Log.e("CodexRuntime", "Runtime startup failed", error);
                 reply.writeNoException(); reply.writeInt(3);
             }
@@ -66,7 +69,21 @@ public final class RuntimeService extends Service {
         if (session != null) { session.close(); session = null; }
     }
 
-    private synchronized void openSession(Parcel reply) throws IOException {
+    private static PhoneBridge readPhoneBridge(Parcel data) throws IOException {
+        ParcelFileDescriptor responses = ParcelFileDescriptor.CREATOR.createFromParcel(data);
+        ParcelFileDescriptor requests = null;
+        try {
+            requests = ParcelFileDescriptor.CREATOR.createFromParcel(data);
+            if (data.dataAvail() != 0) throw new IOException("Unexpected phone bridge arguments");
+            return new PhoneBridge(responses, requests);
+        } catch (IOException | RuntimeException error) {
+            PhoneBridge.closeQuietly(responses);
+            PhoneBridge.closeQuietly(requests);
+            throw error;
+        }
+    }
+
+    private synchronized void openSession(Parcel reply, PhoneBridge phone) throws IOException {
         stopSession();
         File bin = new File(getApplicationInfo().nativeLibraryDir);
         File codex = new File(bin, "libcodex_android.so");
@@ -88,6 +105,7 @@ public final class RuntimeService extends Service {
         env.put("LD_LIBRARY_PATH", bin.getAbsolutePath());
         env.put("PATH", "/system/bin:/system/xbin");
         env.put("SHELL", "/system/bin/sh");
+        if (phone != null) env.put("CODEXRM_PHONE_SOCKET", phone.name);
         File certificates = new File("/apex/com.android.conscrypt/cacerts");
         env.put("SSL_CERT_DIR", certificates.isDirectory() ? certificates.getPath() : "/system/etc/security/cacerts");
         Process proc = builder.start();
@@ -95,7 +113,7 @@ public final class RuntimeService extends Service {
         try {
             input = ParcelFileDescriptor.createPipe();
             output = ParcelFileDescriptor.createPipe();
-            Session next = new Session(proc, input[0], output[1]);
+            Session next = new Session(proc, input[0], output[1], phone);
             session = next;
             next.start();
             reply.writeNoException();
@@ -115,9 +133,13 @@ public final class RuntimeService extends Service {
     private static final class Session {
         private final Process process;
         private final ParcelFileDescriptor in, out;
+        private final PhoneBridge phone;
         private final AtomicBoolean closed = new AtomicBoolean();
-        Session(Process process, ParcelFileDescriptor in, ParcelFileDescriptor out) { this.process = process; this.in = in; this.out = out; }
+        Session(Process process, ParcelFileDescriptor in, ParcelFileDescriptor out, PhoneBridge phone) {
+            this.process = process; this.in = in; this.out = out; this.phone = phone;
+        }
         void start() {
+            if (phone != null) phone.start();
             new Thread(() -> copy(new ParcelFileDescriptor.AutoCloseInputStream(in), process.getOutputStream(), false), "codex-rpc-in").start();
             new Thread(() -> copy(process.getInputStream(), new ParcelFileDescriptor.AutoCloseOutputStream(out), true), "codex-rpc-out").start();
             // Never pipe provider stderr into logcat; it can contain request data.
@@ -136,6 +158,7 @@ public final class RuntimeService extends Service {
         }
         void close() {
             if (!closed.compareAndSet(false, true)) return;
+            PhoneBridge.closeQuietly(phone);
             closeQuietly(in); closeQuietly(out);
             // The Go bridge watches stdin EOF, closes Codex, then exits. Only force it as a last resort.
             new Thread(() -> {

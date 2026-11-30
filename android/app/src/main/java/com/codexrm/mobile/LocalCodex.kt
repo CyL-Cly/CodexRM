@@ -61,16 +61,20 @@ internal class LocalCodexConnection(
     private val streams = Any()
     private var bound = false
     private var foregroundStarted = false
+    private var phoneForegroundStarted = false
+    private var phoneInBackground = false
+    private val stopPhone: () -> Unit = { fail("已停止本机虚拟屏和本机 Codex 任务。") }
     private var read: InputStream? = null
     private var write: OutputStream? = null
     private var writer: Thread? = null
+    private var phone: PhoneControlSession? = null
     private val renewWhileWorking = needsLocalForegroundRenewal(Build.MANUFACTURER, Build.BRAND)
     private var foregroundRefreshedAt: Long? = null
     private var busy = false
     private val renewForeground = object : Runnable {
         override fun run() {
             if (!busy || closed.get()) return
-            if (!refreshForeground()) return
+            if (!refreshForeground() && !phoneInBackground) return
             main.postDelayed(this, LOCAL_FOREGROUND_RENEW_MS)
         }
     }
@@ -84,6 +88,9 @@ internal class LocalCodexConnection(
         }
         foregroundStarted = refreshForeground()
         if (!foregroundStarted) { fail("Android 未允许启动本机运行扩展。"); return }
+        if (LocalPhoneControl.enabled(context) && LocalPhoneControl.supported(context)) {
+            phoneForegroundStarted = PhoneKeepAliveService.start(context, stopPhone)
+        }
         // Bind through the visible Activity so the extension shares its foreground importance.
         val flags = Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT or Context.BIND_ADJUST_WITH_ACTIVITY
         bound = runCatching { context.bindService(LocalCodex.serviceIntent(), this, flags) }.getOrDefault(false)
@@ -98,9 +105,24 @@ internal class LocalCodexConnection(
                 val reply = Parcel.obtain()
                 try {
                     data.writeInterfaceToken(LocalCodex.DESCRIPTOR)
-                    if (!binder.transact(IBinder.FIRST_CALL_TRANSACTION, data, reply, 0)) throw IOException()
-                    reply.readException()
-                    when (reply.readInt()) {
+                    val controller = synchronized(streams) {
+                        if (closed.get()) return@Thread
+                        if (LocalPhoneControl.enabled(context) && LocalPhoneControl.supported(context)) {
+                            PhoneControlSession(context.applicationContext).also { phone = it }
+                        } else null
+                    }
+                    val transaction = IBinder.FIRST_CALL_TRANSACTION + if (controller != null) 1 else 0
+                    val result = try {
+                        controller?.writeDescriptors(data)
+                        if (!binder.transact(transaction, data, reply, 0)) throw IOException()
+                        reply.readException()
+                        reply.readInt()
+                    } catch (failure: Exception) {
+                        controller?.finishHandoff(false)
+                        throw failure
+                    }
+                    controller?.finishHandoff(result == 0)
+                    when (result) {
                         0 -> {
                             val input = ParcelFileDescriptor.AutoCloseInputStream(ParcelFileDescriptor.CREATOR.createFromParcel(reply))
                             val output = try {
@@ -157,13 +179,24 @@ internal class LocalCodexConnection(
     }
 
     fun setBusy(value: Boolean) {
-        if (!renewWhileWorking || closed.get() || busy == value) return
+        if (closed.get() || busy == value) return
         busy = value
-        main.removeCallbacks(renewForeground)
-        if (busy) main.postDelayed(renewForeground, LOCAL_FOREGROUND_RENEW_MS)
+        if (renewWhileWorking) {
+            main.removeCallbacks(renewForeground)
+            if (busy) main.postDelayed(renewForeground, LOCAL_FOREGROUND_RENEW_MS)
+        }
     }
 
-    fun send(frame: String): Boolean = !closed.get() && (!renewWhileWorking || refreshForeground()) &&
+    fun keepPhoneInBackground(): Boolean = synchronized(streams) {
+        if (!phoneForegroundStarted || closed.get() || !busy) return@synchronized false
+        if (phone?.keepAwake() != true) return@synchronized false
+        phoneInBackground = true
+        true
+    }
+
+    fun phoneReturnedToForeground() { phoneInBackground = false }
+
+    fun send(frame: String): Boolean = !closed.get() && (!renewWhileWorking || refreshForeground() || phoneInBackground) &&
         queue.offer((frame + "\n").toByteArray(Charsets.UTF_8))
     private fun fail(message: String, permission: Boolean = false) {
         main.post {
@@ -183,8 +216,10 @@ internal class LocalCodexConnection(
         main.removeCallbacks(renewForeground)
         if (bound) { runCatching { context.unbindService(this) }; bound = false }
         if (foregroundStarted) { runCatching { context.stopService(LocalCodex.serviceIntent()) }; foregroundStarted = false }
+        if (phoneForegroundStarted) { PhoneKeepAliveService.stop(context, stopPhone); phoneForegroundStarted = false }
         synchronized(streams) {
             writer?.interrupt()
+            phone?.close(); phone = null
             runCatching { write?.close() }
             runCatching { read?.close() }
             read = null; write = null; writer = null
