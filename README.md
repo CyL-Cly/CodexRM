@@ -58,6 +58,10 @@ adb shell am instrument -w -r -e visualizationCheck true com.codexrm.mobile.imag
 
 维护者用 `build/scripts/release-android-codex-runtime.ps1` 单独构建、签名和发布扩展。扩展与主 APK 必须使用相同签名；更新扩展时递增它自己的版本号，经 Cloudreve 匿名下载校验后再更新 `android/app/src/main/assets/android-codex-runtime.json`。主包只包含这份含 SHA-256 的下载清单。
 
+## 产品官网
+
+静态官网位于 `site/`，不替换中继的 Web 工作区。参见[本地预览、部署和下载链接维护](docs/website.md)。
+
 ## 界面预览
 
 ### Android 配对、传输与设置
