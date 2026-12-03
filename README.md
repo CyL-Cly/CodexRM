@@ -80,7 +80,9 @@ adb shell am instrument -w -r -e visualizationCheck true com.codexrm.mobile.imag
 
 <img src="docs/screenshots/agent-settings.png" alt="Windows 连接器设置仪表盘：中继连接与已授权设备" width="900">
 
-**Linux**：除基本设置外，侧栏还有 QQ OneBot 11 和微信机器人管理入口。详情见 [Linux Agent 专有功能](#linux-agent-专有功能)。
+**Windows / Linux**：可在 Agent 设置连接 [QQ 官方机器人](#qq-官方机器人windows--linux)。
+
+**Linux**：此外，侧栏还有 QQ OneBot 11 和微信机器人管理入口。详情见 [Linux Agent 专有功能](#linux-agent-专有功能)。
 
 <img src="docs/screenshots/agent-settings-linux.png" alt="Linux 连接器设置仪表盘：中继连接、已授权设备、微信机器人与 OneBot 11" width="900">
 
@@ -141,9 +143,17 @@ Linux 主机运行 `uname -m`，`x86_64` 对应 `amd64`，`aarch64` 对应 `arm6
 
 在 Windows 系统托盘右键点击 **文件传输助手**，可以直接进入 Agent 设置里的文件传输页；也可从设置左侧进入。这里会列出当前服务器的待发送文件与最近接收记录。取消发送只清除传输缓存，不删除电脑原文件，也不能撤回已完整送达的文件。点击已接收的文件名会打开下载文件夹中的原文件。此页仅可在 Windows Agent 本机打开。电脑和 Android 端均支持新版文件流时，下载使用独立的 P2P 二进制流；与旧版本搭配时仍可按原方式下载。
 
+## QQ 官方机器人（Windows / Linux）
+
+1. 打开 Agent 设置 → **QQ 机器人 → QQ 官方机器人**，点击 **生成绑定二维码**。
+2. 用手机 QQ 扫码，在腾讯官方页面创建新机器人或选择已有机器人，再确认绑定。也可以先在 [QQ 开放平台](https://q.qq.com/) 创建。
+3. Agent 显示 **已连接** 后，在手机 QQ 中私聊机器人，发 `/help` 查看命令；直接发文字即可开启 Codex 对话。
+
+目前仅允许扫码账号进行文字私聊，使用 Codex 仅文本模式，不开放工作区工具。机器人凭据仅保存在该 Agent 上；解除本机绑定不删除腾讯平台上的机器人。此功能不需要 NapCat 或 OneBot，不替换 Linux 原有 OneBot 11 集成。
+
 ## Linux Agent 专有功能
 
-以下是 **Linux 电脑端 Agent** 的功能，不是 Android 端功能，也不是手机配对的前提。Windows 和 Linux Agent 都支持用 Android 操作本机 Codex；Windows Agent 不提供下列两种机器人集成。
+以下是 **Linux 电脑端 Agent** 的功能，不是 Android 端功能，也不是手机配对的前提。Windows 和 Linux Agent 都支持用 Android 操作本机 Codex；下列 OneBot 11 和微信集成仅 Linux 提供。
 
 | 功能 | 适用范围 |
 | --- | --- |
@@ -234,7 +244,7 @@ Agent 从供应商的 `/models` 接口获取模型。可以手动添加模型，
 | 仓库 | 职责 |
 | --- | --- |
 | **CodexRM（本仓库）** | Android App、本机运行时扩展、Android Go/JNI 桥接、集成打包；**唯一的 GitHub Releases 仓库** |
-| [CodexRM-Agent](https://github.com/CyL-Cly/CodexRM-Agent) | Windows/Linux Agent、本机设置、安装、Linux 机器人及 Agent/Server 互操作测试 |
+| [CodexRM-Agent](https://github.com/CyL-Cly/CodexRM-Agent) | Windows/Linux Agent、本机设置、安装、QQ / 微信机器人及 Agent/Server 互操作测试 |
 | [CodexRM-Server](https://github.com/CyL-Cly/CodexRM-Server) | Relay Server、Web/PWA、Server 更新器、STUN、部署文件和共用 Go 协议/传输库 |
 
 旧提交、GitHub Releases 和下载地址都保留。两个组件仓库只跑测试，不发布 Release；Android APK 仍走已有的更新源，不上传到 GitHub Releases。
