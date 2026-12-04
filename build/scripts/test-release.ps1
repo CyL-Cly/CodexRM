@@ -7,6 +7,8 @@ $scriptDir = Join-Path $testRoot 'build\scripts'
 [void][IO.Directory]::CreateDirectory((Join-Path $testRoot 'agent-module\internal\release'))
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'release.ps1') -Destination (Join-Path $scriptDir 'release.ps1')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'client-install.ps1') -Destination (Join-Path $scriptDir 'client-install.ps1')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'release-update-flags.ps1') -Destination (Join-Path $scriptDir 'release-update-flags.ps1')
+. (Join-Path $scriptDir 'release-update-flags.ps1')
 @'
 function Get-CodexRMComponentDir([string]$Component) {
     if ($Component -cne 'Agent') { throw "Unexpected source component: $Component" }
@@ -16,6 +18,7 @@ function Invoke-CodexRMGo { go @args }
 '@ | Set-Content -LiteralPath (Join-Path $scriptDir 'component-sources.ps1') -Encoding UTF8
 $logPath = Join-Path $testRoot 'events.log'
 $previousLog = $env:CODEXRM_RELEASE_TEST_LOG
+$previousUpdateOrigin = $env:CODEXRM_RELEASE_UPDATE_BASE
 $previousFixtureAgent = $env:CODEXRM_RELEASE_FIXTURE_AGENT
 $previousFixtureCode = $env:CODEXRM_RELEASE_FIXTURE_CODE_OVERRIDE
 $previousFixtureName = $env:CODEXRM_RELEASE_FIXTURE_NAME_OVERRIDE
@@ -68,7 +71,8 @@ param($Manifest,$RM,[switch]$ValidateOnly)
 Add-Content -LiteralPath $env:CODEXRM_RELEASE_TEST_LOG -Value ('manifest:' + $ValidateOnly) -Encoding UTF8
 '@ | Set-Content -LiteralPath (Join-Path $scriptDir 'publish-manifest.ps1') -Encoding UTF8
 @'
-param([switch]$Linux,[string]$Target)
+param([switch]$Linux,[string]$Target,[string]$UpdateOrigin)
+if ($Target -eq 'Agent' -and $UpdateOrigin -cne 'https://rm.example') { throw 'Agent did not receive the configured build origin.' }
 Add-Content -LiteralPath $env:CODEXRM_RELEASE_TEST_LOG -Value ('build:' + $Linux + ':' + $Target) -Encoding UTF8
 if ($Linux) {
     $path = Join-Path (Split-Path -Parent $PSScriptRoot) 'bin\codexrm-server-linux-amd64'
@@ -77,7 +81,8 @@ if ($Linux) {
 }
 '@ | Set-Content -LiteralPath (Join-Path $scriptDir 'build.ps1') -Encoding UTF8
 @'
-param($OutputPath,$Server,$ReleaseNotes)
+param($OutputPath,$Server,$ReleaseNotes,[string]$UpdateOrigin)
+if ($Server -and $UpdateOrigin -cne 'https://rm.example') { throw 'Packaging did not receive the configured build origin.' }
 Add-Content -LiteralPath $env:CODEXRM_RELEASE_TEST_LOG -Value 'package' -Encoding UTF8
 $match = [regex]::Match($OutputPath, '-v(\d+\.\d+\.\d+)-(\d+)\.zip$')
 if (-not $match.Success) { throw 'Fixture package filename has no release version.' }
@@ -91,7 +96,7 @@ $stage = Join-Path $testRoot 'package-stage\CodexRM\bin'
 $agent = Join-Path $stage 'codexrm-agent.exe'
 Copy-Item -LiteralPath $env:CODEXRM_RELEASE_FIXTURE_AGENT -Destination $agent -Force
 $version = @{versionCode=$binaryCode;versionName=$binaryName} | ConvertTo-Json -Compress
-[IO.File]::AppendAllText($agent, "`nCODEXRM_FIXTURE_VERSION:" + $version, (New-Object Text.UTF8Encoding $false))
+[IO.File]::AppendAllText($agent, "`n$UpdateOrigin/`nCODEXRM_FIXTURE_VERSION:" + $version, (New-Object Text.UTF8Encoding $false))
 [void][IO.Directory]::CreateDirectory((Split-Path -Parent $OutputPath))
 Compress-Archive -LiteralPath (Split-Path -Parent $stage) -DestinationPath $OutputPath -Force
 $manifest = @{versionCode=$code;versionName=$name;downloadUrl='updates/fixture.zip';fileSize=(Get-Item -LiteralPath $OutputPath).Length;sha256=(Get-FileHash -LiteralPath $OutputPath -Algorithm SHA256).Hash.ToLowerInvariant()}
@@ -119,7 +124,7 @@ if ($ValidateOnly -and (Test-Path -LiteralPath (Join-Path $fixtureRoot 'local-pr
 '@ | Set-Content -LiteralPath (Join-Path $scriptDir 'update-local-client.ps1') -Encoding UTF8
 $config = Join-Path $testRoot 'publish.config.json'
 @'
-{"cloudreve":{"base":"https://cloud.example","email":"test@example.com"},"rm":{"server":"https://rm.example","sshTarget":"test-rm","updateDir":"/opt/codexrm/data/updates","installDir":"/opt/codexrm","service":"codexrm"}}
+{"cloudreve":{"base":"https://cloud.example","email":"test@example.com"},"rm":{"server":"https://rm.example/","sshTarget":"test-rm","updateDir":"/opt/codexrm/data/updates","installDir":"/opt/codexrm","service":"codexrm"}}
 '@ | Set-Content -LiteralPath $config -Encoding UTF8
 $versionPath = Join-Path $testRoot 'agent-module\internal\release\release.go'
 $releaseScript = Join-Path $scriptDir 'release.ps1'
@@ -134,6 +139,20 @@ const VersionName = "$Name"
 function Get-ReleaseEvents { return @(Get-Content -LiteralPath $logPath -Encoding UTF8) }
 function Assert-Release([bool]$Condition,[string]$Message) { if (-not $Condition) { throw $Message } }
 try {
+    $env:CODEXRM_RELEASE_UPDATE_BASE = $null
+    $rejected = $false
+    try { Resolve-DesktopUpdateOrigin } catch { $rejected = $true }
+    Assert-Release $rejected 'A desktop build accepted a missing update origin.'
+    $desktopConfigPath = Join-Path (Split-Path -Parent $scriptDir) 'publish.config.json'
+    Copy-Item -LiteralPath $config -Destination $desktopConfigPath
+    Assert-Release ((Resolve-DesktopUpdateOrigin) -ceq 'https://rm.example') 'A local desktop build did not read rm.server.'
+    $env:CODEXRM_RELEASE_UPDATE_BASE = 'https://override.example/'
+    Assert-Release ((Resolve-DesktopUpdateOrigin) -ceq 'https://override.example') 'A CI build did not prefer its explicit environment.'
+    $rejected = $false
+    try { Resolve-DesktopUpdateOrigin 'https://rm.example/subpath' } catch { $rejected = $true }
+    Assert-Release $rejected 'A desktop build accepted an origin containing a path.'
+    Write-Host 'PASS: Desktop update origins are required, validated and read from local configuration or the build environment.'
+
     Set-ReleaseVersion 10 '1.2.3'
     & $releaseScript -Config $config -ReleaseNotes 'fixture release'
     $events = Get-ReleaseEvents
@@ -189,9 +208,19 @@ try {
     }
     Write-Host 'PASS: Publish-only rejects dist update.json versionCode/versionName mismatches before upload.'
 
+    foreach ($wrongOrigin in @('', 'https://rm.example.other', 'https://rm.example:8443')) {
+        & (Join-Path $scriptDir 'package-client.ps1') -OutputPath $archive -UpdateOrigin $wrongOrigin
+        Clear-Content -LiteralPath $logPath
+        $rejected = $false
+        try { & $releaseScript -Config $config -PublishOnly } catch { $rejected = $_.Exception.Message -like '*update origin is missing*' }
+        Assert-Release $rejected 'Publish-only accepted an absent or wrong desktop update origin.'
+        Assert-Release (-not @(Get-ReleaseEvents | Where-Object { $_ -eq 'publisher' }).Count) 'A desktop update origin mismatch reached upload.'
+    }
+    Write-Host 'PASS: Publish-only rejects Windows packages with no origin or a different host or port.'
+
     $env:CODEXRM_RELEASE_FIXTURE_CODE_OVERRIDE = '19'
     $env:CODEXRM_RELEASE_FIXTURE_NAME_OVERRIDE = '1.9.9'
-    & (Join-Path $scriptDir 'package-client.ps1') -OutputPath $archive
+    & (Join-Path $scriptDir 'package-client.ps1') -OutputPath $archive -UpdateOrigin 'https://rm.example'
     $env:CODEXRM_RELEASE_FIXTURE_CODE_OVERRIDE = $null
     $env:CODEXRM_RELEASE_FIXTURE_NAME_OVERRIDE = $null
     Clear-Content -LiteralPath $logPath
@@ -199,7 +228,7 @@ try {
     try { & $releaseScript -Config $config -PublishOnly } catch { $rejected = $true }
     Assert-Release $rejected 'Publish-only accepted a ZIP client version mismatch.'
     Assert-Release (-not @(Get-ReleaseEvents | Where-Object { $_ -eq 'publisher' }).Count) 'A ZIP client version mismatch reached upload.'
-    & (Join-Path $scriptDir 'package-client.ps1') -OutputPath $archive
+    & (Join-Path $scriptDir 'package-client.ps1') -OutputPath $archive -UpdateOrigin 'https://rm.example'
     Write-Host 'PASS: Publish-only executes and rejects a stale ZIP client before upload.'
 
     Clear-Content -LiteralPath $logPath
@@ -215,6 +244,7 @@ try {
     Write-Host 'PASS: Local preflight failures stop before version changes, builds, uploads, or publication.'
 } finally {
     $env:CODEXRM_RELEASE_TEST_LOG = $previousLog
+    $env:CODEXRM_RELEASE_UPDATE_BASE = $previousUpdateOrigin
     $env:CODEXRM_RELEASE_FIXTURE_AGENT = $previousFixtureAgent
     $env:CODEXRM_RELEASE_FIXTURE_CODE_OVERRIDE = $previousFixtureCode
     $env:CODEXRM_RELEASE_FIXTURE_NAME_OVERRIDE = $previousFixtureName

@@ -39,6 +39,7 @@ an origin. An update origin is mandatory for every APK.
 '@
     return
 }
+. (Join-Path $PSScriptRoot 'release-update-flags.ps1')
 if ($BuildOnly -and $PublishOnly) { throw '-BuildOnly and -PublishOnly cannot be combined.' }
 $buildRoot = Split-Path -Parent $PSScriptRoot
 $projectRoot = Split-Path -Parent $buildRoot
@@ -49,16 +50,6 @@ if (-not $Config) { $Config = Join-Path $buildRoot 'publish.config.json' }
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $buildRoot 'dist' }
 $Config = [IO.Path]::GetFullPath($Config)
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
-
-function Resolve-AndroidUpdateOrigin([string]$Value) {
-    $origin = $Value.Trim().TrimEnd('/')
-    $uri = $null
-    if ($origin -cnotmatch '^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$' -or
-        -not [Uri]::TryCreate($origin, [UriKind]::Absolute, [ref]$uri) -or $uri.Port -eq 0) {
-        throw 'The Android Release update source must be an HTTPS origin without credentials or a path.'
-    }
-    return $origin
-}
 
 function Assert-AndroidPackage($Apk, $Manifest, [long]$Code, [string]$Name, [string]$UpdateOrigin) {
     if (-not (Test-Path -LiteralPath $Apk -PathType Leaf) -or -not (Test-Path -LiteralPath $Manifest -PathType Leaf)) {
@@ -96,7 +87,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($rawUpdateOrigin)) {
         throw 'No Android update origin configured. Set rm.server in the local publish config (or CODEXRM_RELEASE_UPDATE_BASE for BuildOnly). No APK was built or uploaded.'
     }
-    $updateOrigin = Resolve-AndroidUpdateOrigin $rawUpdateOrigin
+    $updateOrigin = ConvertTo-ReleaseUpdateOrigin $rawUpdateOrigin
     if (-not $BuildOnly) {
         if (-not $publishConfig.cloudreve.base -or -not $publishConfig.cloudreve.email -or
             (-not $publishConfig.cloudreve.password -and -not $env:CLOUDREVE_PASSWORD)) {

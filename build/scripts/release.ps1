@@ -11,6 +11,7 @@ if ($LocalInstallDir -and -not $TestLocalUpdate) { throw '-LocalInstallDir requi
 $buildRoot = Split-Path -Parent $PSScriptRoot
 $projectRoot = Split-Path -Parent $buildRoot
 . (Join-Path $PSScriptRoot 'component-sources.ps1')
+. (Join-Path $PSScriptRoot 'release-update-flags.ps1')
 if (-not $Config) { $Config = Join-Path $buildRoot 'publish.config.json' }
 $Config = [IO.Path]::GetFullPath($Config)
 if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) {
@@ -18,6 +19,7 @@ if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) {
 }
 $publishConfig = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json
 if (-not $publishConfig.rm) { throw 'Configure rm.server, rm.sshTarget and rm.updateDir in build/publish.config.json.' }
+$updateOrigin = ConvertTo-ReleaseUpdateOrigin ([string]$publishConfig.rm.server)
 & (Join-Path $PSScriptRoot 'publish-manifest.ps1') -RM $publishConfig.rm -ValidateOnly
 if ($DeployServer) {
     & (Join-Path $PSScriptRoot 'deploy-server.ps1') -RM $publishConfig.rm -ValidateOnly
@@ -52,6 +54,7 @@ function Assert-ReleasePackage([string]$Archive, [string]$Manifest, [long]$Code,
         } finally { $input.Dispose() }
         $zip.Dispose()
         $zip = $null
+        Assert-ReleaseOriginEmbedded $binary $updateOrigin
         . (Join-Path $PSScriptRoot 'client-install.ps1')
         $binaryVersion = Get-CodexRMBinaryVersion $binary
         if ([long]$binaryVersion.versionCode -ne $Code -or [string]$binaryVersion.versionName -cne $Name) {
@@ -83,9 +86,9 @@ try {
     Write-Host "Releasing CodexRM $name (code $code)"
     $serverBinary = Join-Path $buildRoot 'bin\codexrm-server-linux-amd64'
     if (-not $PublishOnly) {
-        & (Join-Path $PSScriptRoot 'build.ps1') -Target Agent
+        & (Join-Path $PSScriptRoot 'build.ps1') -Target Agent -UpdateOrigin $updateOrigin
         if ($DeployServer) { & (Join-Path $PSScriptRoot 'build.ps1') -Linux -Target Server }
-        & (Join-Path $PSScriptRoot 'package-client.ps1') -OutputPath $archive -Server $publishConfig.rm.server -ReleaseNotes $ReleaseNotes
+        & (Join-Path $PSScriptRoot 'package-client.ps1') -OutputPath $archive -Server $publishConfig.rm.server -ReleaseNotes $ReleaseNotes -UpdateOrigin $updateOrigin
     } else {
         if (-not (Test-Path -LiteralPath $archive -PathType Leaf) -or -not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
             throw 'No built package/update.json for this version. Run build/release.cmd first.'
@@ -96,7 +99,7 @@ try {
     if ($DeployServer -and -not (Test-Path -LiteralPath $serverBinary -PathType Leaf)) {
         throw 'No built Linux Server binary. Run with -DeployServer without -PublishOnly first.'
     }
-    $updateSource = ([string]$publishConfig.rm.server).TrimEnd('/') + '/update.json'
+    $updateSource = $updateOrigin + '/update.json'
     & $publisher -config $Config -package $archive -manifest $manifest
     if ($LASTEXITCODE) { throw 'Cloudreve publication failed.' }
     & (Join-Path $PSScriptRoot 'publish-manifest.ps1') -Manifest $manifest -RM $publishConfig.rm

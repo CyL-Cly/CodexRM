@@ -4,12 +4,18 @@
     [string]$DownloadUrl,
     [string]$ReleaseNotes = '',
     [switch]$UpdateOnly,
-    [switch]$IncludeEnrollmentKey
+    [switch]$IncludeEnrollmentKey,
+    [string]$UpdateOrigin
 )
 $ErrorActionPreference = 'Stop'
 if ($IncludeEnrollmentKey) { throw 'Private connection packages are retired. Configure the server and key in the agent settings page.' }
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'client-install.ps1')
+. (Join-Path $PSScriptRoot 'release-update-flags.ps1')
+$UpdateOrigin = Resolve-DesktopUpdateOrigin $UpdateOrigin
+$agentPath = Join-Path $root 'bin\codexrm-agent.exe'
+if (-not (Test-Path -LiteralPath $agentPath -PathType Leaf)) { throw 'Build the Windows Agent before packaging.' }
+Assert-ReleaseOriginEmbedded $agentPath $UpdateOrigin
 if (-not $OutputPath) {
     $fileName = if ($IncludeEnrollmentKey) { 'CodexRM-windows-amd64-private.zip' } else { 'CodexRM-windows-amd64.zip' }
     $OutputPath = Join-Path $root ('dist\' + $fileName)
@@ -18,7 +24,7 @@ $OutputPath = [IO.Path]::GetFullPath($OutputPath)
 $stage = Join-Path $root ('.work\client-package-' + [Guid]::NewGuid().ToString('N') + '\CodexRM')
 $files = @('bin\codexrm-agent.exe')
 if (-not $UpdateOnly) {
-    & (Join-Path $PSScriptRoot 'package-setup.ps1')
+    & (Join-Path $PSScriptRoot 'package-setup.ps1') -UpdateOrigin $UpdateOrigin
     $files += 'dist\CodexRM-Setup.exe'
 }
 foreach ($relativePath in $files) {

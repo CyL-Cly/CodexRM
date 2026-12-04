@@ -393,7 +393,7 @@ CODEXRM_SERVER_UPDATE_TZ=Asia/Singapore
 - 官方安装包使用构建时配置的更新源。管理员可在 `/etc/codexrm/server-update.env` 设置 `CODEXRM_SERVER_UPDATE_URL` 覆盖它，或设为空值停用。未配置任何来源时，定时器不访问网络。清单和下载都要求 HTTPS，安装前核对大小与 SHA-256。只信任管理员控制的更新源；不要把 Server 清单交给中继账户或其他非发布人员写入。
 - 更新会一起替换 Server 程序和 Web 前端并重启中继，现有 WebSocket 会短暂断开。新版本启动失败或健康接口版本不匹配时，会尝试恢复旧程序和页面。更新器不替换 `server.env`、`data/` 或 systemd 中继配置；升级前仍建议备份。查看更新日志：`sudo journalctl -u codexrm-server-update.service -n 50 --no-pager`。
 
-**构建时配置默认更新源**：正式打包前设置 `CODEXRM_RELEASE_UPDATE_BASE`，值为 HTTPS 站点 origin，不带路径、查询参数或凭据。GitHub Actions 从同名 Secret 获取该地址，不把它写入源码。包内的地址可以被下载者提取，不要在 URL 中放入凭据。
+**构建时配置默认更新源**：Windows/Linux Agent 和 Android APK 必须注入更新源。本机可在不提交的 `build/publish.config.json` 中配置 `rm.server`；桌面端普通编译也支持 `CODEXRM_RELEASE_UPDATE_BASE`（优先于本地配置），Android 直接运行 Gradle 打包时须设置该变量。正式发布脚本以本次发布配置的 `rm.server` 为准。GitHub Actions（包括仅构建安装包）从同名 Secret 读取地址。地址须为 HTTPS origin，不带路径、查询参数或凭据；不写入源码，但可从生成的安装包中提取。Server 更新器也支持通过该变量注入默认更新源。
 
 **发布 Server 更新（Windows 构建机）**：首次用 `build\release-server.cmd nopause` 构建。后续发布前在 Server 仓库修改 `release/server.go` 的 `ServerVersionName` 并递增 `ServerVersionCode`，推送后更新主仓库的 Server 依赖。不要重复使用已发布的版本号。输出在 `build/dist/`，其中 `.tar.gz` 是手动安装包，`.zip` 是自动更新包，`server-update.json` 是清单。使用 `build\release-server.cmd nopause -Publish` 构建并通过现有的 Cloudreve/RM 配置发布，失败可用 `-PublishOnly` 重试原包。首发前须先手动安装支持该接口的 Server。发布更新清单不会立即重启中继。
 

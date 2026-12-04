@@ -7,11 +7,11 @@ param(
     [string]$TimestampUrl,
     [string]$UpdateBaseUrl,
     [string]$WindowsSdkBin,
-    [switch]$NoStartup
+    [switch]$NoStartup,
+    [string]$UpdateOrigin
 )
 $ErrorActionPreference = 'Stop'
 $buildRoot = Split-Path -Parent $PSScriptRoot
-$projectRoot = Split-Path -Parent $buildRoot
 
 . (Join-Path $PSScriptRoot 'component-sources.ps1')
 
@@ -72,22 +72,7 @@ $workRoot = Join-Path $buildRoot ('.work\msix-' + [Guid]::NewGuid().ToString('N'
 $stage = Join-Path $workRoot 'package'
 [void][IO.Directory]::CreateDirectory((Join-Path $stage 'bin'))
 [void][IO.Directory]::CreateDirectory((Join-Path $stage 'Assets'))
-$oldOS = $env:GOOS
-$oldArch = $env:GOARCH
-$oldCGO = $env:CGO_ENABLED
-Push-Location $projectRoot
-try {
-    $env:GOOS = 'windows'
-    $env:GOARCH = 'amd64'
-    $env:CGO_ENABLED = '0'
-    Invoke-CodexRMGo build -mod=readonly -trimpath -ldflags '-s -w -H=windowsgui' -o (Join-Path $stage 'bin\codexrm-agent.exe') ($script:CodexRMComponentModules.Agent + '/cmd/codexrm-agent')
-    if ($LASTEXITCODE) { throw 'MSIX Agent build failed.' }
-} finally {
-    $env:GOOS = $oldOS
-    $env:GOARCH = $oldArch
-    $env:CGO_ENABLED = $oldCGO
-    Pop-Location
-}
+& (Join-Path $PSScriptRoot 'build.ps1') -Target Agent -OutputDirectory (Join-Path $stage 'bin') -UpdateOrigin $UpdateOrigin
 
 Add-Type -AssemblyName System.Drawing
 $icon = [Drawing.Image]::FromFile((Join-Path (Get-CodexRMComponentDir Server) 'web/icons/icon-192.png'))
