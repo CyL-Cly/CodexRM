@@ -40,8 +40,10 @@ try {
     $archive = Join-Path $dist ("$base.zip")
     $installer = if ($InstallerOutput) { $InstallerOutput } else { Join-Path $dist ("$base.tar.gz") }
 
+    $updateOrigin = $env:CODEXRM_RELEASE_UPDATE_BASE
     if ($Publish -or $PublishOnly) {
         $cfg = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json
+        $updateOrigin = ConvertTo-ReleaseUpdateOrigin ([string]$cfg.rm.server)
         & $manifestScript -RM $cfg.rm -Name 'server-update.json' -ValidateOnly
     }
     if (-not $PublishOnly) {
@@ -55,11 +57,13 @@ try {
             $env:GOOS = 'linux'; $env:GOARCH = 'amd64'; $env:CGO_ENABLED = '0'
             foreach ($target in @('codexrm-server', 'codexrm-server-updater')) {
                 $ldflags = '-s -w'
-                if ($target -eq 'codexrm-server-updater') { $ldflags += (Get-ReleaseUpdateLinkerFlags) }
+                if ($target -eq 'codexrm-server-updater') { $ldflags += (Get-ReleaseUpdateLinkerFlags $updateOrigin) }
                 $binary = Join-Path $bundle $target
                 Invoke-CodexRMGo build -mod=readonly -trimpath -ldflags $ldflags -o $binary "$($script:CodexRMComponentModules.Server)/cmd/$target"
                 if ($LASTEXITCODE) { throw "$target build failed." }
-                if ($target -eq 'codexrm-server-updater') { Assert-ReleaseOriginEmbedded $binary }
+                if ($target -eq 'codexrm-server-updater' -and -not [string]::IsNullOrWhiteSpace($updateOrigin)) {
+                    Assert-ReleaseOriginEmbedded $binary $updateOrigin
+                }
             }
         } finally {
             $env:GOOS = $previousOS; $env:GOARCH = $previousArch; $env:CGO_ENABLED = $previousCGO
