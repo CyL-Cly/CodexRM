@@ -204,6 +204,8 @@ internal class MainActivity : ComponentActivity() {
     private lateinit var attachmentRows: LinearLayout
     private lateinit var attachmentStatus: TextView
     private lateinit var sendHint: TextView
+    private lateinit var closeCodexDesktopButton: View
+    private var closingCodexDesktop = false
     private lateinit var stopButton: FrameLayout
     private lateinit var workspaceButton: LinearLayout
     private lateinit var workspaceFilesButton: View
@@ -1030,6 +1032,10 @@ internal class MainActivity : ComponentActivity() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         composerCard.addView(sendHint, matchWidth())
+        closeCodexDesktopButton = Ui.button(this, "关闭桌面 Codex") { confirmCodexDesktopClose() }.apply {
+            visibility = View.GONE
+        }
+        composerCard.addView(closeCodexDesktopButton, matchWidth(top = 4))
         zone.addView(composerCard, matchWidth())
         val meta = Ui.column(this, false).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(Ui.dp(context, 4), Ui.dp(context, 2), Ui.dp(context, 4), 0) }
         cwdLabel = Ui.text(this, "点击设置工作目录", 12f, Ui.MUTED).apply {
@@ -2689,7 +2695,10 @@ internal class MainActivity : ComponentActivity() {
         val conflict = desktopWriterConflict(error)
         retainSentAttachments(pending.attachmentKey, files)
         failSend(pending, error, showToast = !conflict)
-        if (conflict) toast("会话仍被占用，请关闭桌面 Codex 后重试")
+        if (conflict) {
+            if (canCloseCodexDesktop()) confirmCodexDesktopClose(writerConflict = true)
+            else toast("会话仍被占用，请关闭桌面 Codex 后重试")
+        }
     }
 
     private fun failSend(pending: PendingSend, error: Exception?, fallback: String = "消息发送失败", showToast: Boolean = true) {
@@ -3877,8 +3886,12 @@ internal class MainActivity : ComponentActivity() {
                     if (current != null) {
                         add(SettingsPage.Section("服务与模型", actions = buildList {
                             add(providers)
-                            if (!local) add(SettingsPage.Action("检查并更新电脑 Agent", ::confirmAgentUpdate))
-                            else if (LocalCodexDownload.updateAvailable(this@MainActivity)) {
+                            if (!local) {
+                                add(SettingsPage.Action("检查并更新电脑 Agent", ::confirmAgentUpdate))
+                                if (canCloseCodexDesktop()) {
+                                    add(SettingsPage.Action("关闭桌面 Codex", { confirmCodexDesktopClose() }))
+                                }
+                            } else if (LocalCodexDownload.updateAvailable(this@MainActivity)) {
                                 add(SettingsPage.Action("更新本机运行扩展", ::requestLocalCodexDownload))
                             }
                         }))
@@ -4024,6 +4037,49 @@ internal class MainActivity : ComponentActivity() {
                 settingsPage?.refreshActionSummaries()
                 toast(if (enabled) "已关闭本机虚拟屏" else "已开启；请在 KernelSU 中授权给 CodexRM")
             })
+    }
+
+    private fun canCloseCodexDesktop(): Boolean =
+        online && currentAgent().let { it.isNotEmpty() && it != LocalCodex.AGENT } && info.optBoolean("closeCodexDesktop")
+
+    private fun confirmCodexDesktopClose(writerConflict: Boolean = false) {
+        val current = device ?: return
+        val connection = client ?: return
+        if (!canCloseCodexDesktop() || closingCodexDesktop) return
+        val requestGeneration = generation
+        val name = current.serverName.ifBlank { "当前电脑" }
+        val explanation = if (writerConflict) "会话被占用，消息草稿已保留。\n\n" else ""
+        styledDialog(MiuixDialog.Builder(this)
+            .setTitle("关闭桌面 Codex")
+            .setMessage("${explanation}关闭「$name」上的 Codex 桌面版？桌面版正在运行的任务可能会中断，CodexRM Agent 会继续运行。")
+            .setPositiveButton("确认关闭") { _, _ ->
+                if (generation != requestGeneration || device !== current || client !== connection ||
+                    !canCloseCodexDesktop() || closingCodexDesktop) return@setPositiveButton
+                val thread = currentThreadId.takeIf { readOnly && it.isNotEmpty() && it != archivedThreadId }
+                val currentOpen = openGeneration
+                closingCodexDesktop = true
+                updateSendState()
+                toast("正在关闭桌面 Codex…")
+                connection.request("codexrm/desktop/close", timeoutMs = 15_000) { result, error ->
+                    closingCodexDesktop = false
+                    if (isFinishing || isDestroyed) return@request
+                    updateSendState()
+                    if (generation != requestGeneration || device !== current) return@request
+                    when {
+                        error is RpcOutcomeUnknown -> toast("无法确认桌面 Codex 是否已退出，请在电脑上检查")
+                        error != null || result == null -> toast(error?.message ?: "关闭桌面 Codex 失败")
+                        !result.optBoolean("closed") -> toast("未找到可关闭的桌面 Codex 窗口；如仍在后台，请在电脑上退出")
+                        else -> {
+                            toast("桌面 Codex 已退出")
+                            // Reopen only the same read-only conversation. Do not resend its draft.
+                            if (thread != null && currentOpen == openGeneration && thread == currentThreadId && readOnly && online) {
+                                openThread(thread, silent = true)
+                            }
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("取消", null))
     }
 
     private fun confirmAgentUpdate() {
@@ -4800,6 +4856,9 @@ internal class MainActivity : ComponentActivity() {
         sendButton.contentDescription = sendAction + blockReason?.let { "，当前不可用：$it" }.orEmpty()
         sendHint.text = blockReason.orEmpty()
         sendHint.visibility = if (blockReason != null && (hasPayload || readOnly || providerUnavailable || localBlock != null || preparingAttachments || sending)) View.VISIBLE else View.GONE
+        closeCodexDesktopButton.visibility = if (readOnly && currentThreadId.isNotEmpty() &&
+            currentThreadId != archivedThreadId && canCloseCodexDesktop()) View.VISIBLE else View.GONE
+        closeCodexDesktopButton.isEnabled = !closingCodexDesktop
         stopButton.visibility = if (running && !readOnly) View.VISIBLE else View.GONE
         // Keep the button clickable when merely offline or unsupported so a tap explains
         // why (a disabled button gave Android 12 users silent "no response"); dim it instead.

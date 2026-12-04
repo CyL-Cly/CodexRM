@@ -3,8 +3,8 @@ module github.com/CyL-Cly/CodexRM
 go 1.24
 
 require (
-	github.com/CyL-Cly/CodexRM-Agent v0.0.0-20261204092553-58e7e13bf217
-	github.com/CyL-Cly/CodexRM-Server v0.0.0-20261126133803-f2ed27111db2
+	github.com/CyL-Cly/CodexRM-Agent v0.0.0-20261204125334-fbcdc1e1d75e
+	github.com/CyL-Cly/CodexRM-Server v0.0.0-20261204125334-c348c0aeb516
 	github.com/flynn/noise v1.1.0
 )
 
