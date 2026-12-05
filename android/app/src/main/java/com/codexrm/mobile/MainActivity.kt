@@ -1677,7 +1677,7 @@ internal class MainActivity : ComponentActivity() {
         quotaRequest = token
         quotaError = false
         renderQuota()
-        connection.request("agy/quota/read", timeoutMs = 20_000) { result, _ ->
+        connection.request("agy/quota/read", timeoutMs = 50_000) { result, _ ->
             if (device !== item || client !== connection || quotaRequest !== token) return@request
             quotaRequest = null
             val snapshot = result?.let(AgyQuotaSnapshot::from)
