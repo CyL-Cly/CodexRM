@@ -92,6 +92,14 @@ internal data class ModelOption(
     val providerName: String = "",
 )
 
+internal enum class Delivery { RECEIVED, QUEUED, SENDING, UNKNOWN, REJECTED }
+
+internal fun messageEpochMillis(value: Long): Long = when {
+    value <= 0L -> 0L
+    value < 100_000_000_000L -> value * 1000
+    else -> value
+}
+
 internal enum class MessageKind { USER, ASSISTANT, TOOL, ERROR, STATUS }
 
 internal data class ChatMessage(
@@ -104,9 +112,28 @@ internal data class ChatMessage(
     var files: List<ArtifactCard> = emptyList(),
     var questions: List<AsyncQuestion> = emptyList(),
     var questionReplies: List<AsyncQuestionReply> = emptyList(),
+    var sentAt: Long = 0L,
+    var delivery: Delivery = Delivery.RECEIVED,
 ) {
     var turnId: String = ""
     var userInput: JSONArray? = null
+    var replyStreaming = false
+        set(value) {
+            if (field != value) dirty = true
+            field = value
+        }
+    private var presentedSource: String? = null
+    private var presentedStreaming = false
+    private var replyPresentation = ReplyPresentation("")
+    fun presentation(): ReplyPresentation {
+        if (kind != MessageKind.ASSISTANT) return ReplyPresentation(body)
+        if (presentedSource != body || presentedStreaming != replyStreaming) {
+            replyPresentation = ReplyButtons.parse(body, replyStreaming)
+            presentedSource = body
+            presentedStreaming = replyStreaming
+        }
+        return replyPresentation
+    }
     @Volatile var rendered: CharSequence? = null
     @Volatile var dirty = true
     fun change(title: String = this.title, body: String = this.body, status: String = this.status, images: List<MessageImage> = this.images, files: List<ArtifactCard> = this.files) {

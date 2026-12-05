@@ -6,6 +6,7 @@ require (
 	github.com/CyL-Cly/CodexRM-Agent v0.0.0-20261204130816-6f51364eb7fe
 	github.com/CyL-Cly/CodexRM-Server v0.0.0-20261204130735-43334618d6ed
 	github.com/flynn/noise v1.1.0
+	github.com/gorilla/websocket v1.5.3
 )
 
 require (
@@ -19,7 +20,6 @@ require (
 	github.com/getlantern/systray v1.2.2 // indirect
 	github.com/go-stack/stack v1.8.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/ncruces/go-strftime v0.1.9 // indirect
 	github.com/oxtoacart/bpool v0.0.0-20190530202638-03653db5a59c // indirect

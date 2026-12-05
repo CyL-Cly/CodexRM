@@ -13,6 +13,7 @@ plugins {
 
 abstract class BuildDirectLibraries @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
     @get:Input abstract val minApi: Property<Int>
+    @get:Input abstract val emulatorAbi: Property<Boolean>
     @get:InputDirectory @get:PathSensitive(PathSensitivity.NONE) abstract val ndk: DirectoryProperty
     @get:InputFiles @get:PathSensitive(PathSensitivity.RELATIVE) abstract val sources: ConfigurableFileCollection
     @get:Internal abstract val repo: DirectoryProperty
@@ -27,13 +28,15 @@ abstract class BuildDirectLibraries @Inject constructor(private val exec: ExecOp
             else -> "linux-x86_64"
         }
         val bin = ndk.get().dir("toolchains/llvm/prebuilt/$host/bin")
-        val cc = bin.file("aarch64-linux-android${minApi.get()}-clang${if (windows) ".cmd" else ""}").asFile
-        val output = destination.get().file("arm64-v8a/libcodexrm_p2p.so").asFile
+        val target = if (emulatorAbi.get()) "x86_64-linux-android" else "aarch64-linux-android"
+        val abi = if (emulatorAbi.get()) "x86_64" else "arm64-v8a"
+        val cc = bin.file("$target${minApi.get()}-clang${if (windows) ".cmd" else ""}").asFile
+        val output = destination.get().file("$abi/libcodexrm_p2p.so").asFile
         exec.exec {
             workingDir(repo.get().asFile)
             environment("GOWORK", "off")
             environment("GOOS", "android")
-            environment("GOARCH", "arm64")
+            environment("GOARCH", if (emulatorAbi.get()) "amd64" else "arm64")
             environment("CGO_ENABLED", "1")
             environment("CC", cc.absolutePath)
             environment("CGO_LDFLAGS", "-Wl,-z,max-page-size=16384")
@@ -44,6 +47,10 @@ abstract class BuildDirectLibraries @Inject constructor(private val exec: ExecOp
 }
 
 val p2pQa = project.hasProperty("codexrm.p2pQa")
+val emulatorQa = project.hasProperty("codexrm.emulatorQa")
+require(!emulatorQa || p2pQa && !project.hasProperty("codexrm.releaseQa")) {
+    "codexrm.emulatorQa requires the debug p2pQa variant"
+}
 val secureRelayQa = project.hasProperty("codexrm.secureRelayQa")
 val fileTransferQa = project.hasProperty("codexrm.fileTransferQa")
 val localRuntimeRelease = providers.environmentVariable("CODEXRM_LOCAL_RUNTIME_RELEASE").orElse("").get()
@@ -86,7 +93,7 @@ android {
         buildConfigField("String", "LOCAL_RUNTIME_RELEASE", "\"\"")
         minSdk = 28
         targetSdk = 35
-        ndk { abiFilters.add("arm64-v8a") }
+        ndk { abiFilters.add(if (emulatorQa) "x86_64" else "arm64-v8a") }
         versionCode = 72
         versionName = "1.6.21"
         testInstrumentationRunner = if (p2pQa || fileTransferQa || secureRelayQa) {
@@ -165,14 +172,16 @@ android {
 }
 
 androidComponents {
+    if (emulatorQa) beforeVariants(selector().withBuildType("release")) { it.enable = false }
     val repoDir = rootProject.layout.projectDirectory.dir("..")
     val buildDirectLibraries = tasks.register<BuildDirectLibraries>("buildDirectLibraries") {
         minApi.set(28)
+        emulatorAbi.set(emulatorQa)
         ndk.set(sdkComponents.ndkDirectory)
         repo.set(repoDir)
         // Shared transport comes from the Server revision pinned by go.mod and go.sum.
         sources.from(repoDir.files("go.mod", "go.sum"), repoDir.dir("cmd/codexrm-android-p2p"))
-        destination.set(layout.buildDirectory.dir("generated/direct-libs/arm64-v8a"))
+        destination.set(layout.buildDirectory.dir("generated/direct-libs/${if (emulatorQa) "x86_64" else "arm64-v8a"}"))
     }
     onVariants { variant ->
         variant.sources.jniLibs?.addGeneratedSourceDirectory(buildDirectLibraries, BuildDirectLibraries::destination)

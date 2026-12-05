@@ -52,6 +52,7 @@ internal object ProtocolFormatter {
             else -> ChatMessage(id, MessageKind.TOOL, type.ifEmpty { "执行事件" }, item.toPrettyString().bounded())
         }.also {
             it.images = images
+            it.sentAt = messageEpochMillis(item.optLong("createdAt", item.optLong("startedAt")))
             if (type == "userMessage") it.userInput = item.optJSONArray("content")
         }
     }

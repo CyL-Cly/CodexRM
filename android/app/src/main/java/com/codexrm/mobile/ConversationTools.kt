@@ -19,22 +19,35 @@ internal class ConversationCache(context: Context) {
         JSONObject(file(agent, thread).readFully().decodeToString())
     }.getOrNull()
 
+    fun readIndex(agent: String): ConversationIndex? = runCatching {
+        ConversationIndex.fromJson(JSONObject(AtomicFile(File(deviceDirectory(agent), "index.json")).readFully().decodeToString()))
+    }.getOrNull()
+
+    fun writeIndex(agent: String, index: ConversationIndex) {
+        val snapshot = index.toJson().toString()
+        worker.execute { runCatching { writeFile(AtomicFile(File(deviceDirectory(agent), "index.json")), snapshot) } }
+    }
+
+    private fun writeFile(file: AtomicFile, snapshot: String) {
+        file.baseFile.parentFile?.mkdirs()
+        val output = file.startWrite()
+        try {
+            output.write(snapshot.toByteArray())
+            file.finishWrite(output)
+        } catch (error: Exception) {
+            file.failWrite(output)
+            throw error
+        }
+    }
+
     fun write(agent: String, thread: String, snapshot: String) {
         if (snapshot.length > 2_000_000) return
         worker.execute {
             val device = deviceDirectory(agent)
-            device.mkdirs()
-            val file = file(agent, thread)
             runCatching {
-                val output = file.startWrite()
-                try {
-                    output.write(snapshot.toByteArray())
-                    file.finishWrite(output)
-                } catch (error: Exception) {
-                    file.failWrite(output)
-                }
+                writeFile(file(agent, thread), snapshot)
                 device.listFiles()?.filter { it.name.length == 64 }
-                    ?.sortedByDescending(File::lastModified)?.drop(12)?.forEach { AtomicFile(it).delete() }
+                    ?.sortedByDescending(File::lastModified)?.drop(40)?.forEach { AtomicFile(it).delete() }
             }
         }
     }

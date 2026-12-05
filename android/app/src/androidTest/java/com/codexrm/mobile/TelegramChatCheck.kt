@@ -1,0 +1,185 @@
+package com.codexrm.mobile
+
+import android.app.Activity
+import android.app.Instrumentation
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.os.SystemClock
+import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.EditText
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.atomic.AtomicReference
+
+/** Exercise real widgets and the existing JSON-RPC transport against tools/chat-qa-relay.go. */
+internal object TelegramChatCheck {
+    fun run(test: Instrumentation, args: Bundle): String {
+        val context = test.targetContext
+        val endpoint = requireNotNull(args.getString("rm"))
+        val http = OkHttpClient()
+        fun control(action: String): JSONObject = http.newCall(Request.Builder().url("$endpoint/qa/$action").build()).execute().use {
+            check(it.isSuccessful) { "fixture $action returned ${it.code}" }
+            JSONObject(it.body!!.string())
+        }
+        fun await(label: String, condition: () -> Boolean) {
+            val deadline = SystemClock.elapsedRealtime() + 18_000
+            do {
+                if (condition()) return
+                SystemClock.sleep(120)
+            } while (SystemClock.elapsedRealtime() < deadline)
+            error("Timed out: $label")
+        }
+        fun <T> ui(block: () -> T): T {
+            val result = AtomicReference<Result<T>>()
+            test.runOnMainSync { result.set(runCatching(block)) }
+            return result.get().getOrThrow()
+        }
+        test.uiAutomation.serviceInfo = test.uiAutomation.serviceInfo.apply {
+            flags = flags or android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        }
+        fun node(query: String): AccessibilityNodeInfo? {
+            val automation = test.uiAutomation
+            val roots = listOfNotNull(automation.rootInActiveWindow) + automation.windows.mapNotNull { it.root }
+            val remaining = ArrayDeque(roots)
+            while (remaining.isNotEmpty()) {
+                val view = remaining.removeFirst()
+                if (view.packageName == context.packageName && view.isVisibleToUser &&
+                    (view.text?.contains(query) == true || view.contentDescription?.contains(query) == true)) return view
+                for (i in 0 until view.childCount) view.getChild(i)?.let(remaining::addLast)
+            }
+            return null
+        }
+        fun click(query: String) {
+            var target: AccessibilityNodeInfo? = null
+            await("find $query") { node(query).also { target = it } != null }
+            val bounds = android.graphics.Rect().also(checkNotNull(target)::getBoundsInScreen)
+            val now = SystemClock.uptimeMillis()
+            for (action in listOf(android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_UP)) {
+                val event = android.view.MotionEvent.obtain(now, SystemClock.uptimeMillis(), action,
+                    bounds.exactCenterX(), bounds.exactCenterY(), 0).apply { source = android.view.InputDevice.SOURCE_TOUCHSCREEN }
+                try { check(test.uiAutomation.injectInputEvent(event, true)) } finally { event.recycle() }
+            }
+            test.waitForIdleSync()
+        }
+        fun capture(name: String) {
+            val path = File(context.getExternalFilesDir(null), "$name.png")
+            val screenshot = checkNotNull(test.uiAutomation.takeScreenshot())
+            path.outputStream().use { screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            screenshot.recycle()
+        }
+        val agent = "chat-qa-agent"
+        val id = "chat-qa-existing"
+        val store = DeviceStore(context)
+        control("reset")
+        store.apply {
+            save(listOf(Device("cli_00000000-0000-4000-8000-000000000001", "qa-token", endpoint, agent, "Android Chat QA",
+                secureKey = android.util.Base64.encodeToString(ByteArray(32), android.util.Base64.NO_WRAP))))
+            selectedId = agent
+            selectWorkspace(agent, "/qa")
+            legacySystemWarningShown = true
+        }
+        val cache = ConversationCache(context)
+        cache.writeIndex(agent, ConversationIndex(listOf(ThreadSummary(id, "聊天缓存验收", "/qa", false, 1)), listOf(Workspace("QA", "/qa"))))
+        cache.write(agent, id, control("snapshot").put("savedAt", System.currentTimeMillis()).toString())
+        await("cache written") { cache.readIndex(agent)?.threads?.singleOrNull()?.id == id && cache.read(agent, id) != null }
+        context.getSharedPreferences("conversation_ui", Context.MODE_PRIVATE).edit().putString("last:$agent", id).commit()
+        fun launch(): Activity = test.startActivitySync(Intent().setClassName(context.packageName, MainActivity::class.java.name)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        var activity = launch()
+        fun field(name: String): Any = activity.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(activity)!!
+        fun composer() = field("composer") as EditText
+        fun hideIme() {
+            ui {
+                androidx.core.view.WindowCompat.getInsetsController(activity.window, composer())
+                    .hide(androidx.core.view.WindowInsetsCompat.Type.ime())
+            }
+            await("keyboard hidden") { ui {
+                androidx.core.view.ViewCompat.getRootWindowInsets(composer())
+                    ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) != true
+            } }
+            SystemClock.sleep(350)
+        }
+        fun send(text: String) = ui {
+            check(composer().isEnabled)
+            composer().setText(text)
+            val send = field("sendButton") as View
+            check(send.isEnabled) { "${send.contentDescription}" }
+            check(send.performClick())
+            check(composer().text.isEmpty())
+        }
+        fun texts() = control("state").getJSONArray("sent").let { a -> List(a.length()) { a.getString(it) } }
+        fun messages() = (field("adapter") as MessageAdapter).snapshot()
+        try {
+            await("offline cached chat") { node("离线也能读到这条回复") != null }
+            capture("telegram-offline")
+            click("菜单")
+            await("command popup") { node("代码审查") != null && node("连接状态") != null }
+            capture("telegram-menu")
+            click("代码审查")
+            await("code review draft") { ui { composer().text.toString().startsWith("请审查") } }
+            ui { composer().setText("") }
+            SystemClock.sleep(400)
+            hideIme()
+            click("列出改动")
+            await("inline action draft") { ui { composer().text.toString() == "请列出改动。" } }
+            check(texts().isEmpty())
+            ui { composer().setText("") }
+            SystemClock.sleep(400)
+            hideIme()
+            send("cancel-me")
+            click("等待发送 · 点击取消")
+            click("取消发送")
+            await("cancel removed locally") { store.pendingSends(agent).isEmpty() }
+            send("survive-restart")
+            send("second-in-order")
+            await("durable queue") { store.pendingSends(agent).map { it.stage } == listOf(PendingSendStage.QUEUED, PendingSendStage.QUEUED) }
+            ui { activity.finish() }
+            activity = launch()
+            await("offline composer restored without sent draft") {
+                ui { composer().isEnabled && composer().text.isEmpty() } && node("second-in-order") != null
+            }
+            SystemClock.sleep(1800) // Let the earlier cancellation toast clear from the evidence capture.
+            capture("telegram-waiting")
+            check(texts().isEmpty())
+            control("online")
+            await("wire submission") { texts() == listOf("survive-restart") }
+            check(ui { messages().any { it.body == "survive-restart" && it.delivery == Delivery.SENDING } })
+            check(ui { messages().none { it.body == "survive-restart" && it.delivery == Delivery.RECEIVED } })
+            control("ack")
+            await("first acknowledgement and second submission") {
+                ui { messages().any { it.body == "survive-restart" && it.delivery == Delivery.RECEIVED } } &&
+                    texts() == listOf("survive-restart", "second-in-order")
+            }
+            control("ack")
+            await("received and removed from queue") {
+                store.pendingSends(agent).isEmpty() && ui { messages().any { it.body == "second-in-order" && it.delivery == Delivery.RECEIVED } }
+            }
+            await("record persisted after acknowledgement") {
+                cache.read(agent, id)?.optJSONObject("thread")?.toString()?.contains("second-in-order") == true
+            }
+            capture("telegram-delivered")
+            control("offline")
+            await("went offline") { ui { field("online") == false } }
+            send("uncertain-no-auto-retry")
+            control("online")
+            await("unconfirmed submission reaches transport") { texts().lastOrNull() == "uncertain-no-auto-retry" }
+            control("offline")
+            await("ambiguous result recorded") { store.pendingSends(agent).singleOrNull()?.stage == PendingSendStage.UNCONFIRMED }
+            control("online")
+            await("reconnected") { ui { field("loaded") == true && field("loading") == false } }
+            check(store.pendingSends(agent).single().stage == PendingSendStage.UNCONFIRMED)
+            check(texts() == listOf("survive-restart", "second-in-order", "uncertain-no-auto-retry"))
+            check(ui { messages().none { it.body == "uncertain-no-auto-retry" && it.delivery == Delivery.RECEIVED } })
+            return "offline-cache=pass delivered-cache=pass command-menu=pass reply-button-draft=pass cancel=pass restart=pass FIFO=pass acknowledgement=pass uncertain-not-resent=pass"
+        } catch (failure: Throwable) {
+            runCatching { capture("telegram-failure") }
+            throw failure
+        } finally {
+            ui { activity.finish() }
+        }
+    }
+}

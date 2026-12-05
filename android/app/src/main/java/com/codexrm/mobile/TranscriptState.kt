@@ -30,7 +30,12 @@ internal object TurnRenderer {
             // server resends it in a freshly parsed JSONObject.
             val stableId = "$turnId:item:$index"
             if (item.string("id").isEmpty()) item.put("id", stableId)
-            result += ProtocolFormatter.fromItem(item, stableId)
+            result += ProtocolFormatter.fromItem(item, stableId).apply {
+                if (sentAt == 0L) sentAt = messageEpochMillis(turn.optLong(
+                    if (kind == MessageKind.USER) "startedAt" else "completedAt",
+                ))
+                replyStreaming = kind == MessageKind.ASSISTANT && turn.string("status") == "inProgress"
+            }
         }
         result += terminalMessages(turn, readOnly)
         return result
@@ -83,6 +88,7 @@ internal object TranscriptState {
             // Keep the rendering cache and the bound row when the snapshot only reparses this message.
             // The data class equality does not include the inputs used by message actions.
             if (previous != null && previous == incoming && previous.turnId == incoming.turnId &&
+                previous.replyStreaming == incoming.replyStreaming &&
                 previous.userInput?.toString() == incoming.userInput?.toString()
             ) previous else incoming
         }

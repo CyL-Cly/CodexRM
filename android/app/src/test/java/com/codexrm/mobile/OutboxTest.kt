@@ -66,4 +66,57 @@ class OutboxTest {
         state.restore(before)
         assertEquals(listOf(original.copy(stage = PendingSendStage.WAITING)), state.values())
     }
+    @Test fun `offline entries survive restart in fifo and cancelled entries never drain`() {
+        val state = OutboxState()
+        val first = pending("first").copy(files = emptyList())
+        val second = pending("second").copy(files = emptyList())
+        state.enqueue(first); state.enqueue(second)
+        val restored = OutboxState(state.values().map { PendingSend.fromJson(it.toJson())!! })
+        val here = ComposerBinding("agent-a", "", "/work")
+        assertEquals("first", restored.next(here) { it }?.id)
+        assertEquals("draft", OutboxRecovery.draft("draft", restored.matching(here) { it }))
+        assertEquals(true, restored.cancelQueued("first"))
+        val next = restored.next(here) { it }!!
+        assertEquals("second", next.id)
+        restored.begin(next)
+        assertEquals(false, restored.cancelQueued("second"))
+        assertNull(restored.next(here) { it })
+        assertEquals(PendingSendStage.UNCONFIRMED, OutboxState(restored.values()).get("second")?.stage)
+    }
+
+    @Test fun `queued texts stay bound to their device and move with a newly created conversation`() {
+        val state = OutboxState()
+        state.enqueue(pending().copy(files = emptyList()))
+        val here = ComposerBinding("agent-a", "", "/work")
+        val there = ComposerBinding("agent-a", "thread-1", "/work")
+        assertNull(state.next(here.copy(agentId = "agent-b")) { it })
+        assertNull(state.next(here.copy(cwd = "/elsewhere")) { it })
+        state.moveQueued(here, there) { it }
+        assertNull(state.next(here) { it })
+        assertEquals("send-1", state.next(there) { it }?.id)
+    }
+
+    @Test fun `uncertain attempt fences later submissions in that conversation only`() {
+        val state = OutboxState()
+        val first = pending("first").copy(files = emptyList())
+        state.begin(first); state.failed(first.id, outcomeUnknown = true)
+        state.enqueue(first.copy(id = "second"))
+        state.enqueue(first.copy(id = "other", threadId = "separate"))
+        assertNull(state.next(ComposerBinding("agent-a", "", "/work")) { it })
+        assertEquals("other", state.next(ComposerBinding("agent-a", "separate", "/work")) { it }?.id)
+    }
+    @Test fun `definite rejection remains cancellable and does not discard other queued messages`() {
+        val state = OutboxState()
+        val entry = pending("first").copy(files = emptyList())
+        state.enqueue(entry)
+        state.enqueue(entry.copy(id = "second"))
+        state.begin(state.get("first")!!)
+        state.failed("first", outcomeUnknown = false)
+        val here = ComposerBinding("agent-a", "", "/work")
+        assertEquals(PendingSendStage.REJECTED, state.get("first")?.stage)
+        assertNull(state.next(here) { it })
+        assertEquals("draft", OutboxRecovery.draft("draft", state.values()))
+        assertEquals(true, state.cancelQueued("first"))
+        assertEquals("second", state.next(here) { it }?.id)
+    }
 }

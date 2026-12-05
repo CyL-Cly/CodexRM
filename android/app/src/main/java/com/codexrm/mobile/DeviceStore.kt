@@ -152,14 +152,19 @@ internal class DeviceStore(context: Context) {
 
     fun saveDraft(agentId: String, threadId: String, text: String, workspaceKey: String? = null) {
         if (agentId.isEmpty()) return
-        val editor = uiPrefs.edit()
+        uiPrefs.edit().writeDraft(agentId, threadId, text, workspaceKey).apply()
+    }
+
+    private fun android.content.SharedPreferences.Editor.writeDraft(
+        agentId: String, threadId: String, text: String, workspaceKey: String?,
+    ): android.content.SharedPreferences.Editor {
         val legacyKey = "draft.$agentId.$threadId"
         val key = if (threadId.isEmpty() && workspaceKey != null) {
             "draft.$agentId..workspace.$workspaceKey"
         } else legacyKey
-        if (text.isEmpty()) editor.remove(key) else editor.putString(key, text)
-        if (key != legacyKey) editor.remove(legacyKey)
-        editor.apply()
+        if (text.isEmpty()) remove(key) else putString(key, text)
+        if (key != legacyKey) remove(legacyKey)
+        return this
     }
 
     fun pendingSends(agentId: String): List<PendingSend> {
@@ -175,12 +180,19 @@ internal class DeviceStore(context: Context) {
         }
     }
 
-    fun savePendingSends(agentId: String, values: List<PendingSend>): Boolean {
+    fun savePendingSends(
+        agentId: String, values: List<PendingSend>,
+        draft: ComposerBinding? = null, text: String = "", workspaceKey: String? = null,
+    ): Boolean {
         if (agentId.isEmpty()) return true
         val editor = uiPrefs.edit()
         if (values.isEmpty()) editor.remove("outbox.$agentId")
         else editor.putString("outbox.$agentId", JSONArray(values.map(PendingSend::toJson)).toString())
-        // The outbox is the durability boundary before the visible draft is cleared.
+        // Queue and composer change together; a restart cannot turn a queued message back into a draft.
+        if (draft != null) {
+            require(draft.agentId == agentId)
+            editor.writeDraft(draft.agentId, draft.threadId, text, workspaceKey)
+        }
         return editor.commit()
     }
 

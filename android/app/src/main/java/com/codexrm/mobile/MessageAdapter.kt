@@ -28,8 +28,11 @@ internal class MessageAdapter(
     private val answerState: (ChatMessage) -> String? = { null },
     private val speak: ((ChatMessage) -> Unit)? = null,
     private val loadVisualization: VisualizationLoader = { _, done -> done(null, "无法加载可视化预览") },
+    private val onReplyButton: (ReplyButton) -> Unit = {},
+    private val onPendingMessage: (String) -> Unit = {},
 ) : BaseAdapter() {
     private val messages = ArrayList<ChatMessage>()
+    private var pendingRows = emptyList<ChatMessage>()
     private val displayRows = ArrayList<MessageDisplayRow>()
     private val expanded = HashSet<String>()
     // Any member can keep a group open while streaming or paging changes its boundaries.
@@ -53,7 +56,8 @@ internal class MessageAdapter(
         val row = streamRows.getOrPut(message.id) {
             StreamRow(message).also { it.displayed = previous as? Spanned ?: it.displayed }
         }
-        row.requested = RenderRequest(message.body, streaming)
+        message.replyStreaming = streaming
+        row.requested = RenderRequest(message.presentation().text, streaming)
         renderNext()
     }
 
@@ -132,6 +136,7 @@ internal class MessageAdapter(
         val rows = MessageDisplayGrouping.rows(messages, expandedGroupMessageIds)
         displayRows.clear()
         displayRows.addAll(rows)
+        pendingRows.forEach { displayRows.add(MessageDisplayRow(it)) }
     }
 
     private fun changed() {
@@ -179,7 +184,12 @@ internal class MessageAdapter(
         val index = messages.indexOfFirst { it.id == id }
         if (index >= 0) { streamRows.remove(id); messages.removeAt(index); changed() }
     }
-    fun clear() { streamRows.clear(); messages.clear(); changed() }
+    fun setPendingRows(rows: List<ChatMessage>) {
+        if (rows == pendingRows) return
+        pendingRows = rows
+        changed()
+    }
+    fun clear() { streamRows.clear(); messages.clear(); pendingRows = emptyList(); changed() }
     fun message(id: String): ChatMessage? = messages.firstOrNull { it.id == id }
     fun snapshot(): List<ChatMessage> = ArrayList(messages)
     override fun getCount(): Int = displayRows.size
@@ -223,6 +233,8 @@ internal class MessageAdapter(
         val title: TextView,
         val status: TextView,
         val body: TextView,
+        val receipt: TextView,
+        val replyButtons: LinearLayout,
         val copy: TextView,
         val read: TextView,
         val answer: MiuixButtonView,
@@ -293,6 +305,8 @@ internal class MessageAdapter(
         }
         holder.body.visibility = if (groupHeader || (collapsible && !open) || (prepared ?: message.body).isEmpty()) View.GONE else View.VISIBLE
         val user = message.kind == MessageKind.USER
+        val assistant = message.kind == MessageKind.ASSISTANT
+        val presentation = message.presentation()
         holder.images.removeAllViews()
         holder.images.visibility = if (groupHeader || message.images.isEmpty()) View.GONE else View.VISIBLE
         val mediaInset = Ui.dp(context, if (collapsible) 14 else 0)
@@ -374,25 +388,38 @@ internal class MessageAdapter(
         holder.body.setTextColor(if (message.kind == MessageKind.ERROR) Ui.DANGER else if (message.kind == MessageKind.TOOL) Ui.MUTED else Ui.TEXT)
         holder.root.gravity = if (user) Gravity.END else Gravity.START
         holder.content.gravity = holder.root.gravity
-        holder.content.background = if (collapsible) Ui.chatCardBackground(context, bubbleOpacity) else null
+        holder.content.layoutParams = LinearLayout.LayoutParams(if (collapsible || presentation.rows.isNotEmpty()) -1 else -2, -2).apply {
+            if (presentation.rows.isNotEmpty()) marginEnd = Ui.dp(context, 20)
+        }
+        holder.content.background = when {
+            collapsible -> Ui.chatCardBackground(context, bubbleOpacity)
+            user || assistant -> TelegramChatStyle.bubble(context, user, bubbleOpacity)
+            else -> null
+        }
+        holder.content.setPadding(0, if (assistant) Ui.dp(context, 7) else 0, 0, 0)
+        holder.body.maxWidth = if (user || assistant) (parent.width.takeIf { it > 0 }
+            ?: context.resources.displayMetrics.widthPixels) * (if (user) 80 else 91) / 100 else Int.MAX_VALUE
+        bindMessageReceipt(holder.receipt, message)
+        bindReplyButtons(holder.replyButtons, presentation.rows)
         val rowGutter = Ui.dp(context, Ui.CHAT_GUTTER) -
             if (collapsible) Ui.dp(context, Ui.CHAT_LIST_GUTTER) else 0
-        val rowTop = Ui.dp(context, if (groupContent) 4 else if (collapsible) 0 else 10)
-        holder.root.setPadding(rowGutter, rowTop, rowGutter, Ui.dp(context, if (collapsible) 0 else 10))
+        val rowTop = Ui.dp(context, if (collapsible && !groupContent) 0 else 4)
+        holder.root.setPadding(rowGutter, rowTop, rowGutter, Ui.dp(context, if (collapsible) 0 else 4))
         val padding = Ui.dp(context, when {
-            user -> 14
+            user || assistant -> 12
             collapsible -> Ui.CHAT_CARD_HORIZONTAL_PADDING
             else -> 2
         })
         val bodyTop = Ui.dp(context, when {
-            message.kind == MessageKind.ASSISTANT -> 2
+            assistant -> 4
             collapsible && holder.header.visibility == View.VISIBLE -> 0
             else -> Ui.CHAT_CARD_VERTICAL_PADDING
         })
-        val bodyBottom = if (collapsible) Ui.dp(context, Ui.CHAT_CARD_VERTICAL_PADDING) else padding
+        val bodyBottom = if (collapsible) Ui.dp(context, Ui.CHAT_CARD_VERTICAL_PADDING) else
+            if (holder.receipt.visibility == View.VISIBLE) Ui.dp(context, 2) else padding
         holder.body.setPadding(padding, bodyTop, padding, bodyBottom)
-        holder.body.textSize = if (collapsible) 12f else 14f
-        holder.body.setLineSpacing(0f, if (collapsible) 1.35f else 1.55f)
+        holder.body.textSize = if (collapsible) 12f else 15f
+        holder.body.setLineSpacing(0f, if (collapsible) 1.35f else 1.23f)
         holder.body.typeface = if (collapsible) android.graphics.Typeface.MONOSPACE else android.graphics.Typeface.create("sans", android.graphics.Typeface.NORMAL)
         val hasUserMarkdownImage = if (!groupHeader && (!collapsible || open)) {
             markdown.bind(holder.body, message, prepared, preserveMathScroll = sameMessage)
@@ -402,21 +429,18 @@ internal class MessageAdapter(
         }
         if (hasUserMarkdownImage) holder.body.setPadding(0, holder.body.paddingTop, 0, holder.body.paddingBottom)
         holder.body.background = when (message.kind) {
-            MessageKind.USER -> if (hasUserMarkdownImage) null else Ui.rounded(
-                appearanceOpacity(Ui.SURFACE_ALT, bubbleOpacity), Ui.dp(context, 19).toFloat(),
-            )
             MessageKind.ERROR -> Ui.rounded(
                 appearanceOpacity(0x08ed9c96, bubbleOpacity), Ui.dp(context, 9).toFloat(), appearanceOpacity(0x30ed9c96, bubbleOpacity),
             )
             else -> null
         }
         (holder.body.layoutParams as LinearLayout.LayoutParams).gravity = holder.root.gravity
-        holder.copy.visibility = if (message.kind == MessageKind.ASSISTANT && message.body.isNotEmpty()) View.VISIBLE else View.GONE
+        holder.copy.visibility = if (assistant && presentation.text.isNotEmpty() && presentation.rows.isEmpty()) View.VISIBLE else View.GONE
         holder.read.visibility = if (speak != null && holder.copy.visibility == View.VISIBLE) View.VISIBLE else View.GONE
         holder.read.setOnClickListener { speak?.invoke(message) }
         holder.copy.setOnClickListener {
             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("CodexRM", message.body))
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("CodexRM", presentation.text))
             android.widget.Toast.makeText(context, "回复已复制", android.widget.Toast.LENGTH_SHORT).show()
         }
         holder.answer.visibility = if (groupHeader || message.questions.isEmpty()) View.GONE else View.VISIBLE
@@ -435,6 +459,53 @@ internal class MessageAdapter(
             notifyDataSetChanged()
         }
         return holder.root
+    }
+
+    private fun bindMessageReceipt(view: TextView, message: ChatMessage) = with(view) {
+        val user = message.kind == MessageKind.USER
+        val time = if (message.sentAt > 0 && (user || message.kind == MessageKind.ASSISTANT)) {
+            android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(message.sentAt))
+        } else ""
+        val status = if (!user) "" else when (message.delivery) {
+            Delivery.RECEIVED -> "已送达"
+            Delivery.QUEUED -> "等待发送 · 点击取消"
+            Delivery.SENDING -> "发送中"
+            Delivery.UNKNOWN -> "发送状态未确认"
+            Delivery.REJECTED -> "未发送 · 点击处理"
+        }
+        val symbol = if (user && message.delivery == Delivery.RECEIVED) "✓" else status
+        text = listOf(time, symbol).filter(String::isNotEmpty).joinToString("  ")
+        contentDescription = listOf(time, status).filter(String::isNotEmpty).joinToString("，")
+        visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+        setTextColor(if (user) TelegramChatStyle.outgoingMeta else TelegramChatStyle.incomingMeta)
+        val actionable = user && (message.delivery == Delivery.QUEUED || message.delivery == Delivery.UNKNOWN || message.delivery == Delivery.REJECTED)
+        minimumHeight = if (actionable) Ui.dp(context, 48) else 0
+        setOnClickListener(if (actionable) View.OnClickListener { onPendingMessage(message.id) } else null)
+        isClickable = actionable
+        isFocusable = actionable
+    }
+
+    private fun bindReplyButtons(target: LinearLayout, rows: List<List<ReplyButton>>) {
+        target.removeAllViews()
+        target.visibility = if (rows.isEmpty()) View.GONE else View.VISIBLE
+        for (values in rows) {
+            val row = Ui.column(context, false)
+            values.forEachIndexed { index, value ->
+                val button = Ui.text(context, value.label + if (value.url.isEmpty()) "" else " ↗", 14f, Ui.TEXT, true).apply {
+                    minimumHeight = Ui.dp(context, 48)
+                    maxLines = 3
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    gravity = Gravity.CENTER
+                    isFocusable = true
+                    background = Ui.ripple(TelegramChatStyle.inline, Ui.dp(context, 10).toFloat())
+                    setPadding(Ui.dp(context, 8), 0, Ui.dp(context, 8), 0)
+                    contentDescription = value.label + if (value.url.isEmpty()) "，填入输入框" else "，外部链接"
+                    setOnClickListener { onReplyButton(value) }
+                }
+                row.addView(button, LinearLayout.LayoutParams(0, -1, 1f).apply { if (index > 0) marginStart = Ui.dp(context, 4) })
+            }
+            target.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = Ui.dp(context, 4) })
+        }
     }
 
     private companion object {
@@ -485,15 +556,22 @@ internal class MessageAdapter(
             override fun onViewDetachedFromWindow(view: View) = previews.clear()
         })
         val answer = Ui.button(context, "回答问题", primary = true) {}
+        val receipt = Ui.text(context, size = 11f, color = Ui.MUTED).apply {
+            setPaddingRelative(Ui.dp(context, 12), 0, Ui.dp(context, 10), Ui.dp(context, 5))
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        }
+        val replyButtons = Ui.column(context)
         content.addView(header)
         content.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         content.addView(diagramPanel, LinearLayout.LayoutParams(-1, -2))
         content.addView(visualizationPanel, LinearLayout.LayoutParams(-1, -2))
+        content.addView(receipt, LinearLayout.LayoutParams(-1, -2))
         root.addView(content, LinearLayout.LayoutParams(-1, -2))
         root.addView(images, LinearLayout.LayoutParams(-1, -2))
         root.addView(files, LinearLayout.LayoutParams(-1, -2))
+        root.addView(replyButtons, LinearLayout.LayoutParams(-1, -2).apply { marginEnd = Ui.dp(context, 20) })
         root.addView(answer)
         root.addView(actions)
-        return Holder(root, content, header, iconFrame, title, status, body, copy, read, answer, images, files, previews).also { root.tag = it }
+        return Holder(root, content, header, iconFrame, title, status, body, receipt, replyButtons, copy, read, answer, images, files, previews).also { root.tag = it }
     }
 }

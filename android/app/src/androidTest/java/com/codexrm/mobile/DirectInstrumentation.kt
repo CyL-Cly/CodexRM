@@ -37,6 +37,11 @@ class DirectInstrumentation : Instrumentation() {
                 finish(Activity.RESULT_OK, result)
                 return
             }
+            if (args.getString("telegramChat") == "true") {
+                result.putString("stream", "\n" + TelegramChatCheck.run(this, args) + "\n")
+                finish(Activity.RESULT_OK, result)
+                return
+            }
             if (args.getString("conversation") == "true") {
                 result.putString("stream", "\n" + ConversationFeaturesCheck.run(this, args) + "\n")
                 finish(Activity.RESULT_OK, result)

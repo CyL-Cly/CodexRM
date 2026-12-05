@@ -149,7 +149,7 @@ internal class Markdown(
     fun bind(view: TextView, message: ChatMessage, prepared: Spanned? = null, preserveMathScroll: Boolean = false): Boolean {
         val rendered = prepared ?: message.rendered as? Spanned ?: when (message.kind) {
             MessageKind.TOOL, MessageKind.ERROR, MessageKind.STATUS -> SpannedString(message.body)
-            else -> render(message.body, message.id, assistant = message.kind == MessageKind.ASSISTANT)
+            else -> render(message.presentation().text, message.id, assistant = message.kind == MessageKind.ASSISTANT)
         }.also { message.rendered = it }
         val user = message.kind == MessageKind.USER
         val imageSpans = if (user) rendered.getSpans(0, rendered.length, AsyncDrawableSpan::class.java) else emptyArray()
