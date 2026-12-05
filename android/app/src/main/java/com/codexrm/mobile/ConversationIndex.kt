@@ -25,6 +25,47 @@ internal fun cachedThreadTail(thread: JSONObject, characterBudget: Int = 1_500_0
     return result.put("turns", JSONArray(kept.asReversed()))
 }
 
+/** Build a protocol item from the raw streamed text, keeping metadata from item events. */
+internal fun cachedReplyItem(item: JSONObject?, id: String, type: String, text: String): JSONObject? {
+    if (text.isEmpty() || (type != "agentMessage" && type != "plan" && type != "planMessage") ||
+        item != null && (item.string("type") != type || item.optJSONArray("plan") != null)) return null
+    return JSONObject(item?.toString() ?: "{}").put("id", id).put("type", type).put("text", text)
+}
+
+internal fun findCachedTurn(turns: JSONArray, id: String): JSONObject? =
+    (0 until turns.length()).asSequence().mapNotNull(turns::optJSONObject).firstOrNull { it.string("id") == id }
+
+/** Keep text from local deltas when a server snapshot omits it for a known turn. */
+internal fun preserveCachedReplyText(snapshot: JSONObject, cachedThread: JSONObject): JSONObject {
+    val cachedTurns = cachedThread.arrayAt("turns")
+    val cachedById = (0 until cachedTurns.length()).mapNotNull(cachedTurns::optJSONObject).associateBy { it.string("id") }
+    val turns = snapshot.arrayAt("turns")
+    var changed = false
+    val recoveredTurns = (0 until turns.length()).mapNotNull(turns::optJSONObject).map { turn ->
+        val old = cachedById[turn.string("id")]?.arrayAt("items") ?: return@map turn
+        val current = turn.arrayAt("items")
+        val items = (0 until current.length()).mapNotNull(current::optJSONObject).toMutableList()
+        val positions = items.mapIndexed { i, item -> item.string("id") to i }.toMap()
+        var recoveredAny = false
+        for (i in 0 until old.length()) {
+            val item = old.optJSONObject(i) ?: continue
+            val id = item.string("id").takeIf(String::isNotEmpty) ?: continue
+            val position = positions[id]
+            val latest = position?.let(items::get)
+            if (!latest?.string("text").isNullOrEmpty()) continue
+            val recovered = cachedReplyItem(latest ?: item, id, item.string("type"), item.string("text")) ?: continue
+            if (recovered.string("phase").isEmpty() && item.string("phase").isNotEmpty()) recovered.put("phase", item.string("phase"))
+            if (position == null) items.add(recovered) else items[position] = recovered
+            recoveredAny = true
+        }
+        if (!recoveredAny) turn else {
+            changed = true
+            JSONObject(turn.toString()).put("items", JSONArray(items))
+        }
+    }
+    return if (changed) JSONObject(snapshot.toString()).put("turns", JSONArray(recoveredTurns)) else snapshot
+}
+
 /** Merge sparse lifecycle events without discarding streamed items or confirmed user input. */
 internal fun mergeCachedTurn(
     thread: JSONObject, turn: JSONObject, liveItems: List<JSONObject> = emptyList(), acknowledgedText: String = "",
@@ -38,8 +79,15 @@ internal fun mergeCachedTurn(
     fun addItems(values: JSONArray, source: String) {
         for (i in 0 until values.length()) values.optJSONObject(i)?.let { item ->
             val key = item.string("id").ifEmpty { "$source-$i" }
-            val phase = merged[key]?.string("phase").orEmpty()
-            merged[key] = if (phase.isNotBlank() && item.string("phase").isEmpty()) JSONObject(item.toString()).put("phase", phase) else item
+            val earlier = merged[key]
+            val text = earlier?.string("text").orEmpty()
+            val withText = if (item.string("text").isEmpty() && earlier?.string("type") == item.string("type")) {
+                cachedReplyItem(item, key, item.string("type"), text) ?: item
+            } else item
+            val phase = earlier?.string("phase").orEmpty()
+            merged[key] = if (phase.isNotBlank() && withText.string("phase").isEmpty()) {
+                JSONObject(withText.toString()).put("phase", phase)
+            } else withText
         }
     }
     old?.let { addItems(it.arrayAt("items"), "older") }

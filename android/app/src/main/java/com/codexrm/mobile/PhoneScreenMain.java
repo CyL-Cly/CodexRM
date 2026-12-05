@@ -3,8 +3,12 @@ package com.codexrm.mobile;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.annotation.SuppressLint;
 import android.app.UiAutomation;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.pm.ResolveInfo;
 import android.content.res.Resources;
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
@@ -128,7 +132,13 @@ public final class PhoneScreenMain implements AutoCloseable {
         ensureDisplay();
         String problem = null;
         if ("launch".equals(action)) {
-            if (!launch(pkg)) problem = "The package could not launch on this virtual screen";
+            ActivityInfo entry = resolveLauncher(pkg);
+            if (entry == null) problem = "Could not verify an exported launcher for this package; nothing was launched";
+            else if (!canLaunchInNewTask(entry.launchMode, entry.documentLaunchMode)) {
+                problem = "This launcher cannot guarantee a separate virtual-screen task; nothing was launched";
+            } else if (!launch(new ComponentName(entry.packageName, entry.name))) {
+                problem = "The package could not launch on this virtual screen";
+            }
         } else if ("back".equals(action)) {
             if (!sendBack()) problem = "Back was not accepted by the virtual display";
         } else if (nodeAction != null) {
@@ -204,11 +214,44 @@ public final class PhoneScreenMain implements AutoCloseable {
         automation.setServiceInfo(service);
     }
 
-    private boolean launch(String pkg) throws IOException, InterruptedException {
-        // An argv-only launcher intent. No caller-controlled shell or arbitrary intents are accepted.
+    private static ActivityInfo resolveLauncher(String pkg) {
+        // app_process has no application Context. Read ActivityInfo from the package manager for
+        // the same user as the launch. Never fall back to an unchecked package-only start.
+        Intent intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg);
+        try {
+            Object pm = Class.forName("android.app.ActivityThread").getMethod("getPackageManager").invoke(null);
+            Class<?> contract = Class.forName("android.content.pm.IPackageManager");
+            if (pm == null) return null;
+            ResolveInfo resolved;
+            if (Build.VERSION.SDK_INT >= 33) {
+                resolved = (ResolveInfo) contract.getMethod("resolveIntent", Intent.class, String.class, long.class, int.class)
+                    .invoke(pm, intent, null, 0L, 0);
+            } else {
+                resolved = (ResolveInfo) contract.getMethod("resolveIntent", Intent.class, String.class, int.class, int.class)
+                    .invoke(pm, intent, null, 0, 0);
+            }
+            ActivityInfo entry = resolved == null ? null : resolved.activityInfo;
+            return entry != null && entry.exported && pkg.equals(entry.packageName) && entry.name != null ? entry : null;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    static boolean canLaunchInNewTask(int launchMode, int documentLaunchMode) {
+        // Android still looks for an existing singleTask/singleInstance task with MULTIPLE_TASK;
+        // documentLaunchMode=never can strip MULTIPLE_TASK even for a standard activity.
+        return (launchMode == ActivityInfo.LAUNCH_MULTIPLE || launchMode == ActivityInfo.LAUNCH_SINGLE_TOP) &&
+            (documentLaunchMode == ActivityInfo.DOCUMENT_LAUNCH_NONE ||
+             documentLaunchMode == ActivityInfo.DOCUMENT_LAUNCH_INTO_EXISTING ||
+             documentLaunchMode == ActivityInfo.DOCUMENT_LAUNCH_ALWAYS);
+    }
+
+    private boolean launch(ComponentName component) throws IOException, InterruptedException {
+        // Launch exactly the component whose task policy was checked, not a second implicit resolution.
+        int flags = Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK;
         var proc = new ProcessBuilder("/system/bin/am", "start-activity", "-W", "--user", "0", "--display",
-            Integer.toString(displayId), "-f", "0x18000000", "-a", "android.intent.action.MAIN", "-c",
-            "android.intent.category.LAUNCHER", "-p", pkg).redirectErrorStream(true).start();
+            Integer.toString(displayId), "-f", "0x" + Integer.toHexString(flags), "-a", Intent.ACTION_MAIN, "-c",
+            Intent.CATEGORY_LAUNCHER, "-n", component.flattenToShortString()).redirectErrorStream(true).start();
         try {
             if (!proc.waitFor(8, TimeUnit.SECONDS)) return false;
             byte[] buffer = new byte[4096];

@@ -37,4 +37,32 @@ class ConversationIndexTest {
         assertEquals("recent", turns.getJSONObject(1).string("id"))
         assertEquals(400, thread.getJSONArray("turns").getJSONObject(0).string("items").length)
     }
+
+    @Test fun `delta only reply survives sparse completion and offline rendering`() {
+        val reply = cachedReplyItem(null, "reply", "agentMessage", "Streamed answer")!!
+        val done = JSONObject().put("id", "turn").put("status", "completed")
+        val cached = mergeCachedTurn(JSONObject().put("id", "thread"), done, listOf(reply))
+        val reloaded = JSONObject(cachedThreadTail(cached).toString())
+        val messages = TurnRenderer.messages(reloaded.getJSONArray("turns").getJSONObject(0), readOnly = false)
+        assertEquals("reply", messages.single().id)
+        assertEquals("Streamed answer", messages.single().body)
+    }
+
+    @Test fun `sparse snapshots retain streamed text without replacing authoritative text`() {
+        val partial = JSONObject().put("id", "reply").put("type", "agentMessage").put("phase", "final_answer")
+        val streamed = cachedReplyItem(partial, "reply", "agentMessage", "Streamed answer")!!
+        fun snapshot(vararg items: JSONObject) = JSONObject().put("id", "thread").put("turns", JSONArray().put(
+            JSONObject().put("id", "turn").put("status", "completed").put("items", JSONArray(items.toList())),
+        ))
+        val cached = snapshot(streamed)
+        fun reply(thread: JSONObject) = thread.getJSONArray("turns").getJSONObject(0).getJSONArray("items").getJSONObject(0)
+        assertEquals("Streamed answer", reply(preserveCachedReplyText(snapshot(), cached)).string("text"))
+        val placeholder = JSONObject(partial.toString()).apply { remove("phase") }.put("createdAt", 123)
+        val recovered = reply(preserveCachedReplyText(snapshot(placeholder), cached))
+        assertEquals("Streamed answer", recovered.string("text"))
+        assertEquals("final_answer", recovered.string("phase"))
+        assertEquals(123, recovered.getInt("createdAt"))
+        assertEquals("Server answer", reply(preserveCachedReplyText(snapshot(placeholder.put("text", "Server answer")), cached)).string("text"))
+        assertFalse(partial.has("text"))
+    }
 }

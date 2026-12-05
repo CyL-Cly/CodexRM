@@ -166,16 +166,24 @@ internal object TelegramChatCheck {
                 ui { messages().any { it.body == "survive-restart" && it.delivery == Delivery.RECEIVED } } &&
                     texts() == listOf("survive-restart", "second-in-order")
             }
-            control("ack")
+            control("ack-streamed")
             await("received and removed from queue") {
                 store.pendingSends(agent).isEmpty() && ui { messages().any { it.body == "second-in-order" && it.delivery == Delivery.RECEIVED } }
             }
             await("record persisted after acknowledgement") {
                 cache.read(agent, id)?.optJSONObject("thread")?.toString()?.contains("second-in-order") == true
             }
+            await("streamed answer persisted after sparse completion") {
+                cache.read(agent, id)?.optJSONObject("thread")?.toString()
+                    ?.contains("A streamed answer survives offline.") == true
+            }
             capture("telegram-delivered")
             control("offline")
             await("went offline") { ui { field("online") == false } }
+            open(id)
+            await("delta-only reply restored from offline cache") {
+                ui { messages().any { it.id == "qa-streamed-reply" && it.body == "A streamed answer survives offline." } }
+            }
             send("/plan")
             check(texts() == listOf("survive-restart", "second-in-order"))
             check(ui { (field("modeButton") as View).contentDescription == "退出计划模式" })
@@ -214,7 +222,7 @@ internal object TelegramChatCheck {
             check(store.pendingSends(agent).single().stage == PendingSendStage.UNCONFIRMED)
             check(texts() == listOf("survive-restart", "second-in-order", "Plan from A without opening it", "Default from A after the plan", "uncertain-no-auto-retry"))
             check(ui { messages().none { it.body == "uncertain-no-auto-retry" && it.delivery == Delivery.RECEIVED } })
-            return "offline-cache=pass delivered-cache=pass command-menu=pass reply-button-draft=pass cancel=pass restart=pass FIFO=pass acknowledgement=pass uncertain-not-resent=pass offscreen=pass native-plan=pass default-switch=pass final-buttons=pass"
+            return "offline-cache=pass streamed-cache=pass delivered-cache=pass command-menu=pass reply-button-draft=pass cancel=pass restart=pass FIFO=pass acknowledgement=pass uncertain-not-resent=pass offscreen=pass native-plan=pass default-switch=pass final-buttons=pass"
         } catch (failure: Throwable) {
             runCatching { capture("telegram-failure") }
             throw failure

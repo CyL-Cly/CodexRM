@@ -1643,6 +1643,7 @@ internal class MainActivity : ComponentActivity() {
         modelCatalog = ModelCatalog(result, localOnly = currentAgent() == LocalCodex.AGENT)
         refreshModelChoices()
         updateSendState()
+        scheduleOutboxDrain()
         val warnings = result.arrayAt("warnings")
         if (showWarnings && warnings.length() > 0) toast((0 until warnings.length()).joinToString("；") { warnings.optString(it) })
     }
@@ -1803,6 +1804,7 @@ internal class MainActivity : ComponentActivity() {
         rememberExplicitChoice()
         saveModelPreference()
         updateSendState()
+        scheduleOutboxDrain()
     }
 
     private fun updateEfforts(preferred: String = "") {
@@ -3281,8 +3283,6 @@ internal class MainActivity : ComponentActivity() {
                 // Some terminal events omit items that have already been streamed.
                 flushDeltas()
                 finalizeReplyButtons(finished)
-                deltaBuffers.values.filter { it.turnId == finished.id && it.type in listOf("agentMessage", "plan") }
-                    .forEach { deltaBuffers.remove("${it.id}:text") }
                 val retryId = TurnRenderer.retryErrorId(finished.id)
                 val error = turn.optJSONObject("error")
                 if (error != null) {
@@ -3298,12 +3298,18 @@ internal class MainActivity : ComponentActivity() {
                     }
                 }
                 cacheTurn(turn)
+                deltaBuffers.values.filter { it.turnId == finished.id && it.type in listOf("agentMessage", "plan") }
+                    .forEach { deltaBuffers.remove("${it.id}:text") }
                 val completedThread = currentThreadId
                 val completedGeneration = generation
                 if (completedThread.isNotEmpty() && info.optBoolean("threadSnapshots")) {
                     rpc("codexrm/thread/snapshot", JSONObject().put("threadId", completedThread)) { snapshot, _ ->
                         if (completedGeneration == generation && completedThread == currentThreadId) {
-                            snapshot?.optJSONObject("thread")?.let(::cacheConversation)
+                            val thread = snapshot?.optJSONObject("thread") ?: return@rpc
+                            // A snapshot may race the rollout write; do not replace the local result
+                            // with a transcript that has not caught up to this completion.
+                            if (findCachedTurn(thread.arrayAt("turns"), finished.id) == null) return@rpc
+                            cacheConversation(thread)
                         }
                     }
                 }
@@ -3353,7 +3359,12 @@ internal class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun upsertItem(turnId: String, item: JSONObject, immediate: Boolean = false, streaming: Boolean = false) {
+    private fun upsertItem(turnId: String, incoming: JSONObject, immediate: Boolean = false, streaming: Boolean = false) {
+        // Sparse item updates must not clear text already received in deltas for this turn.
+        val pendingText = deltaBuffers["${incoming.string("id")}:text"]?.takeIf { it.turnId == turnId }
+        val item = if (incoming.string("text").isEmpty() && pendingText != null) {
+            cachedReplyItem(incoming, pendingText.id, pendingText.type, pendingText.text.toString()) ?: incoming
+        } else incoming
         val id = item.string("id").ifEmpty { "$turnId-${item.string("type")}" }; if (!item.has("id")) item.put("id", id)
         if (item.string("type") == "commandExecution") item.put("aggregatedOutput", item.string("aggregatedOutput").bounded())
         if (item.string("type") == "agentMessage" && item.string("phase").isEmpty()) {
@@ -5700,7 +5711,11 @@ internal class MainActivity : ComponentActivity() {
         val thread = currentThread ?: return
         val id = turn.string("id")
         if (id.isEmpty() || thread.string("id") != currentThreadId || archivedThreadId == currentThreadId) return
-        val liveItems = adapter.snapshot().filter { it.turnId == id }.mapNotNull { row -> items[row.id] }
+        val liveItems = adapter.snapshot().filter { it.turnId == id }.mapNotNull { row ->
+            val item = items[row.id]
+            val buffer = deltaBuffers["${row.id}:text"]?.takeIf { it.turnId == id }
+            if (buffer == null) item else cachedReplyItem(item, row.id, buffer.type, row.body) ?: item
+        }
         thread.put("turns", mergeCachedTurn(thread, turn, liveItems, acknowledgedText).arrayAt("turns"))
         cacheConversation(thread)
     }
@@ -5708,9 +5723,15 @@ internal class MainActivity : ComponentActivity() {
     private fun cacheConversation(thread: JSONObject) {
         val id = thread.string("id")
         if (id.isBlank() || id != currentThreadId) return
-        val snapshot = JSONObject().put("thread", cachedThreadTail(thread))
-            .put("savedAt", System.currentTimeMillis()).put("diff", latestDiff.take(120_000)).put("readOnly", readOnly)
-        conversationCache.write(currentAgent(), id, snapshot.toString())
+        val serialized = JSONObject().put("thread", cachedThreadTail(thread))
+            .put("savedAt", System.currentTimeMillis()).put("diff", latestDiff.take(120_000)).put("readOnly", readOnly).toString()
+        conversationCache.update(currentAgent(), id) { previous ->
+            val snapshot = JSONObject(serialized)
+            val tail = snapshot.getJSONObject("thread")
+            val restored = previous?.optJSONObject("thread")?.let { preserveCachedReplyText(tail, it) }
+            if (restored != null && restored !== tail) snapshot.put("thread", cachedThreadTail(restored))
+            snapshot
+        }
     }
 
     private fun finishReasoning(id: String, interrupted: Boolean, duration: Long = -1) {

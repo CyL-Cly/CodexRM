@@ -74,7 +74,15 @@ func (p *peer) status(kind string, online bool) {
 }
 
 func (p *peer) reply(id int, value object) {
-	data, err := json.Marshal(object{"type": "server_message", "message": object{"id": id, "result": value}})
+	p.rpcMessage(object{"id": id, "result": value})
+}
+
+func (p *peer) event(method string, params object) {
+	p.rpcMessage(object{"method": method, "params": params})
+}
+
+func (p *peer) rpcMessage(message object) {
+	data, err := json.Marshal(object{"type": "server_message", "message": message})
 	if err != nil {
 		panic(err)
 	}
@@ -110,12 +118,26 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 		for p := range f.peers {
 			p.status("agent_status", f.online)
 		}
-	case "/qa/ack":
+	case "/qa/ack", "/qa/ack-streamed":
 		if len(f.waiting) > 0 {
 			a := f.waiting[0]
 			f.waiting = f.waiting[1:]
 			f.turns[a.thread] = append(f.turns[a.thread], a.turn)
-			a.peer.reply(a.id, object{"turn": a.turn})
+			if r.URL.Path == "/qa/ack-streamed" {
+				turnID := a.turn["id"]
+				started := object{"id": turnID, "status": "inProgress", "items": a.turn["items"]}
+				a.peer.event("turn/started", object{"threadId": a.thread, "turn": started})
+				a.peer.reply(a.id, object{"turn": started})
+				for _, delta := range []string{"A streamed answer", " survives offline."} {
+					a.peer.event("item/agentMessage/delta", object{
+						"threadId": a.thread, "turnId": turnID, "itemId": "qa-streamed-reply", "delta": delta,
+					})
+				}
+				// Deliberately omit the assistant item from both completion and the snapshot.
+				a.peer.event("turn/completed", object{"threadId": a.thread, "turn": a.turn})
+			} else {
+				a.peer.reply(a.id, object{"turn": a.turn})
+			}
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -135,6 +157,9 @@ func (f *fixture) rpc(p *peer, req request) {
 	switch req.Method {
 	case "codexrm/info":
 		r["cwd"] = cwd
+		r["threadSnapshots"] = true
+	case "codexrm/thread/snapshot":
+		r["thread"] = f.thread(req.Params.ThreadID)
 	case "codexrm/workspace/list":
 		r["workspaces"] = []object{{"name": "QA", "path": cwd}}
 	case "model/list":
