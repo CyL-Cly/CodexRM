@@ -100,6 +100,8 @@ internal fun messageEpochMillis(value: Long): Long = when {
     else -> value
 }
 
+internal enum class ReplyPhase { LEGACY, FINAL, NON_FINAL, NOT_ANSWER }
+
 internal enum class MessageKind { USER, ASSISTANT, TOOL, ERROR, STATUS }
 
 internal data class ChatMessage(
@@ -117,6 +119,10 @@ internal data class ChatMessage(
 ) {
     var turnId: String = ""
     var userInput: JSONArray? = null
+    var replyPhase = ReplyPhase.NOT_ANSWER
+        set(value) { if (field != value) dirty = true; field = value }
+    var legacyFinalReply = false
+        set(value) { if (field != value) dirty = true; field = value }
     var replyStreaming = false
         set(value) {
             if (field != value) dirty = true
@@ -126,11 +132,12 @@ internal data class ChatMessage(
     private var presentedStreaming = false
     private var replyPresentation = ReplyPresentation("")
     fun presentation(): ReplyPresentation {
-        if (kind != MessageKind.ASSISTANT) return ReplyPresentation(body)
-        if (presentedSource != body || presentedStreaming != replyStreaming) {
-            replyPresentation = ReplyButtons.parse(body, replyStreaming)
+        if (replyPhase == ReplyPhase.NOT_ANSWER) return ReplyPresentation(body)
+        val hideButtons = replyStreaming || replyPhase == ReplyPhase.NON_FINAL || replyPhase == ReplyPhase.LEGACY && !legacyFinalReply
+        if (presentedSource != body || presentedStreaming != hideButtons) {
+            replyPresentation = ReplyButtons.parse(body, hideButtons)
             presentedSource = body
-            presentedStreaming = replyStreaming
+            presentedStreaming = hideButtons
         }
         return replyPresentation
     }

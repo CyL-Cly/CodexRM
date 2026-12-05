@@ -25,6 +25,42 @@ internal fun cachedThreadTail(thread: JSONObject, characterBudget: Int = 1_500_0
     return result.put("turns", JSONArray(kept.asReversed()))
 }
 
+/** Merge sparse lifecycle events without discarding streamed items or confirmed user input. */
+internal fun mergeCachedTurn(
+    thread: JSONObject, turn: JSONObject, liveItems: List<JSONObject> = emptyList(), acknowledgedText: String = "",
+): JSONObject {
+    val id = turn.string("id")
+    if (id.isEmpty()) return thread
+    val existing = thread.arrayAt("turns")
+    val previous = (0 until existing.length()).mapNotNull(existing::optJSONObject)
+    val old = previous.firstOrNull { it.string("id") == id }
+    val merged = LinkedHashMap<String, JSONObject>()
+    fun addItems(values: JSONArray, source: String) {
+        for (i in 0 until values.length()) values.optJSONObject(i)?.let { item ->
+            val key = item.string("id").ifEmpty { "$source-$i" }
+            val phase = merged[key]?.string("phase").orEmpty()
+            merged[key] = if (phase.isNotBlank() && item.string("phase").isEmpty()) JSONObject(item.toString()).put("phase", phase) else item
+        }
+    }
+    old?.let { addItems(it.arrayAt("items"), "older") }
+    addItems(turn.arrayAt("items"), "latest")
+    addItems(JSONArray(liveItems), "live")
+    val localKey = "$id:codexrm-acknowledged"
+    if (merged.any { (key, item) -> key != localKey && item.string("type") == "userMessage" }) merged.remove(localKey)
+    else if (acknowledgedText.isNotEmpty()) merged[localKey] = JSONObject().put("id", localKey).put("type", "userMessage")
+        .put("content", ProtocolFormatter.input(acknowledgedText))
+    val value = JSONObject(old?.toString() ?: "{}")
+    for (key in turn.keys()) if (key != "items") value.put(key, turn.opt(key))
+    // The initial turn/start response can follow an already received completion notification.
+    if (old != null && old.string("status") in listOf("completed", "failed", "interrupted") && turn.string("status") == "inProgress") {
+        value.put("status", old.string("status"))
+    }
+    val items = if (merged.containsKey(localKey)) listOf(merged.getValue(localKey)) + merged.filterKeys { it != localKey }.values else merged.values
+    value.put("items", JSONArray(items))
+    val updated = if (old == null) previous + value else previous.map { if (it === old) value else it }
+    return JSONObject(thread.toString()).put("turns", JSONArray(updated))
+}
+
 /** Last authoritative sidebar list, scoped to the paired device. Activity is never replayed offline. */
 internal data class ConversationIndex(val threads: List<ThreadSummary>, val workspaces: List<Workspace>) {
     fun toJson(): JSONObject = JSONObject()

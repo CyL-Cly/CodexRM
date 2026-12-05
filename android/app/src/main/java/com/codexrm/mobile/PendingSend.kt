@@ -20,6 +20,7 @@ internal data class PendingSend(
     val stage: PendingSendStage = PendingSendStage.WAITING,
     val continuation: Boolean = false,
     val queuedSubmission: Boolean = false,
+    val mode: ComposerMode? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -35,6 +36,7 @@ internal data class PendingSend(
         .put("stage", stage.name)
         .put("continuation", continuation)
         .put("queuedSubmission", queuedSubmission)
+        .put("mode", mode?.wire)
 
     companion object {
         fun fromJson(value: JSONObject): PendingSend? {
@@ -55,6 +57,7 @@ internal data class PendingSend(
                 createdAt = value.optLong("createdAt"),
                 continuation = value.optBoolean("continuation"),
                 queuedSubmission = value.optBoolean("queuedSubmission", value.string("stage") == "QUEUED"),
+                mode = ComposerMode.fromWire(value.string("mode")),
                 stage = runCatching { PendingSendStage.valueOf(value.string("stage")) }
                     .getOrDefault(PendingSendStage.UNCONFIRMED),
             )
@@ -94,6 +97,17 @@ internal class OutboxState(initial: List<PendingSend> = emptyList()) {
         if (matching.any { it.stage != PendingSendStage.QUEUED }) return null
         return matching.firstOrNull()
     }
+
+    /** A failure/unknown outcome blocks only that destination, not unrelated conversations. */
+    fun nextOther(binding: ComposerBinding, pathKey: (String) -> String, eligible: (PendingSend) -> Boolean): PendingSend? =
+        entries.values.firstOrNull { value ->
+            value.agentId == binding.agentId && value.stage == PendingSendStage.QUEUED && eligible(value) &&
+                !sameTarget(value, binding, pathKey) && next(ComposerBinding(value.agentId, value.threadId, value.cwd), pathKey) == value
+        }
+
+    private fun sameTarget(value: PendingSend, binding: ComposerBinding, pathKey: (String) -> String) =
+        value.agentId == binding.agentId && value.threadId == binding.threadId &&
+            (binding.threadId.isNotEmpty() || pathKey(value.cwd) == pathKey(binding.cwd))
 
     fun cancelQueued(id: String): Boolean {
         val state = entries[id]?.stage
@@ -138,10 +152,7 @@ internal class OutboxState(initial: List<PendingSend> = emptyList()) {
     }
 
     fun matching(binding: ComposerBinding, pathKey: (String) -> String): List<PendingSend> =
-        entries.values.filter {
-            it.agentId == binding.agentId && it.threadId == binding.threadId &&
-                (binding.threadId.isNotEmpty() || pathKey(it.cwd) == pathKey(binding.cwd))
-        }
+        entries.values.filter { sameTarget(it, binding, pathKey) }
 }
 
 internal object OutboxRecovery {

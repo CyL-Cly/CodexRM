@@ -167,6 +167,17 @@ internal class DeviceStore(context: Context) {
         return this
     }
 
+    fun composerMode(binding: ComposerBinding, workspace: String): ComposerMode? =
+        ComposerMode.fromWire(uiPrefs.getString(modeKey(binding, workspace), "").orEmpty())
+
+    fun saveComposerMode(binding: ComposerBinding, workspace: String, mode: ComposerMode?) {
+        val key = modeKey(binding, workspace)
+        uiPrefs.edit().apply { if (mode == null) remove(key) else putString(key, mode.wire) }.apply()
+    }
+
+    private fun modeKey(binding: ComposerBinding, workspace: String) =
+        "mode.${binding.agentId}.${binding.threadId.ifEmpty { "workspace.$workspace" }}"
+
     fun pendingSends(agentId: String): List<PendingSend> {
         if (agentId.isEmpty()) return emptyList()
         return try {

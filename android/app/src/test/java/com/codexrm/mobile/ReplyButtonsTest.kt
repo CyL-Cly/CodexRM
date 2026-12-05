@@ -29,4 +29,22 @@ class ReplyButtonsTest {
         invalid.forEach { assertEquals(ReplyPresentation(it), ReplyButtons.parse(it)) }
         assertTrue(ChatMessage("u", MessageKind.USER, "", reply()).presentation().rows.isEmpty())
     }
+    @Test fun progressAndPartialAnswersNeverOfferActions() {
+        val body = "Report\n\n```codexrm-actions\n[[{\"label\":\"Next\",\"prompt\":\"Continue\"}]]\n```"
+        fun item(id: String, phase: String = "") = org.json.JSONObject().put("type", "agentMessage")
+            .put("id", id).put("text", body).put("phase", phase)
+        val turn = org.json.JSONObject().put("status", "completed").put("items", org.json.JSONArray(listOf(
+            item("commentary", "commentary"), item("partial", "partial_answer"), item("legacy-progress"), item("final", "final_answer"),
+        )))
+        val rows = TurnRenderer.messages(turn, false)
+        assertEquals(listOf("final"), rows.filter { it.presentation().rows.isNotEmpty() }.map { it.id })
+        val live = ProtocolFormatter.fromItem(item("commentary", "commentary"))
+        ProtocolFormatter.update(live, item("commentary"))
+        assertTrue(live.presentation().rows.isEmpty())
+        val restored = TurnRenderer.messages(turn.put("items", org.json.JSONArray(listOf(item("old-1"), item("old-2")))), false)
+        assertEquals(listOf("old-2"), restored.filter { it.presentation().rows.isNotEmpty() }.map { it.id })
+        val streaming = TurnRenderer.messages(turn.put("status", "inProgress"), false)
+        assertTrue(streaming.all { it.presentation().rows.isEmpty() })
+    }
+
 }

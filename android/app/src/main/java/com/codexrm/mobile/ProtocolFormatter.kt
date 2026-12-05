@@ -37,7 +37,8 @@ internal object ProtocolFormatter {
             )
             "fileChange" -> ChatMessage(id, MessageKind.TOOL, "文件变更", fileChanges(item.arrayAt("changes")), item.string("status"), files = ArtifactCard.fromItem(item))
             "diff" -> ChatMessage(id, MessageKind.TOOL, "本轮变更", item.string("diff").bounded(), "Diff")
-            "plan" -> ChatMessage(id, MessageKind.TOOL, "执行计划", planText(item))
+            "plan" -> if (item.optJSONArray("plan") != null) ChatMessage(id, MessageKind.TOOL, "执行计划", planText(item))
+                else ChatMessage(id, MessageKind.ASSISTANT, "建议计划", item.string("text"))
             "mcpToolCall" -> ChatMessage(
                 id, MessageKind.TOOL, "${item.string("server").ifEmpty { "MCP" }} / ${item.string("tool").ifEmpty { "工具" }}",
                 MessageImages.printable(item.opt("result") ?: item.opt("arguments") ?: JSONObject()).toPrettyString().bounded(), item.string("status"),
@@ -54,12 +55,21 @@ internal object ProtocolFormatter {
             it.images = images
             it.sentAt = messageEpochMillis(item.optLong("createdAt", item.optLong("startedAt")))
             if (type == "userMessage") it.userInput = item.optJSONArray("content")
+            if (type == "agentMessage") it.replyPhase = when (item.string("phase")) {
+                "final_answer" -> ReplyPhase.FINAL
+                "" -> ReplyPhase.LEGACY
+                else -> ReplyPhase.NON_FINAL
+            }
         }
     }
 
     fun update(message: ChatMessage, item: JSONObject) {
         val formatted = fromItem(item)
         message.userInput = formatted.userInput
+        // Sparse snapshots can omit phase even when an item notification supplied it.
+        if (formatted.replyPhase != ReplyPhase.LEGACY || message.replyPhase == ReplyPhase.NOT_ANSWER) {
+            message.replyPhase = formatted.replyPhase
+        }
         message.change(formatted.title, formatted.body, formatted.status, formatted.images, formatted.files)
         if (message.questions != formatted.questions || message.questionReplies != formatted.questionReplies) {
             message.questions = formatted.questions

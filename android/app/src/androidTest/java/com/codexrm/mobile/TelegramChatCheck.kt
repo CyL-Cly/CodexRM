@@ -73,6 +73,7 @@ internal object TelegramChatCheck {
         }
         val agent = "chat-qa-agent"
         val id = "chat-qa-existing"
+        val other = "chat-qa-other"
         val store = DeviceStore(context)
         control("reset")
         store.apply {
@@ -83,14 +84,23 @@ internal object TelegramChatCheck {
             legacySystemWarningShown = true
         }
         val cache = ConversationCache(context)
-        cache.writeIndex(agent, ConversationIndex(listOf(ThreadSummary(id, "聊天缓存验收", "/qa", false, 1)), listOf(Workspace("QA", "/qa"))))
+        cache.writeIndex(agent, ConversationIndex(listOf(ThreadSummary(id, "聊天缓存验收", "/qa", false, 1),
+            ThreadSummary(other, "独立 QA 聊天", "/qa", false, 1)), listOf(Workspace("QA", "/qa"))))
         cache.write(agent, id, control("snapshot").put("savedAt", System.currentTimeMillis()).toString())
-        await("cache written") { cache.readIndex(agent)?.threads?.singleOrNull()?.id == id && cache.read(agent, id) != null }
+        await("cache written") { cache.readIndex(agent)?.threads?.map { it.id } == listOf(id, other) && cache.read(agent, id) != null }
         context.getSharedPreferences("conversation_ui", Context.MODE_PRIVATE).edit().putString("last:$agent", id).commit()
         fun launch(): Activity = test.startActivitySync(Intent().setClassName(context.packageName, MainActivity::class.java.name)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         var activity = launch()
-        fun field(name: String): Any = activity.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(activity)!!
+        fun field(name: String): Any? = activity.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(activity)
+        fun open(thread: String) = ui {
+            val method = activity.javaClass.getDeclaredMethod("openThread", String::class.java, Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType, Function1::class.java).apply { isAccessible = true }
+            method.invoke(activity, thread, true, false, null)
+        }
+        fun submission(text: String) = control("state").getJSONArray("submissions").let { rows ->
+            (0 until rows.length()).map(rows::getJSONObject).single { it.getString("text") == text }
+        }
         fun composer() = field("composer") as EditText
         fun hideIme() {
             ui {
@@ -115,6 +125,7 @@ internal object TelegramChatCheck {
         fun messages() = (field("adapter") as MessageAdapter).snapshot()
         try {
             await("offline cached chat") { node("离线也能读到这条回复") != null }
+            check(ui { messages().single { it.id == "progress" }.presentation().let { it.rows.isEmpty() && !it.text.contains("codexrm-actions") } })
             capture("telegram-offline")
             click("菜单")
             await("command popup") { node("代码审查") != null && node("连接状态") != null }
@@ -147,6 +158,7 @@ internal object TelegramChatCheck {
             check(texts().isEmpty())
             control("online")
             await("wire submission") { texts() == listOf("survive-restart") }
+            check(submission("survive-restart").getJSONObject("mode").getString("mode") == "default")
             check(ui { messages().any { it.body == "survive-restart" && it.delivery == Delivery.SENDING } })
             check(ui { messages().none { it.body == "survive-restart" && it.delivery == Delivery.RECEIVED } })
             control("ack")
@@ -164,6 +176,34 @@ internal object TelegramChatCheck {
             capture("telegram-delivered")
             control("offline")
             await("went offline") { ui { field("online") == false } }
+            send("/plan")
+            check(texts() == listOf("survive-restart", "second-in-order"))
+            check(ui { (field("modeButton") as View).contentDescription == "退出计划模式" })
+            capture("telegram-plan")
+            send("/plan Plan from A without opening it")
+            send("/plan")
+            send("Default from A after the plan")
+            open(other)
+            await("B remains visible offline") { ui { field("currentThreadId") == other } }
+            ui { composer().setText("Keep B draft untouched") }
+            control("online")
+            await("A sends even while B is visible") { texts().lastOrNull() == "Plan from A without opening it" }
+            val planned = submission("Plan from A without opening it")
+            check(planned.getString("threadId") == id && planned.getJSONObject("mode").getString("mode") == "plan")
+            check(planned.getJSONObject("mode").getJSONObject("settings").getString("model") == "qa-model")
+            check(ui { field("currentThreadId") == other && composer().text.toString() == "Keep B draft untouched" })
+            control("ack")
+            await("second message preserves explicit default and follows A FIFO") { texts().lastOrNull() == "Default from A after the plan" }
+            check(submission("Default from A after the plan").getJSONObject("mode").getString("mode") == "default")
+            control("ack")
+            await("offscreen receipts persisted") { store.pendingSends(agent).isEmpty() &&
+                cache.read(agent, id)?.toString()?.contains("Default from A after the plan") == true }
+            control("offline")
+            await("went offline after cross-chat sends") { ui { field("online") == false } }
+            open(id)
+            await("offscreen sent bubble restores with check") {
+                ui { messages().any { it.body == "Default from A after the plan" && it.delivery == Delivery.RECEIVED } }
+            }
             send("uncertain-no-auto-retry")
             control("online")
             await("unconfirmed submission reaches transport") { texts().lastOrNull() == "uncertain-no-auto-retry" }
@@ -172,9 +212,9 @@ internal object TelegramChatCheck {
             control("online")
             await("reconnected") { ui { field("loaded") == true && field("loading") == false } }
             check(store.pendingSends(agent).single().stage == PendingSendStage.UNCONFIRMED)
-            check(texts() == listOf("survive-restart", "second-in-order", "uncertain-no-auto-retry"))
+            check(texts() == listOf("survive-restart", "second-in-order", "Plan from A without opening it", "Default from A after the plan", "uncertain-no-auto-retry"))
             check(ui { messages().none { it.body == "uncertain-no-auto-retry" && it.delivery == Delivery.RECEIVED } })
-            return "offline-cache=pass delivered-cache=pass command-menu=pass reply-button-draft=pass cancel=pass restart=pass FIFO=pass acknowledgement=pass uncertain-not-resent=pass"
+            return "offline-cache=pass delivered-cache=pass command-menu=pass reply-button-draft=pass cancel=pass restart=pass FIFO=pass acknowledgement=pass uncertain-not-resent=pass offscreen=pass native-plan=pass default-switch=pass final-buttons=pass"
         } catch (failure: Throwable) {
             runCatching { capture("telegram-failure") }
             throw failure

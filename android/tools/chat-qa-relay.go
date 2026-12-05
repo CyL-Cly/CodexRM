@@ -15,6 +15,7 @@ import (
 
 const client = "cli_00000000-0000-4000-8000-000000000001"
 const id = "chat-qa-existing"
+const otherID = "chat-qa-other"
 const cwd = "/qa"
 
 type object = map[string]any
@@ -31,26 +32,33 @@ type request struct {
 	ID     int    `json:"id"`
 	Method string `json:"method"`
 	Params struct {
-		ThreadID string   `json:"threadId"`
-		Input    []object `json:"input"`
+		ThreadID          string   `json:"threadId"`
+		Input             []object `json:"input"`
+		CollaborationMode object   `json:"collaborationMode"`
 	} `json:"params"`
 }
 type approval struct {
-	peer *peer
-	id   int
-	turn object
+	peer   *peer
+	id     int
+	turn   object
+	thread string
 }
 type fixture struct {
 	sync.Mutex
 	online  bool
 	peers   map[*peer]bool
-	turns   []object
+	turns   map[string][]object
 	waiting []approval
 	sent    []string
+	sends   []object
 }
 
-func (f *fixture) thread() object {
-	return object{"id": id, "name": "聊天缓存验收", "cwd": cwd, "createdAt": 1796406600, "turns": f.turns}
+func (f *fixture) thread(thread string) object {
+	name := "聊天缓存验收"
+	if thread == otherID {
+		name = "独立 QA 聊天"
+	}
+	return object{"id": thread, "name": name, "cwd": cwd, "createdAt": 1796406600, "turns": f.turns[thread]}
 }
 
 func (p *peer) secure(step string, data []byte) error {
@@ -85,12 +93,15 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 			_ = p.Close()
 		}
 		f.online, f.waiting, f.sent = false, nil, []string{}
-		f.turns = []object{{"id": "cached-turn", "status": "completed", "startedAt": 1796406600, "completedAt": 1796406600,
+		f.sends = []object{}
+		f.turns = map[string][]object{id: {{"id": "cached-turn", "status": "completed", "startedAt": 1796406600, "completedAt": 1796406600,
 			"items": []object{
 				{"id": "cached-user", "type": "userMessage", "content": []object{{"type": "text", "text": "请给出下一步选项。"}}},
-				{"id": "cached-reply", "type": "agentMessage", "text": "离线也能读到这条回复。\n\n可点击下面的建议继续。\n\n" +
+				{"id": "progress", "type": "agentMessage", "phase": "commentary", "text": "进度而不是最终回复。\n\n" +
+					"```codexrm-actions\n[[{\"label\":\"错误的进度按钮\",\"prompt\":\"Should not be a button\"}]]\n```"},
+				{"id": "cached-reply", "type": "agentMessage", "phase": "final_answer", "text": "离线也能读到这条回复。\n\n可点击下面的建议继续。\n\n" +
 					"```codexrm-actions\n[[{\"label\":\"列出改动\",\"prompt\":\"请列出改动。\"},{\"label\":\"查看文档\",\"url\":\"https://example.org/docs\"}]]\n```"},
-			}}}
+			}}}, otherID: {}}
 	case "/qa/online", "/qa/offline":
 		f.online = r.URL.Path == "/qa/online"
 		if !f.online {
@@ -103,14 +114,18 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 		if len(f.waiting) > 0 {
 			a := f.waiting[0]
 			f.waiting = f.waiting[1:]
-			f.turns = append(f.turns, a.turn)
+			f.turns[a.thread] = append(f.turns[a.thread], a.turn)
 			a.peer.reply(a.id, object{"turn": a.turn})
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
-	value := object{"sent": f.sent}
+	value := object{"sent": f.sent, "submissions": f.sends}
 	if r.URL.Path == "/qa/snapshot" {
-		value = object{"thread": f.thread()}
+		thread := r.URL.Query().Get("thread")
+		if thread == "" {
+			thread = id
+		}
+		value = object{"thread": f.thread(thread)}
 	}
 	_ = json.NewEncoder(w).Encode(value)
 }
@@ -123,13 +138,14 @@ func (f *fixture) rpc(p *peer, req request) {
 	case "codexrm/workspace/list":
 		r["workspaces"] = []object{{"name": "QA", "path": cwd}}
 	case "model/list":
-		r["data"] = []object{}
+		r["data"] = []object{{"id": "qa-model", "model": "qa-model", "isDefault": true, "defaultReasoningEffort": "medium"}}
 	case "thread/list":
-		r["data"] = []object{f.thread()}
+		r["data"] = []object{f.thread(id), f.thread(otherID)}
 	case "thread/resume":
-		r["thread"] = f.thread()
+		r["thread"] = f.thread(req.Params.ThreadID)
+		r["model"], r["reasoningEffort"] = "qa-model", "medium"
 	case "turn/start":
-		if req.Params.ThreadID != id {
+		if req.Params.ThreadID != id && req.Params.ThreadID != otherID {
 			log.Printf("unexpected thread: %s", req.Params.ThreadID)
 			return
 		}
@@ -139,8 +155,9 @@ func (f *fixture) rpc(p *peer, req request) {
 		text, _ := req.Params.Input[0]["text"].(string)
 		key := time.Now().Format("150405.000000000")
 		f.sent = append(f.sent, text)
+		f.sends = append(f.sends, object{"threadId": req.Params.ThreadID, "text": text, "mode": req.Params.CollaborationMode})
 		f.waiting = append(f.waiting, approval{p, req.ID, object{"id": "turn-" + key, "status": "completed", "startedAt": time.Now().Unix(),
-			"items": []object{{"id": "item-" + key, "type": "userMessage", "content": req.Params.Input}}}})
+			"items": []object{{"id": "item-" + key, "type": "userMessage", "content": req.Params.Input}}}, req.Params.ThreadID})
 		return
 	}
 	p.reply(req.ID, r)

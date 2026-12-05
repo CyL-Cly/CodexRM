@@ -211,6 +211,7 @@ internal class MainActivity : ComponentActivity() {
     private lateinit var workspaceButton: LinearLayout
     private lateinit var workspaceFilesButton: View
     private lateinit var modelButton: TextView
+    private lateinit var modeButton: TextView
     private lateinit var cwdLabel: TextView
     private lateinit var steerButton: MiuixButtonView
     private lateinit var bootstrapArea: LinearLayout
@@ -239,6 +240,12 @@ internal class MainActivity : ComponentActivity() {
     private var activePendingSendId = ""
     private var outbox = OutboxState()
     private val sendWaiting = Runnable { drainWaitingMessages() }
+    private data class OutboxTarget(val thread: String, val workspace: String)
+    private val outboxWaitUntil = mutableMapOf<OutboxTarget, Long>()
+    private var backgroundDelivery: PendingSend? = null
+    private var backgroundSent = false
+    private val backgroundActiveTurns = mutableMapOf<String, String>()
+    private var backgroundCompletedBeforeAck = ""
     private var running = false
     private var readOnly = false
     private val providerUnavailable get() = currentThread?.optBoolean("codexrmProviderUnavailable") == true
@@ -1003,6 +1010,13 @@ internal class MainActivity : ComponentActivity() {
                 updateSendState()
             }
         })
+        composer.setOnKeyListener { _, key, event ->
+            if (key != KeyEvent.KEYCODE_ENTER || event.isShiftPressed || PlanCommand.parse(composer.text.toString()) == null) false
+            else {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && sendButton.isEnabled) sendMessage(false)
+                true
+            }
+        }
         val primary = Ui.column(this, false).apply { gravity = Gravity.BOTTOM }
         val menu = Ui.text(this, "☰ 菜单", 13f, Color.WHITE, true).apply {
             gravity = Gravity.CENTER
@@ -1029,6 +1043,20 @@ internal class MainActivity : ComponentActivity() {
             background = Ui.ripple(Color.TRANSPARENT, Ui.dp(context, 23).toFloat())
             setOnClickListener { showConfiguration() }
         }
+        modeButton = Ui.text(this, "", 13f, Ui.TEXT, true).apply {
+            gravity = Gravity.CENTER
+            setPaddingRelative(Ui.dp(context, 12), 0, Ui.dp(context, 12), 0)
+            background = Ui.ripple(TelegramChatStyle.composer, Ui.dp(context, 16).toFloat())
+            isFocusable = true
+            setOnClickListener {
+                val slash = PlanCommand.isMenuPrefix(composer.text.toString())
+                if (setComposerMode((composerMode() ?: ComposerMode.DEFAULT).toggle()) && slash) {
+                    setComposerText("")
+                    saveDraft()
+                }
+            }
+        }
+        toolbar.addView(modeButton, LinearLayout.LayoutParams(-2, Ui.dp(this, 48)))
         // Only the model slot flexes; the action buttons are measured first.
         val modelSlot = FrameLayout(this).apply {
             addView(modelButton, FrameLayout.LayoutParams(
@@ -1104,8 +1132,9 @@ internal class MainActivity : ComponentActivity() {
             ChatCommand("terminal", "代码审查", "把代码审查请求填入输入框") {
                 insertSuggestedPrompt("请审查当前未提交的改动，按严重程度列出问题、证据和修复建议；暂不修改文件。")
             },
-            ChatCommand("terminal", "目标与计划", "先填写目标，由你确认后发送") {
-                insertSuggestedPrompt("请根据下面的目标制定可验收的计划，先不要修改文件。\n目标：")
+            ChatCommand("terminal", if (composerMode() == ComposerMode.PLAN) "退出计划模式" else "计划模式 · /plan",
+                "切换 Codex 模式，不改动草稿、不发送消息") {
+                setComposerMode((composerMode() ?: ComposerMode.DEFAULT).toggle())
             },
             ChatCommand("folder", "电脑文件", "打开当前工作区的文件") {
                 if (!openWorkspaceFiles(currentCwd, currentThreadId)) toast("当前离线或设备不支持文件管理")
@@ -1126,6 +1155,16 @@ internal class MainActivity : ComponentActivity() {
                 })
         })
         ChatCommandPopup.show(anchor, commands)
+    }
+
+    private fun composerMode(): ComposerMode? = store.composerMode(composerBinding, pathKey(composerBinding.cwd))
+        ?: ComposerMode.fromWire(currentThread?.string("codexrmCollaborationMode").orEmpty())
+
+    private fun setComposerMode(value: ComposerMode): Boolean {
+        if (!composer.isEnabled || loading || sending) { toast("当前无法切换模式，请稍后重试"); return false }
+        store.saveComposerMode(composerBinding, pathKey(composerBinding.cwd), value)
+        updateSendState()
+        return true
     }
 
     private fun insertSuggestedPrompt(prompt: String) {
@@ -1357,7 +1396,10 @@ internal class MainActivity : ComponentActivity() {
                 if (online && (!wasOnline || (versionChanged && current.pendingAgentUpdateFrom.isNotBlank()))) {
                     conversationPrefs.edit().putLong("seen:${current.agentId}", System.currentTimeMillis()).apply()
                     bootstrap()
-                } else updateControls()
+                } else {
+                    if (!online && wasOnline) abandonBackgroundDelivery()
+                    updateControls()
+                }
             }
             override fun onRpcEvent(message: JSONObject) { if (device?.agentId == current.agentId) handleRpcEvent(message) }
             override fun onFailure(message: String) { if (mainVisible) toast(message) }
@@ -1403,6 +1445,9 @@ internal class MainActivity : ComponentActivity() {
     private fun disconnect() {
         handler.removeCallbacks(checkPhoneBackground)
         generation++
+        abandonBackgroundDelivery()
+        outboxWaitUntil.clear()
+        backgroundActiveTurns.clear()
         activePendingSendId.takeIf { it.isNotEmpty() }?.let {
             outbox.failed(it, outcomeUnknown = true)
             activePendingSendId = ""
@@ -1921,7 +1966,7 @@ internal class MainActivity : ComponentActivity() {
         onOpened: ((readOnly: Boolean) -> Unit)? = null,
     ) {
         if (id.isEmpty() || id in deletingThreads) return
-        if (loading || sending || bootstrapping) {
+        if (loading || sending || bootstrapping || backgroundTargets(id) && backgroundSent) {
             pendingOpenThread = DeferredOpen(currentAgent(), id, silent, archived)
             return
         }
@@ -1986,6 +2031,7 @@ internal class MainActivity : ComponentActivity() {
     ) {
         if (!openActive(id, currentOpen)) return
         val thread = result.optJSONObject("thread"); if (thread == null) { failOpenThread(currentOpen, "会话响应无效"); return }
+        ComposerMode.fromResponse(result)?.let { thread.put("codexrmCollaborationMode", it.wire) }
         fun render() {
             renderOpenThread(id, result, thread, isReadOnly)
             onOpened?.invoke(readOnly)
@@ -2066,11 +2112,13 @@ internal class MainActivity : ComponentActivity() {
         userMessages.observeTurn(turn.string("id"))
         if (!readOnly && turn.string("status") == "inProgress") { running = true; activeTurnId = turn.string("id"); startedAt = System.currentTimeMillis() }
         val turnItems = turn.arrayAt("items")
+        val lastAnswer = TurnRenderer.lastAssistantIndex(turn)
         for (itemIndex in 0 until turnItems.length()) turnItems.optJSONObject(itemIndex)?.let {
             if (it.string("type") == "diff") latestDiff = it.string("diff")
             it.put("codexrmTurnTime", turn.optLong(if (it.string("type") == "userMessage") "startedAt" else "completedAt"))
             upsertItem(turn.string("id"), it, immediate = true,
                 streaming = it.string("type") == "agentMessage" && turn.string("status") == "inProgress")
+            if (itemIndex == lastAnswer) adapter.message(it.string("id"))?.legacyFinalReply = true
         }
         TurnRenderer.terminalMessages(turn, readOnly).forEach(adapter::add)
     }
@@ -2086,14 +2134,15 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun selectThreadModel(result: JSONObject, thread: JSONObject) {
-        val model = result.string("model").ifEmpty { thread.string("model") }
+        val (model, effort) = TurnModel.from(result, thread)
         if (model.isEmpty()) return
+        if (effort.isNotEmpty()) thread.put("codexrmReasoningEffort", effort)
         val runtimeId = result.string("modelProvider").ifEmpty { thread.string("modelProvider") }
         thread.put("model", model)
         if (runtimeId.isNotEmpty()) thread.put("modelProvider", runtimeId)
         val provider = modelCatalog.threadProviderId(thread)
         if (applyExplicitChoice(provider)) return
-        showModelOptions(provider, model, result.string("reasoningEffort"))
+        showModelOptions(provider, model, effort)
     }
 
     private fun loadOlderTurns(onLoaded: (() -> Unit)? = null) {
@@ -2572,7 +2621,7 @@ internal class MainActivity : ComponentActivity() {
         val text = "请从中断处继续完成上一项任务。先核对已完成的工作和当前状态，再处理剩余步骤。"
         val pending = PendingSend(
             UUID.randomUUID().toString(), currentAgent(), currentThreadId, currentCwd, text,
-            emptyList(), attachmentDraftKey(), false, "", System.currentTimeMillis(), continuation = true,
+            emptyList(), attachmentDraftKey(), false, "", System.currentTimeMillis(), continuation = true, mode = composerMode(),
         )
         outbox.begin(pending); activePendingSendId = pending.id; persistOutbox()
         sending = true; updateControls()
@@ -2599,16 +2648,24 @@ internal class MainActivity : ComponentActivity() {
         if (currentThreadId in deletingThreads) { toast("正在归档此对话"); return }
         if (editingQueueDraft == composerBinding) return
         val unresolved = outbox.matching(composerBinding, ::pathKey)
-        val submittedText = composer.text.toString()
+        val originalText = composer.text.toString()
+        val command = PlanCommand.parse(originalText)
+        if (command != null) {
+            if (steer) return // A turn being steered cannot change its collaboration mode.
+            if (!setComposerMode(if (command.prompt.isEmpty()) (composerMode() ?: ComposerMode.DEFAULT).toggle() else ComposerMode.PLAN)) return
+            setComposerText(command.prompt)
+            saveDraft()
+        }
+        val submittedText = command?.prompt ?: originalText
         val text = submittedText.trim()
         val files = attachmentFiles.toList()
-        if ((text.isEmpty() && files.isEmpty()) || loading || preparingAttachments) return
+        if (command?.prompt?.isEmpty() == true || (text.isEmpty() && files.isEmpty()) || loading || preparingAttachments) return
         if (!steer && files.isEmpty() && text.isNotEmpty() && canQueueText(unresolved)) {
             enqueueText(submittedText)
             return
         }
         unresolved.firstOrNull()?.let { showPendingSend(it.id); return }
-        if (sending) return
+        if (sending || backgroundTargets(currentThreadId) && backgroundSent) return
         if (providerUnavailable) { toast(providerSwitchHint); return }
         if (!online || !loaded) { toast("设备尚未连接或正在同步"); return }
         if (readOnly) {
@@ -2622,7 +2679,7 @@ internal class MainActivity : ComponentActivity() {
         val key = attachmentDraftKey()
         val pending = PendingSend(
             UUID.randomUUID().toString(), currentAgent(), currentThreadId, currentCwd,
-            submittedText, files, key, steer, activeTurnId, System.currentTimeMillis(),
+            submittedText, files, key, steer, activeTurnId, System.currentTimeMillis(), mode = composerMode(),
         )
         outbox.begin(pending); activePendingSendId = pending.id; persistOutbox()
         val currentGeneration = generation
@@ -2670,7 +2727,7 @@ internal class MainActivity : ComponentActivity() {
         val binding = composerBinding
         val before = outbox.values()
         val pending = PendingSend(UUID.randomUUID().toString(), binding.agentId, binding.threadId, binding.cwd,
-            text, emptyList(), attachmentDraftKey(), false, "", System.currentTimeMillis())
+            text, emptyList(), attachmentDraftKey(), false, "", System.currentTimeMillis(), mode = composerMode() ?: ComposerMode.DEFAULT)
         outbox.enqueue(pending)
         val workspace = if (binding.threadId.isEmpty()) pathKey(binding.cwd) else null
         if (!store.savePendingSends(binding.agentId, outbox.values(), binding, "", workspace)) {
@@ -2684,22 +2741,203 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun drainWaitingMessages() {
-        // Do not run before the current thread is re-opened and its writer/model is verified.
-        if (!started || !mainVisible || !online || !loaded || bootstrapping || sending || loading || running ||
-            readOnly || cachedAt != 0L || pendingOpenThread != null || currentThreadId in deletingThreads ||
-            providerUnavailable || localModelBlockReason() != null || client == null) return
-        val value = outbox.next(composerBinding, ::pathKey) ?: return
-        val inFlight = value.copy(stage = PendingSendStage.WAITING)
-        outbox.update(inFlight)
-        if (!store.savePendingSends(value.agentId, outbox.values())) {
-            outbox.update(value)
-            toast("无法保存发送状态，消息仍在等待")
+        if (!canDrainOutbox() || backgroundDelivery != null) return
+        val value = nextVisibleSend()
+        if (value == null) {
+            val other = outbox.nextOther(composerBinding, ::pathKey, ::canTryOtherSend) ?: return
+            deliverInBackground(other)
             return
         }
+        val inFlight = markSending(value) ?: return
         activePendingSendId = value.id
         sending = true
         dispatchMessage(value.submittedText.trim(), false, emptyList(), inFlight)
         updateControls()
+    }
+
+    private fun nextVisibleSend(): PendingSend? = if (!running && !readOnly && cachedAt == 0L && currentThreadId !in deletingThreads &&
+        !providerUnavailable && localModelBlockReason() == null && !agentQueueBusy(currentThreadId)) {
+        outbox.next(composerBinding, ::pathKey)
+    } else null
+
+    private fun canDrainOutbox() = started && mainVisible && online && loaded && !bootstrapping && !sending &&
+        !loading && pendingOpenThread == null && client != null
+
+    private fun agentQueueBusy(id: String): Boolean = messageQueues[id]?.let {
+        it.optBoolean("dispatching") || it.arrayAt("entries").length() > 0
+    } == true
+
+    private fun target(value: PendingSend) = OutboxTarget(value.threadId,
+        if (value.threadId.isEmpty()) pathKey(value.cwd) else "")
+
+    private fun backgroundTargets(id: String) = id.isNotEmpty() && backgroundDelivery?.let { outbox.get(it.id)?.threadId == id || it.threadId == id } == true
+
+    private fun canTryOtherTarget(value: PendingSend) = value.threadId !in deletingThreads &&
+        (value.threadId.isEmpty() || threads.any { it.id == value.threadId })
+
+    private fun canTryOtherSend(value: PendingSend): Boolean = canTryOtherTarget(value) &&
+        (outboxWaitUntil[target(value)] ?: 0L) <= android.os.SystemClock.elapsedRealtime()
+
+    private fun markSending(value: PendingSend): PendingSend? {
+        if (outbox.get(value.id) != value) return null // Still cancellable during read-only prerequisites.
+        val inFlight = value.copy(stage = PendingSendStage.WAITING)
+        outbox.update(inFlight)
+        if (store.savePendingSends(value.agentId, outbox.values())) return inFlight
+        outbox.update(value)
+        toast("无法保存发送状态，消息仍在等待")
+        return null
+    }
+
+    private fun abandonBackgroundDelivery() {
+        val value = backgroundDelivery ?: return
+        if (backgroundSent) {
+            outbox.failed(value.id, outcomeUnknown = true)
+            persistOutbox()
+        }
+        backgroundDelivery = null
+        backgroundSent = false
+    }
+
+    private fun deliverInBackground(value: PendingSend) {
+        val transport = client ?: return
+        backgroundDelivery = value
+        backgroundSent = false
+        backgroundCompletedBeforeAck = ""
+        // All async steps use the immutable destination, never the current UI's thread/model/draft.
+        fun active() = backgroundDelivery === value && transport === client && online && currentAgent() == value.agentId
+        fun finish(defer: Boolean = false) {
+            if (defer) outboxWaitUntil[target(value)] = android.os.SystemClock.elapsedRealtime() + 4_000L
+            else outboxWaitUntil.remove(target(value))
+            backgroundSent = false
+            backgroundDelivery = null
+            updateControls()
+        }
+        fun fail(error: Exception?) {
+            outbox.failed(value.id, error is RpcOutcomeUnknown)
+            persistOutbox()
+            finish()
+        }
+        fun reject(message: String) {
+            outbox.update(value.copy(stage = PendingSendStage.REJECTED))
+            persistOutbox()
+            toast(message)
+            finish()
+        }
+        fun start(destination: PendingSend, thread: JSONObject, result: JSONObject, creating: Boolean = false) {
+            if (!active()) return
+            val id = destination.threadId
+            if (!creating && (id == currentThreadId || id == openingThreadId || id == pendingOpenThread?.threadId)) { finish(); return }
+            if (id in deletingThreads || thread.optBoolean("codexrmArchived")) { finish(defer = true); return }
+            val (model, effort) = TurnModel.from(result, thread)
+            val params = turnParams(id, destination.submittedText.trim(), emptyList(), destination.mode, model, effort)
+            if (params == null) {
+                if (creating) fail(IllegalStateException("找不到计划模式所需的模型")) else reject("找不到计划模式所需的模型")
+                return
+            }
+            if (!creating && markSending(destination) == null) { finish(defer = outbox.get(value.id) == value); return }
+            backgroundSent = true
+            transport.request("turn/start", params) { accepted, error ->
+                if (!active()) return@request
+                if (accepted == null || error != null) {
+                    if (desktopWriterConflict(error)) {
+                        // The writer rejected the turn before starting it. Keep the original
+                        // destination and retry only after the writer can be acquired again.
+                        val waiting = outbox.get(value.id)?.copy(stage = PendingSendStage.QUEUED)
+                        if (waiting != null) {
+                            outbox.update(waiting)
+                            persistOutbox()
+                        }
+                        finish(defer = true)
+                    } else fail(error)
+                    return@request
+                }
+                outbox.confirmed(value.id)
+                persistOutbox()
+                val turn = accepted.optJSONObject("turn")
+                if (turn != null) {
+                    saveBackgroundReceipt(destination, thread, turn)
+                    if (turn.string("status") == "inProgress" && turn.string("id") != backgroundCompletedBeforeAck) {
+                        backgroundActiveTurns[id] = turn.string("id")
+                        threadList.updateActivity(id, active = true, updatedAt = System.currentTimeMillis() / 1000)
+                    }
+                }
+                if (creating) transport.request("thread/name/set", JSONObject().put("threadId", id)
+                    .put("name", destination.submittedText.lineSequence().first().take(40))) { _, _ -> }
+                saveConversationIndex()
+                renderWorkspaces()
+                finish()
+            }
+        }
+        if (value.threadId.isEmpty()) {
+            val path = value.cwd.ifEmpty { info.string("cwd") }
+            val (provider, model, preferredEffort) = store.modelPreference(value.agentId, pathKey(path))
+            if (value.agentId == LocalCodex.AGENT && !modelCatalogLoaded) { finish(defer = true); return }
+            val choice = modelCatalog.selectedOption(modelCatalog.options(provider), provider, model)
+            if (value.agentId == LocalCodex.AGENT && choice == null) { finish(defer = true); return }
+            if (markSending(value) == null) { finish(defer = outbox.get(value.id) == value); return }
+            backgroundSent = true
+            val params = JSONObject().put("sandbox", store.sandbox).put("approvalPolicy", store.approvalPolicy)
+            if (path.isNotEmpty()) params.put("cwd", path)
+            choice?.let { params.put("model", it.model).put("codexrmProvider", it.providerId) }
+            transport.request("thread/start", params) { result, error ->
+                if (!active()) return@request
+                val thread = result?.optJSONObject("thread")
+                val id = thread?.string("id").orEmpty()
+                if (result == null || thread == null || id.isEmpty()) { fail(error); return@request }
+                val realPath = thread.string("cwd").ifEmpty { path }
+                val binding = ComposerBinding(value.agentId, id, realPath)
+                val updated = outbox.threadStarted(value.id, id, realPath, binding.attachmentKey(::pathKey))
+                    ?: run { finish(); return@request }
+                outbox.moveQueued(ComposerBinding(value.agentId, "", value.cwd), binding, ::pathKey)
+                threadList.addCreated(ProtocolFormatter.thread(thread).copy(cwd = realPath, updatedAt = System.currentTimeMillis() / 1000))
+                persistOutbox()
+                if (preferredEffort.isNotEmpty() && choice?.efforts?.contains(preferredEffort) == true) {
+                    result.put("reasoningEffort", preferredEffort)
+                }
+                start(updated, thread, result, creating = true)
+            }
+            return
+        }
+        val id = value.threadId
+        fun resume() {
+            if (!active()) return
+            if (outbox.get(value.id) != value || !canTryOtherTarget(value) || id == currentThreadId || id == openingThreadId) { finish(); return }
+            transport.request("thread/resume", JSONObject().put("threadId", id).put("excludeTurns", true), timeoutMs = 20_000) { result, error ->
+                if (!active()) return@request
+                if (outbox.get(value.id) != value) { finish(); return@request }
+                val thread = result?.optJSONObject("thread")
+                when {
+                    // This prerequisite has not submitted the user's message; keep it cancellable.
+                    desktopWriterConflict(error) || error is RpcOutcomeUnknown -> finish(defer = true)
+                    thread == null || thread.string("id") != id -> reject(error?.message.ifNullOrEmpty("无法恢复待发消息的会话"))
+                    thread.optBoolean("codexrmProviderUnavailable") || result.optBoolean("codexrmArchived") ||
+                        value.agentId == LocalCodex.AGENT && modelCatalog.threadProviderId(thread).isEmpty() ||
+                        thread.objectAt("status").string("type") == "active" || agentQueueBusy(id) -> finish(defer = true)
+                    else -> start(value, thread, result)
+                }
+            }
+        }
+        if (info.optBoolean("messageQueue")) {
+            transport.request("codexrm/queue/list", JSONObject().put("threadId", id), timeoutMs = 15_000) { queue, _ ->
+                if (!active()) return@request
+                if (queue != null) acceptMessageQueue(queue)
+                if (queue == null || agentQueueBusy(id)) finish(defer = true) else resume()
+            }
+        } else resume()
+    }
+
+    private fun saveBackgroundReceipt(value: PendingSend, thread: JSONObject, turn: JSONObject) {
+        val source = JSONObject(thread.toString())
+        val accepted = JSONObject(turn.toString())
+        val text = value.submittedText.trim()
+        conversationCache.update(value.agentId, value.threadId) { existing ->
+            val cached = existing?.optJSONObject("thread") ?: source
+            for (key in source.keys()) if (!cached.has(key) && key != "turns") cached.put(key, source.opt(key))
+            val updated = mergeCachedTurn(cached, accepted, acknowledgedText = text)
+            value.mode?.let { updated.put("codexrmCollaborationMode", it.wire) }
+            JSONObject().put("thread", cachedThreadTail(updated))
+                .put("savedAt", System.currentTimeMillis()).put("diff", existing?.string("diff").orEmpty())
+        }
     }
 
     private fun cancelQueuedMessage(id: String) {
@@ -2733,7 +2971,9 @@ internal class MainActivity : ComponentActivity() {
                 }
                 currentThread = startedThread
                 currentThreadId = threadId
-                result.string("model").takeIf { it.isNotEmpty() }?.let { startedThread.put("model", it) }
+                val (model, effort) = TurnModel.from(result, startedThread)
+                if (model.isNotEmpty()) startedThread.put("model", model)
+                if (effort.isNotEmpty()) startedThread.put("codexrmReasoningEffort", effort)
                 val summary = ProtocolFormatter.thread(startedThread)
                 currentCwd = summary.cwd.ifEmpty { currentCwd }
                 threadList.addCreated(summary.copy(
@@ -2741,6 +2981,7 @@ internal class MainActivity : ComponentActivity() {
                     updatedAt = summary.lastActivityAt.takeIf { it != 0L } ?: System.currentTimeMillis() / 1000,
                 ))
                 val previousBinding = composerBinding
+                val previousMode = composerMode()
                 val pendingText = composer.text.toString()
                 val newBinding = ComposerBinding(currentAgent(), currentThreadId, currentCwd)
                 rebindComposer(newBinding)
@@ -2753,6 +2994,10 @@ internal class MainActivity : ComponentActivity() {
                     }
                     attachmentStore.save(newAttachmentKey, merged.values.toList())
                     attachmentStore.save(pending.attachmentKey, emptyList())
+                }
+                if (previousMode != null) {
+                    store.saveComposerMode(composerBinding, pathKey(currentCwd), previousMode)
+                    store.saveComposerMode(previousBinding, pathKey(previousBinding.cwd), null)
                 }
                 val threadPending = outbox.threadStarted(pending.id, currentThreadId, currentCwd, newAttachmentKey)
                     ?: pending.copy(threadId = currentThreadId, cwd = currentCwd, attachmentKey = newAttachmentKey)
@@ -2777,13 +3022,14 @@ internal class MainActivity : ComponentActivity() {
         pending: PendingSend,
         resumeIfUnloaded: Boolean = !creating,
     ) {
+        val threadId = currentThreadId
+        val params = turnParams(threadId, text, files, pending.mode)
+        if (params == null) { failStartTurn(pending, files, IllegalStateException("找不到计划模式所需的模型，请选择模型后重试")); return }
         val optimisticId = "optimistic-${System.nanoTime()}"
         val input = ProtocolFormatter.input(text, files)
         userMessages.begin(optimisticId, input)
         adapter.add(optimisticUserMessage(optimisticId, input, pending.createdAt))
-        val threadId = currentThreadId
         val previousTurn = latestTurn
-        val params = turnParams(threadId, text, files)
         rpc("turn/start", params) { result, error ->
             if (sendOpenGeneration != openGeneration || currentThreadId != threadId || activePendingSendId != pending.id) return@rpc
             if (error != null || result == null) {
@@ -2824,7 +3070,9 @@ internal class MainActivity : ComponentActivity() {
                 val item = turnItems.optJSONObject(index) ?: continue
                 upsertItem(started.id, item, immediate = true)
             }
-            cacheTurn(turn)
+            if (started.status != "inProgress") finalizeReplyButtons(started)
+            pending.mode?.let { currentThread?.put("codexrmCollaborationMode", it.wire) }
+            cacheTurn(turn, text)
             if (creating) rpc("thread/name/set", JSONObject().put("threadId", threadId).put("name", text.ifEmpty { files.firstOrNull()?.string("name").orEmpty() }.lineSequence().first().take(40))) { _, _ -> }
             updateControls()
         }
@@ -2849,12 +3097,16 @@ internal class MainActivity : ComponentActivity() {
                     finishSentAttachments(pending.attachmentKey, files); toast("补充指令已发送"); updateControls()
                 }
             }
-        } else rpc("codexrm/queue/add", turnParams(threadId, text, files)) { result, error ->
-            if (sendOpenGeneration != openGeneration) return@rpc
-            if (error != null) { retainSentAttachments(pending.attachmentKey, files); failSend(pending, error) }
-            else {
-                sending = false; activePendingSendId = ""; outbox.confirmed(pending.id); persistOutbox()
-                finishSentAttachments(pending.attachmentKey, files); result?.let(::acceptMessageQueue); toast("消息已排队"); updateControls()
+        } else {
+            val params = turnParams(threadId, text, files, pending.mode)
+            if (params == null) { failSend(pending, null, "找不到计划模式所需的模型，请选择模型后重试"); return }
+            rpc("codexrm/queue/add", params) { result, error ->
+                if (sendOpenGeneration != openGeneration) return@rpc
+                if (error != null) { retainSentAttachments(pending.attachmentKey, files); failSend(pending, error) }
+                else {
+                    sending = false; activePendingSendId = ""; outbox.confirmed(pending.id); persistOutbox()
+                    finishSentAttachments(pending.attachmentKey, files); result?.let(::acceptMessageQueue); toast("消息已排队"); updateControls()
+                }
             }
         }
     }
@@ -2882,11 +3134,22 @@ internal class MainActivity : ComponentActivity() {
         if (showToast) toast(if (unknown) "发送状态未确认，内容已保留。请先核对会话历史；不会自动重发。" else error?.message ?: fallback)
     }
 
-    private fun turnParams(threadId: String, text: String, files: List<JSONObject> = emptyList()): JSONObject {
+    private fun turnParams(
+        threadId: String, text: String, files: List<JSONObject> = emptyList(), mode: ComposerMode? = null,
+        model: String = selectedModel()?.model.orEmpty().ifEmpty {
+            currentThread?.string("model").orEmpty().ifEmpty { modelCatalog.defaultModel() }
+        },
+        effort: String = selectedEffort().ifEmpty {
+            selectedModel()?.defaultEffort.orEmpty().ifEmpty { currentThread?.string("codexrmReasoningEffort").orEmpty() }
+        },
+    ): JSONObject? {
         val params = JSONObject().put("threadId", threadId).put("approvalPolicy", store.approvalPolicy)
             .put("sandboxPolicy", ProtocolFormatter.sandboxPolicy(store.sandbox)).put("input", ProtocolFormatter.input(text, files))
-        selectedModel()?.let {
-            params.put("model", it.model); val effort = selectedEffort().ifEmpty { it.defaultEffort }
+        if (mode != null) {
+            if (model.isEmpty()) return null
+            mode.applyTo(params, model, effort)
+        } else if (threadId == currentThreadId && selectedModel() != null) {
+            params.put("model", selectedModel()?.model)
             if (effort.isNotEmpty()) params.put("effort", effort)
         }
         return params
@@ -2962,7 +3225,27 @@ internal class MainActivity : ComponentActivity() {
         if (method == "turn/started" || method == "turn/completed") {
             val updatedAt = System.currentTimeMillis() / 1000
             threadList.updateActivity(threadId, active = method == "turn/started", updatedAt = updatedAt)
-            if (method == "turn/completed") saveConversationIndex()
+            if (method == "turn/completed") {
+                saveConversationIndex()
+                outboxWaitUntil.remove(OutboxTarget(threadId, ""))
+                if (threadId.isNotEmpty() && threadId != currentThreadId) {
+                    scheduleOutboxDrain()
+                    val completedId = turn?.string("id").orEmpty()
+                    val beforeAck = completedId.isNotEmpty() && backgroundTargets(threadId) && backgroundSent
+                    if (beforeAck) backgroundCompletedBeforeAck = completedId
+                    val tracked = completedId.isNotEmpty() && backgroundActiveTurns[threadId] == completedId
+                    if (tracked) backgroundActiveTurns.remove(threadId)
+                    if (turn != null && (beforeAck || tracked)) {
+                        val agent = currentAgent()
+                        val completed = JSONObject(turn.toString())
+                        conversationCache.update(agent, threadId) { cached ->
+                            val thread = cached?.optJSONObject("thread") ?: JSONObject().put("id", threadId)
+                            (cached ?: JSONObject()).put("thread", cachedThreadTail(mergeCachedTurn(thread, completed)))
+                                .put("savedAt", System.currentTimeMillis())
+                        }
+                    }
+                }
+            }
             renderWorkspaces()
         }
         if (method == "turn/completed" && turn != null) {
@@ -2997,11 +3280,9 @@ internal class MainActivity : ComponentActivity() {
                 val turnItems = turn.arrayAt("items"); for (index in 0 until turnItems.length()) turnItems.optJSONObject(index)?.let { upsertItem(turn.string("id"), it) }
                 // Some terminal events omit items that have already been streamed.
                 flushDeltas()
-                val finishedReplies = deltaBuffers.values.filter { it.turnId == finished.id && it.type == "agentMessage" }
-                for (reply in finishedReplies) {
-                    deltaBuffers.remove("${reply.id}:text")
-                    adapter.message(reply.id)?.let { adapter.prepareReply(it, streaming = false) }
-                }
+                finalizeReplyButtons(finished)
+                deltaBuffers.values.filter { it.turnId == finished.id && it.type in listOf("agentMessage", "plan") }
+                    .forEach { deltaBuffers.remove("${it.id}:text") }
                 val retryId = TurnRenderer.retryErrorId(finished.id)
                 val error = turn.optJSONObject("error")
                 if (error != null) {
@@ -3040,6 +3321,7 @@ internal class MainActivity : ComponentActivity() {
                 upsertItem(params.string("turnId"), it, streaming = method == "item/started")
             }
             "item/agentMessage/delta" -> appendDelta(params, "agentMessage", "text")
+            "item/plan/delta" -> appendDelta(params, "plan", "text")
             "item/commandExecution/outputDelta" -> appendDelta(params, "commandExecution", "aggregatedOutput")
             "item/reasoning/textDelta", "item/reasoning/summaryTextDelta" -> appendDelta(params, "reasoning", "reasoningText")
             "turn/plan/updated" -> upsertItem(params.string("turnId"), JSONObject().put("id", "plan-${params.string("turnId")}").put("type", "plan").put("text", params.string("explanation")).put("plan", params.arrayAt("plan")))
@@ -3074,6 +3356,9 @@ internal class MainActivity : ComponentActivity() {
     private fun upsertItem(turnId: String, item: JSONObject, immediate: Boolean = false, streaming: Boolean = false) {
         val id = item.string("id").ifEmpty { "$turnId-${item.string("type")}" }; if (!item.has("id")) item.put("id", id)
         if (item.string("type") == "commandExecution") item.put("aggregatedOutput", item.string("aggregatedOutput").bounded())
+        if (item.string("type") == "agentMessage" && item.string("phase").isEmpty()) {
+            items[id]?.string("phase")?.takeIf(String::isNotBlank)?.let { item.put("phase", it) }
+        }
         items[id] = item
         deltaBuffers.remove("$id:text"); deltaBuffers.remove("$id:reasoningText"); deltaBuffers.remove("$id:aggregatedOutput")
         dirtyDeltaIds.remove(id)
@@ -3105,6 +3390,15 @@ internal class MainActivity : ComponentActivity() {
         else if (message.kind != MessageKind.ASSISTANT || message.questions.isNotEmpty()) {
             dirtyMessageIds.add(id)
             scheduleRender()
+        }
+    }
+
+    private fun finalizeReplyButtons(turn: TurnProgress) {
+        val replies = adapter.snapshot().filter { it.turnId == turn.id && it.kind == MessageKind.ASSISTANT }
+        val final = replies.lastOrNull { it.replyPhase != ReplyPhase.NOT_ANSWER }
+        replies.forEach { reply ->
+            reply.legacyFinalReply = reply === final && turn.status == "completed"
+            adapter.prepareReply(reply, streaming = false)
         }
     }
 
@@ -3153,7 +3447,8 @@ internal class MainActivity : ComponentActivity() {
             val text = buffer.text.toString()
             val existing = adapter.message(id)
             val message = existing ?: when (buffer.type) {
-                "agentMessage" -> ChatMessage(id, MessageKind.ASSISTANT, "Codex", text)
+                "agentMessage" -> ChatMessage(id, MessageKind.ASSISTANT, "Codex", text).apply { replyPhase = ReplyPhase.LEGACY }
+                "plan" -> ChatMessage(id, MessageKind.ASSISTANT, "建议计划", text)
                 "reasoning" -> ChatMessage(id, MessageKind.TOOL, "思考过程", text)
                 else -> ChatMessage(id, MessageKind.TOOL, "运行命令", text, "执行中")
             }
@@ -3194,6 +3489,10 @@ internal class MainActivity : ComponentActivity() {
         val previous = messageQueues[id]
         if (previous == null || previous.optLong("version") <= queue.optLong("version")) messageQueues[id] = queue
         if (id == currentThreadId) { renderQueue(); updateControls(); adapter.notifyDataSetChanged() }
+        else {
+            if (!agentQueueBusy(id)) outboxWaitUntil.remove(OutboxTarget(id, ""))
+            scheduleOutboxDrain()
+        }
     }
 
     private fun renderQueue() {
@@ -3422,7 +3721,13 @@ internal class MainActivity : ComponentActivity() {
             pendingQuestionSubmissions.add(scope)
             submit.isEnabled = false
             adapter.notifyDataSetChanged()
-            val params = turnParams(scope.threadId, AsyncQuestions.reply(message.questions, answers))
+            val params = turnParams(scope.threadId, AsyncQuestions.reply(message.questions, answers), mode = composerMode())
+            if (params == null) {
+                pendingQuestionSubmissions.remove(scope)
+                submit.isEnabled = true
+                toast("找不到计划模式所需的模型，请选择模型后重试")
+                return@setOnClickListener
+            }
             rpc(if (queued) "codexrm/queue/add" else "turn/start", params) { result, error ->
                 pendingQuestionSubmissions.remove(scope)
                 if (result != null) {
@@ -4744,6 +5049,8 @@ internal class MainActivity : ComponentActivity() {
     private fun removeArchivedThread(id: String) {
         if (id.isEmpty()) return
         conversationCache.remove(currentAgent(), id)
+        backgroundActiveTurns.remove(id)
+        outboxWaitUntil.remove(OutboxTarget(id, ""))
         if (conversationPrefs.getString("last:${currentAgent()}", null) == id) {
             conversationPrefs.edit().remove("last:${currentAgent()}").apply()
         }
@@ -5015,22 +5322,45 @@ internal class MainActivity : ComponentActivity() {
             modelBlockReason?.let { "，当前不可用：$it" }.orEmpty()
         updateSendState()
         schedulePendingShare()
-        handler.removeCallbacks(sendWaiting)
         if (bootstrapAfterSend && online && !sending) {
             bootstrapAfterSend = false
             handler.post { bootstrap() }
         }
-        if (online && loaded && !sending && !loading && !running && !bootstrapping && outbox.next(composerBinding, ::pathKey) != null) {
-            handler.post(sendWaiting)
-        }
-        if (pendingOpenThread != null && !loading && !sending && !bootstrapping) {
+        scheduleOutboxDrain()
+        val pendingOpen = pendingOpenThread
+        if (pendingOpen != null && !loading && !sending && !bootstrapping &&
+            !(backgroundTargets(pendingOpen.threadId) && backgroundSent)) {
             handler.removeCallbacks(processPendingOpen)
             handler.post(processPendingOpen)
         }
     }
 
+    private fun scheduleOutboxDrain() {
+        handler.removeCallbacks(sendWaiting)
+        if (!canDrainOutbox() || backgroundDelivery != null) return
+        if (nextVisibleSend() != null || outbox.nextOther(composerBinding, ::pathKey, ::canTryOtherSend) != null) {
+            handler.post(sendWaiting)
+        } else if (outbox.nextOther(composerBinding, ::pathKey) { canTryOtherTarget(it) && target(it) in outboxWaitUntil } != null) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val delay = outboxWaitUntil.values.filter { it > now }.minOrNull()?.minus(now) ?: return
+            handler.postDelayed(sendWaiting, delay)
+        }
+    }
+
     private fun updateSendState() {
         if (!mainBuilt || !::sendButton.isInitialized) return
+        val mode = composerMode()
+        val command = PlanCommand.parse(composer.text.toString())
+        val canSwitchMode = composer.isEnabled && !loading && !sending
+        val slash = PlanCommand.isMenuPrefix(composer.text.toString())
+        modeButton.text = when {
+            slash -> if (mode == ComposerMode.PLAN) "/plan · 退出" else "/plan · 计划模式"
+            mode == ComposerMode.PLAN -> "计划模式 ×"
+            else -> "计划模式"
+        }
+        modeButton.contentDescription = if (mode == ComposerMode.PLAN) "退出计划模式" else "开启计划模式"
+        modeButton.setTextColor(if (mode == ComposerMode.PLAN) TelegramChatStyle.accent else Ui.MUTED)
+        modeButton.isEnabled = canSwitchMode
         val hasPayload = composer.text.isNotBlank() || attachmentFiles.isNotEmpty()
         val editingQueuedMessage = editingQueueDraft == composerBinding
         val sendState = SendUiState(
@@ -5051,12 +5381,13 @@ internal class MainActivity : ComponentActivity() {
         val canWait = composer.text.isNotBlank() && attachmentFiles.isEmpty() && canQueueText() &&
             !loading && !preparingAttachments && !editingQueuedMessage && currentThreadId !in deletingThreads
         val blockReason = when {
+            command?.prompt?.isEmpty() == true && canSwitchMode -> null
             canWait -> null
             providerUnavailable -> providerSwitchHint
             else -> localBlock ?: InteractionCopy.sendBlockReason(sendState)
         }
         steerButton.visibility = if (running) View.VISIBLE else View.GONE
-        steerButton.isEnabled = running && !providerUnavailable && localBlock == null && InteractionCopy.sendBlockReason(sendState, steer = true) == null
+        steerButton.isEnabled = command == null && running && !providerUnavailable && localBlock == null && InteractionCopy.sendBlockReason(sendState, steer = true) == null
         val showContinue = canContinueTurn()
         continueButton.visibility = if (showContinue) View.VISIBLE else View.GONE
         continueButton.isEnabled = showContinue && online && loaded && !loading && !sending && currentThreadId !in deletingThreads
@@ -5065,6 +5396,7 @@ internal class MainActivity : ComponentActivity() {
         sendButton.isEnabled = blockReason == null
         sendButton.alpha = if (sendButton.isEnabled) 1f else .35f
         val sendAction = when {
+            command?.prompt?.isEmpty() == true -> "切换计划模式"
             canWait -> "等待发送"
             running -> "排队发送"
             else -> "发送消息"
@@ -5224,6 +5556,7 @@ internal class MainActivity : ComponentActivity() {
         }
         preservePendingDraft(value)
         restoreDraft(ComposerRestoreToken(composerBinding, composerEditVersion))
+        value.mode?.let { store.saveComposerMode(composerBinding, pathKey(composerBinding.cwd), it) }
         outbox.confirmed(value.id); persistOutbox()
         sendMessage(value.steer && running)
     }
@@ -5271,6 +5604,10 @@ internal class MainActivity : ComponentActivity() {
         if (binding != composerBinding) {
             // Only an unassigned workspace can follow discovery of the device default.
             if (previous.binding.cwd.isEmpty() && binding.cwd.isNotEmpty()) {
+                store.composerMode(previous.binding, pathKey(previous.binding.cwd))?.let { mode ->
+                    if (store.composerMode(binding, pathKey(binding.cwd)) == null) store.saveComposerMode(binding, pathKey(binding.cwd), mode)
+                    store.saveComposerMode(previous.binding, pathKey(previous.binding.cwd), null)
+                }
                 outbox.moveQueued(previous.binding, binding, ::pathKey)
                 persistOutbox()
             }
@@ -5359,24 +5696,12 @@ internal class MainActivity : ComponentActivity() {
     }
 
     /** Persist confirmed items immediately; a later authoritative snapshot can fill omitted details. */
-    private fun cacheTurn(turn: JSONObject) {
+    private fun cacheTurn(turn: JSONObject, acknowledgedText: String = "") {
         val thread = currentThread ?: return
         val id = turn.string("id")
         if (id.isEmpty() || thread.string("id") != currentThreadId || archivedThreadId == currentThreadId) return
-        val existing = thread.arrayAt("turns")
-        val previous = (0 until existing.length()).mapNotNull(existing::optJSONObject)
-        val merged = LinkedHashMap<String, JSONObject>()
-        previous.firstOrNull { it.string("id") == id }?.arrayAt("items")?.let { values ->
-            for (i in 0 until values.length()) values.optJSONObject(i)?.let { merged[it.string("id").ifEmpty { "older-$i" }] = it }
-        }
-        val values = turn.arrayAt("items")
-        for (i in 0 until values.length()) values.optJSONObject(i)?.let { merged[it.string("id").ifEmpty { "latest-$i" }] = it }
-        adapter.snapshot().filter { it.turnId == id }.forEach { row -> items[row.id]?.let { merged[row.id] = it } }
-        val value = JSONObject(turn.toString()).put("items", JSONArray(merged.values))
-        val updated = if (previous.any { it.string("id") == id }) {
-            previous.map { if (it.string("id") == id) value else it }
-        } else previous + value
-        thread.put("turns", JSONArray(updated))
+        val liveItems = adapter.snapshot().filter { it.turnId == id }.mapNotNull { row -> items[row.id] }
+        thread.put("turns", mergeCachedTurn(thread, turn, liveItems, acknowledgedText).arrayAt("turns"))
         cacheConversation(thread)
     }
 

@@ -15,20 +15,23 @@ internal class ConversationCache(context: Context) {
     private fun deviceDirectory(agent: String) = File(directory, key(agent))
     private fun file(agent: String, thread: String) = AtomicFile(File(deviceDirectory(agent), key(thread)))
 
-    fun read(agent: String, thread: String): JSONObject? = runCatching {
-        JSONObject(file(agent, thread).readFully().decodeToString())
-    }.getOrNull()
+    fun read(agent: String, thread: String): JSONObject? = synchronized(diskLock) {
+        runCatching { JSONObject(file(agent, thread).readFully().decodeToString()) }.getOrNull()
+    }
 
-    fun readIndex(agent: String): ConversationIndex? = runCatching {
-        ConversationIndex.fromJson(JSONObject(AtomicFile(File(deviceDirectory(agent), "index.json")).readFully().decodeToString()))
-    }.getOrNull()
+    fun readIndex(agent: String): ConversationIndex? = synchronized(diskLock) {
+        runCatching {
+            ConversationIndex.fromJson(JSONObject(AtomicFile(File(deviceDirectory(agent), "index.json")).readFully().decodeToString()))
+        }.getOrNull()
+    }
 
     fun writeIndex(agent: String, index: ConversationIndex) {
         val snapshot = index.toJson().toString()
         worker.execute { runCatching { writeFile(AtomicFile(File(deviceDirectory(agent), "index.json")), snapshot) } }
     }
 
-    private fun writeFile(file: AtomicFile, snapshot: String) {
+    // AtomicFile.openRead may remove a concurrent writer's .new file.
+    private fun writeFile(file: AtomicFile, snapshot: String) = synchronized(diskLock) {
         file.baseFile.parentFile?.mkdirs()
         val output = file.startWrite()
         try {
@@ -40,16 +43,24 @@ internal class ConversationCache(context: Context) {
         }
     }
 
-    fun write(agent: String, thread: String, snapshot: String) {
-        if (snapshot.length > 2_000_000) return
+    fun update(agent: String, thread: String, change: (JSONObject?) -> JSONObject) {
         worker.execute {
-            val device = deviceDirectory(agent)
             runCatching {
-                writeFile(file(agent, thread), snapshot)
-                device.listFiles()?.filter { it.name.length == 64 }
-                    ?.sortedByDescending(File::lastModified)?.drop(40)?.forEach { AtomicFile(it).delete() }
+                val snapshot = change(read(agent, thread)).toString()
+                if (snapshot.length <= 2_000_000) writeTranscript(agent, thread, snapshot)
             }
         }
+    }
+
+    fun write(agent: String, thread: String, snapshot: String) {
+        if (snapshot.length > 2_000_000) return
+        worker.execute { runCatching { writeTranscript(agent, thread, snapshot) } }
+    }
+
+    private fun writeTranscript(agent: String, thread: String, snapshot: String) = synchronized(diskLock) {
+        writeFile(file(agent, thread), snapshot)
+        deviceDirectory(agent).listFiles()?.filter { it.name.length == 64 }
+            ?.sortedByDescending(File::lastModified)?.drop(40)?.forEach { AtomicFile(it).delete() }
     }
 
     fun remove(agent: String, thread: String) {
@@ -66,6 +77,7 @@ internal class ConversationCache(context: Context) {
 
     companion object {
         private val worker = Executors.newSingleThreadExecutor()
+        private val diskLock = Any()
     }
 }
 

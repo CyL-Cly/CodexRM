@@ -119,4 +119,24 @@ class OutboxTest {
         assertEquals(true, state.cancelQueued("first"))
         assertEquals("second", state.next(here) { it }?.id)
     }
+    @Test fun otherConversationsAreIndependentAndKeepTheirOriginalMode() {
+        fun queued(id: String, thread: String, mode: ComposerMode? = null, path: String = "/work") =
+            PendingSend(id, "agent", thread, path, id, emptyList(), "", false, "", 1L, mode = mode)
+        val current = ComposerBinding("agent", "visible", "/work")
+        val outbox = OutboxState()
+        outbox.enqueue(queued("visible-1", "visible"))
+        outbox.enqueue(queued("uncertain", "blocked"))
+        outbox.failed("uncertain", outcomeUnknown = true)
+        outbox.enqueue(queued("blocked-2", "blocked"))
+        outbox.enqueue(queued("other-1", "other", ComposerMode.PLAN))
+        outbox.enqueue(queued("other-2", "other", ComposerMode.DEFAULT))
+        outbox.enqueue(queued("new-workspace", "", path = "/elsewhere"))
+        val restored = OutboxState(outbox.values().map { PendingSend.fromJson(it.toJson())!! })
+        assertEquals("other-1", restored.nextOther(current, { it }) { true }?.id)
+        assertEquals(ComposerMode.PLAN, restored.nextOther(current, { it }) { true }?.mode)
+        assertEquals("new-workspace", restored.nextOther(current, { it }) { it.threadId != "other" }?.id)
+        restored.confirmed("other-1")
+        assertEquals(ComposerMode.DEFAULT, restored.nextOther(current, { it }) { true }?.mode)
+    }
+
 }
