@@ -137,6 +137,7 @@ internal class MainActivity : ComponentActivity() {
 
     private lateinit var chatBody: View
     private var transferPage: View? = null
+    private var transferSurface: ChatHeaderSurface? = null
     private lateinit var mainRoot: SidebarSwipeLayout
     private val quotaPrefs by lazy { getSharedPreferences("agy-quota", MODE_PRIVATE) }
     private var quotaOverlay: AgyQuotaOverlay? = null
@@ -145,7 +146,6 @@ internal class MainActivity : ComponentActivity() {
     private lateinit var contentRoot: LinearLayout
     private lateinit var chatSurface: ChatHeaderSurface
     private lateinit var topbar: LinearLayout
-    private lateinit var topbarNavigation: FrameLayout
     private lateinit var topbarIdentity: LinearLayout
     private lateinit var topbarAvatar: IconView
     private lateinit var topbarMenu: FrameLayout
@@ -302,6 +302,7 @@ internal class MainActivity : ComponentActivity() {
         var progress = 0f
         var invalidated = false
         var completion: ValueAnimator? = null
+        var completingBack = false
     }
 
     private var backGesture: BackGesture? = null
@@ -309,7 +310,7 @@ internal class MainActivity : ComponentActivity() {
     private val backCallback: Any? = SystemBackCompat.createCallback(
         onStarted = ::startBackGesture,
         onProgressed = ::progressBackGesture,
-        onCancelled = { finishBackGesture(commit = false) },
+        onCancelled = ::cancelSystemBack,
         onBack = ::invokeSystemBack,
     )
     private var collapsedPaths = mutableSetOf<String>()
@@ -769,7 +770,7 @@ internal class MainActivity : ComponentActivity() {
         updateDirectFiles()
         mainRoot = SidebarSwipeLayout(
             this,
-            canOpenSidebar = { mainVisible && quotaOverlay == null && !sidebarOpen && !readingMode },
+            canOpenSidebar = { mainVisible && quotaOverlay == null && !sidebarOpen && !readingMode && transferPage == null },
             startSidebarDrag = {
                 sidebar.animate().cancel()
                 sidebarShade.animate().cancel()
@@ -786,7 +787,7 @@ internal class MainActivity : ComponentActivity() {
         contentRoot = Ui.column(this)
         chatSurface = ChatHeaderSurface(this, contentRoot)
         mainRoot.addView(chatSurface, FrameLayout.LayoutParams(-1, -1))
-        buildTopbar()
+        chatSurface.addHeader(buildTopbar())
         val body = Ui.column(this)
         chatBody = body
         contentRoot.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -879,59 +880,71 @@ internal class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun buildTopbar() {
+    private fun buildTopbar(forTransfers: Boolean = false): LinearLayout {
         val pill = Ui.dp(this, ChatHeaderSurface.PILL_DP)
         val gap = Ui.dp(this, 6)
-        topbar = Ui.column(this, false).apply {
+        val bar = Ui.column(this, false).apply {
             gravity = Gravity.CENTER_VERTICAL
             val inset = Ui.dp(context, 8)
             setPaddingRelative(inset, 0, inset, 0)
             // Prevent a tap in the gaps from activating a message under the header.
             setOnTouchListener { _, _ -> true }
         }
-        topbarNavigation = Ui.iconButton(this, "menu-minimal", "打开侧栏") {
-            if (transferPage != null) closeTransfers() else toggleSidebar()
+        val navigation = Ui.iconButton(this,
+            if (forTransfers) "back" else "menu-minimal",
+            if (forTransfers) "返回聊天" else "打开侧栏",
+        ) {
+            if (forTransfers) closeTransfers() else toggleSidebar()
         }.apply {
             background = ChatHeaderSurface.pillBackground(context)
             (getChildAt(0) as IconView).setColor(Ui.TEXT)
         }
-        topbar.addView(topbarNavigation, LinearLayout.LayoutParams(pill, pill))
-        topbarTitle = Ui.text(this, "CodexRM", 16f, bold = true).apply {
+        bar.addView(navigation, LinearLayout.LayoutParams(pill, pill))
+        val title = Ui.text(this, if (forTransfers) "文件传输助手" else "CodexRM", 16f, bold = true).apply {
             isSingleLine = true
             includeFontPadding = false
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        topbarStatus = Ui.text(this, "", 12f, Ui.MUTED).apply {
+        val status = Ui.text(this, "", 12f, Ui.MUTED).apply {
+            if (forTransfers) visibility = View.GONE
             isSingleLine = true
             includeFontPadding = false
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        topbarAvatar = IconView(this, "terminal", if (Ui.dark) 0xffbadcff.toInt() else 0xff254d72.toInt()).apply {
+        val avatar = IconView(this, if (forTransfers) "transfer" else "terminal", if (Ui.dark) 0xffbadcff.toInt() else 0xff254d72.toInt()).apply {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        topbarIdentity = Ui.column(this, false).apply {
+        val identity = Ui.column(this, false).apply {
             gravity = Gravity.CENTER_VERTICAL
             val avatarPad = Ui.dp(context, 7)
             setPaddingRelative(avatarPad, 0, Ui.dp(context, 12), 0)
             background = ChatHeaderSurface.pillBackground(context)
-            setOnClickListener { renameCurrentThread() }
+            if (!forTransfers) setOnClickListener { renameCurrentThread() }
             addView(FrameLayout(context).apply {
-                addView(topbarAvatar, FrameLayout.LayoutParams(Ui.dp(context, 19), Ui.dp(context, 19), Gravity.CENTER))
+                addView(avatar, FrameLayout.LayoutParams(Ui.dp(context, 19), Ui.dp(context, 19), Gravity.CENTER))
                 background = Ui.rounded(if (Ui.dark) 0xff304d68.toInt() else 0xffdcebf9.toInt(), Ui.dp(context, 17).toFloat())
             }, LinearLayout.LayoutParams(Ui.dp(context, 34), Ui.dp(context, 34)))
             addView(Ui.column(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                addView(topbarTitle, LinearLayout.LayoutParams(-1, -2))
-                addView(topbarStatus, LinearLayout.LayoutParams(-1, -2))
+                addView(title, LinearLayout.LayoutParams(-1, -2))
+                addView(status, LinearLayout.LayoutParams(-1, -2))
             }, LinearLayout.LayoutParams(0, -1, 1f).apply { marginStart = Ui.dp(context, 8) })
         }
-        topbar.addView(topbarIdentity, LinearLayout.LayoutParams(0, pill, 1f).apply { marginStart = gap; marginEnd = gap })
-        topbarMenu = Ui.iconButton(this, "more-vertical", "顶栏更多操作", onClick = ::showTopbarMenu).apply {
+        bar.addView(identity, LinearLayout.LayoutParams(0, pill, 1f).apply { marginStart = gap; marginEnd = gap })
+        val menu = Ui.iconButton(this, "more-vertical", "顶栏更多操作", onClick = ::showTopbarMenu).apply {
             background = ChatHeaderSurface.pillBackground(context)
             (getChildAt(0) as IconView).setColor(Ui.TEXT)
         }
-        topbar.addView(topbarMenu, LinearLayout.LayoutParams(pill, pill))
-        chatSurface.addHeader(topbar)
+        bar.addView(menu, LinearLayout.LayoutParams(pill, pill))
+        if (!forTransfers) {
+            topbar = bar
+            topbarIdentity = identity
+            topbarAvatar = avatar
+            topbarTitle = title
+            topbarStatus = status
+            topbarMenu = menu
+        }
+        return bar
     }
 
     private fun showTopbarMenu(anchor: View) {
@@ -950,7 +963,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun updateTopbarLayout() {
-        val visible = !readingMode || transferPage != null
+        val visible = !readingMode
         topbar.visibility = if (visible) View.VISIBLE else View.GONE
         val headerHeight = if (visible) Ui.dp(this, ChatHeaderSurface.HEIGHT_DP) else 0
         val hasDiffBanner = diffButton.visibility == View.VISIBLE
@@ -4400,6 +4413,7 @@ internal class MainActivity : ComponentActivity() {
             if (area == null || area == AppearanceArea.CHAT) {
                 mainRoot.background = appearance.drawable(AppearanceArea.CHAT)
                 chatSurface.invalidate()
+                transferSurface?.invalidate()
             }
             if (area == null || area == AppearanceArea.SIDEBAR) sidebar.background = appearance.drawable(AppearanceArea.SIDEBAR)
             if (area == null) {
@@ -5440,19 +5454,8 @@ internal class MainActivity : ComponentActivity() {
         connectionNotice.setOnClickListener { showConnectionActions() }
         updateDiffButton()
         val hasOpenThread = currentThreadId.isNotEmpty()
-        val inTransfers = transferPage != null
-        (topbarNavigation.getChildAt(0) as IconView).setIcon(if (inTransfers) "back" else "menu-minimal")
-        topbarNavigation.contentDescription = if (inTransfers) "返回聊天" else "打开侧栏"
-        topbarAvatar.setIcon(when {
-            inTransfers -> "transfer"
-            hasOpenThread -> "chat"
-            else -> "terminal"
-        })
-        topbarTitle.text = when {
-            inTransfers -> "文件传输助手"
-            hasOpenThread -> currentThread?.string("name").orEmpty().ifBlank { "无题" }
-            else -> "CodexRM"
-        }
+        topbarAvatar.setIcon(if (hasOpenThread) "chat" else "terminal")
+        topbarTitle.text = if (hasOpenThread) currentThread?.string("name").orEmpty().ifBlank { "无题" } else "CodexRM"
         val status = when {
             running && online -> "Codex 正在处理…"
             online && loaded -> "设备在线"
@@ -5461,8 +5464,7 @@ internal class MainActivity : ComponentActivity() {
         }
         val deviceName = device?.serverName?.takeIf { it.isNotBlank() }
         topbarStatus.text = if (!hasOpenThread && deviceName != null) "$status · $deviceName" else status
-        topbarStatus.visibility = if (inTransfers) View.GONE else View.VISIBLE
-        val canRename = hasOpenThread && !loading && !inTransfers
+        val canRename = hasOpenThread && !loading
         topbarIdentity.apply {
             isClickable = canRename
             isFocusable = canRename
@@ -5937,12 +5939,24 @@ internal class MainActivity : ComponentActivity() {
         if (device == null) { toast("请先配对一台电脑"); return }
         composer.clearFocus()
         WindowCompat.getInsetsController(window, mainRoot).hide(WindowInsetsCompat.Type.ime())
-        chatBody.visibility = View.GONE
         val page = transfers.createPage()
+        val surface = ChatHeaderSurface(this, page, wallpaperHost = mainRoot).apply {
+            // Put the transfer controls below the header while moving both as one layer.
+            page.layoutParams = (page.layoutParams as FrameLayout.LayoutParams).apply {
+                topMargin = Ui.dp(this@MainActivity, ChatHeaderSurface.HEIGHT_DP)
+            }
+            addHeader(buildTopbar(forTransfers = true))
+        }
+        val host = FrameLayout(this).apply {
+            // Do not send touches through the revealed part of the chat during a swipe.
+            isClickable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            addView(surface, backPageParams())
+        }
         transferPage = page
-        contentRoot.addView(page, LinearLayout.LayoutParams(-1, 0, 1f).apply {
-            topMargin = Ui.dp(this@MainActivity, ChatHeaderSurface.HEIGHT_DP)
-        })
+        transferSurface = surface
+        chatSurface.visibility = View.INVISIBLE
+        mainRoot.addView(host, mainRoot.indexOfChild(chatSurface) + 1, backPageParams())
         updateTopbarLayout()
         updateControls()
         updateBackHandling()
@@ -5950,14 +5964,16 @@ internal class MainActivity : ComponentActivity() {
 
     private fun closeTransfers() {
         val page = transferPage ?: return
+        if (backGesture?.target == BackTarget.TRANSFERS) invalidateBackPreview()
         transferPage = null
         if (page.hasFocus()) {
             page.findFocus()?.clearFocus()
             WindowCompat.getInsetsController(window, mainRoot).hide(WindowInsetsCompat.Type.ime())
         }
-        contentRoot.removeView(page)
+        (transferSurface?.parent as? View)?.let(mainRoot::removeView)
+        transferSurface = null
         transfers.detachPage()
-        chatBody.visibility = View.VISIBLE
+        chatSurface.visibility = View.VISIBLE
         updateTopbarLayout()
         updateControls()
         updateBackHandling()
@@ -6684,14 +6700,15 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun startBackGesture(progress: Float, fromRightEdge: Boolean) {
-        if (backGesture != null) finishBackGesture(commit = backGesture?.completion != null)
+        backGesture?.let { finishBackGesture(commit = it.completingBack) }
         val target = currentBackTarget() ?: return
+        val direction = if (fromRightEdge) -1 else 1
         val preview = when (target) {
             BackTarget.QUOTA -> null
             BackTarget.DEVICES -> panelBackPreview(deviceDropdown, -Ui.dp(this, 16).toFloat())
             BackTarget.SIDEBAR -> sidebarBackPreview()
-            BackTarget.TRANSFERS -> null
-            BackTarget.PAIR -> pairBackPreview(if (fromRightEdge) -1 else 1)
+            BackTarget.TRANSFERS -> transferBackPreview(direction)
+            BackTarget.PAIR -> pairBackPreview(direction)
         }
         backGesture = BackGesture(target, preview)
         progressBackGesture(progress)
@@ -6727,6 +6744,24 @@ internal class MainActivity : ComponentActivity() {
     private fun backPageParams() = FrameLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
     )
+
+    private fun transferBackPreview(direction: Int): BackPreview? {
+        val surface = transferSurface?.takeIf { it.width > 0 } ?: return null
+        val previousAccessibility = chatSurface.importantForAccessibility
+        val previousFocusability = chatSurface.descendantFocusability
+        chatSurface.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        chatSurface.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        chatSurface.visibility = View.VISIBLE
+        return BackPreview(
+            draw = { progress -> surface.translationX = direction * surface.width * progress },
+            restore = { committing ->
+                surface.translationX = 0f
+                if (!committing) chatSurface.visibility = View.INVISIBLE
+                chatSurface.importantForAccessibility = previousAccessibility
+                chatSurface.descendantFocusability = previousFocusability
+            },
+        )
+    }
 
     private fun pairBackPreview(direction: Int): BackPreview? {
         val page = pairPage ?: return null
@@ -6770,19 +6805,42 @@ internal class MainActivity : ComponentActivity() {
             currentBackTarget()?.let(::performBack)
             return
         }
-        val preview = gesture.preview
-        if (gesture.invalidated || gesture.completion != null || preview == null || gesture.progress >= 1f) {
-            finishBackGesture(commit = true)
+        if (gesture.completion != null) {
+            if (!gesture.completingBack) {
+                finishBackGesture(commit = false)
+                currentBackTarget()?.let(::performBack)
+            }
             return
         }
-        // The platform may commit before handing us progress 1 (for example after a fling).
-        val completion = ValueAnimator.ofFloat(gesture.progress, 1f).apply {
-            duration = (150 * (1f - gesture.progress)).toLong().coerceIn(50, 150)
+        settleBackGesture(gesture, commit = true)
+    }
+
+    private fun cancelSystemBack() {
+        val gesture = backGesture ?: return
+        if (gesture.target == BackTarget.TRANSFERS && gesture.completion == null) {
+            settleBackGesture(gesture, commit = false)
+        } else {
+            finishBackGesture(commit = false)
+        }
+    }
+
+    private fun settleBackGesture(gesture: BackGesture, commit: Boolean) {
+        val endProgress = if (commit) 1f else 0f
+        val preview = gesture.preview
+        if (gesture.invalidated || preview == null || gesture.progress == endProgress) {
+            finishBackGesture(commit)
+            return
+        }
+        // The platform may invoke before reaching the end of the slide (e.g. on a fling).
+        val distance = kotlin.math.abs(endProgress - gesture.progress)
+        val completion = ValueAnimator.ofFloat(gesture.progress, endProgress).apply {
+            duration = (150 * distance).toLong().coerceIn(50, 150)
             addUpdateListener { preview.draw(it.animatedValue as Float) }
             addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) = finishBackGesture(commit = true)
+                override fun onAnimationEnd(animation: Animator) = finishBackGesture(commit)
             })
         }
+        gesture.completingBack = commit
         gesture.completion = completion
         completion.start()
     }

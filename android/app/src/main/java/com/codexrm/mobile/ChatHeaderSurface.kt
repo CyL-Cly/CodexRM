@@ -17,14 +17,37 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 
 /** Draw the same chat content below the header and, blurred, inside its three pills. */
-internal class ChatHeaderSurface(context: Context, private val content: View) : FrameLayout(context) {
+internal class ChatHeaderSurface(
+    context: Context,
+    private val content: View,
+    private val wallpaperHost: View? = null,
+) : FrameLayout(context) {
     private lateinit var header: LinearLayout
     private val pillPath = Path()
     private val blurRadius = Ui.dp(context, 14).toFloat()
     private val blur = if (Build.VERSION.SDK_INT >= 31) Blur(blurRadius) else null
 
     init {
+        if (wallpaperHost != null) setWillNotDraw(false)
         addView(content, LayoutParams(-1, -1))
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (wallpaperHost != null) drawWallpaper(canvas)
+    }
+
+    private fun drawWallpaper(canvas: Canvas) {
+        val save = canvas.save()
+        canvas.clipRect(0, 0, width, height)
+        canvas.drawColor(Ui.BACKGROUND)
+        // Both layers use the inset-aware root's wallpaper. For a sliding page, use its
+        // layout offset (not translationX) so the wallpaper moves with the page.
+        val host = wallpaperHost ?: (parent as? View)
+        val wrapper = if (wallpaperHost != null) parent as? View else null
+        canvas.translate(-(left + (wrapper?.left ?: 0)).toFloat(), -(top + (wrapper?.top ?: 0)).toFloat())
+        host?.background?.draw(canvas)
+        canvas.restoreToCount(save)
     }
 
     fun addHeader(header: LinearLayout) {
@@ -46,15 +69,7 @@ internal class ChatHeaderSurface(context: Context, private val content: View) : 
         if (sampleHeight <= 0) return
         val sample = layer.begin(width, sampleHeight)
         try {
-            sample.drawColor(Ui.BACKGROUND)
-            // The wallpaper belongs to the inset-aware parent, so keep its original alignment.
-            val root = parent as? View
-            if (root != null) {
-                val save = sample.save()
-                sample.translate(-left.toFloat(), -top.toFloat())
-                root.background?.draw(sample)
-                sample.restoreToCount(save)
-            }
+            drawWallpaper(sample)
             // Reuse the content child's hardware display list, not a bitmap capture or the header itself.
             super.drawChild(sample, content, drawingTime)
         } finally {

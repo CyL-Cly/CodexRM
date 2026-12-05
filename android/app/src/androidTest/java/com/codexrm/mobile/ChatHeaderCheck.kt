@@ -45,8 +45,8 @@ internal object ChatHeaderCheck {
             fun call(name: String) = screen.javaClass.getDeclaredMethod(name).apply { isAccessible = true }.invoke(screen)
             fun header() = field("topbar").get(screen) as ViewGroup
             fun navigation() = header().getChildAt(0) as ViewGroup
-            fun navigationIcon() = IconView::class.java.getDeclaredField("icon").apply { isAccessible = true }
-                .get(navigation().getChildAt(0)) as String
+            fun navigationIcon(button: ViewGroup = navigation()) = IconView::class.java.getDeclaredField("icon")
+                .apply { isAccessible = true }.get(button.getChildAt(0)) as String
             fun checkSidebarButton() {
                 check(navigationIcon() == "menu-minimal")
                 check(navigation().performClick() && field("sidebarOpen").getBoolean(screen))
@@ -55,6 +55,24 @@ internal object ChatHeaderCheck {
             }
             fun label() = (field("topbarTitle").get(screen) as TextView).text.toString()
             fun settle() { test.waitForIdleSync(); SystemClock.sleep(250) }
+            fun transferSurface() = field("transferSurface").get(screen) as ViewGroup
+            fun transferNavigation() = (transferSurface().getChildAt(1) as ViewGroup).getChildAt(0) as ViewGroup
+            fun previewTransferBack(fromRight: Boolean) {
+                val surface = transferSurface()
+                val chat = field("chatSurface").get(screen) as View
+                val accessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                val previousX = chat.translationX
+                val direction = if (fromRight) -1 else 1
+                check(surface.width > 0 && !chat.isShown)
+                screen.javaClass.getDeclaredMethod("startBackGesture", Float::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+                    .apply { isAccessible = true }.invoke(screen, 0f, fromRight)
+                screen.javaClass.getDeclaredMethod("progressBackGesture", Float::class.javaPrimitiveType)
+                    .apply { isAccessible = true }.invoke(screen, 0.4f)
+                check(surface.translationX == direction * surface.width * 0.4f && surface.translationY == 0f)
+                check(surface.scaleX == 1f && surface.scaleY == 1f && surface.alpha == 1f)
+                check(surface.getChildAt(1).translationX == 0f) // Header moves with the same page layer.
+                check(chat.isShown && chat.translationX == previousX && chat.importantForAccessibility == accessibility)
+            }
             fun shot(name: String) {
                 settle()
                 val full = checkNotNull(test.uiAutomation.takeScreenshot())
@@ -145,10 +163,32 @@ internal object ChatHeaderCheck {
             }
             clickMenuEntry("文件传输助手")
             ui {
-                check(label() == "文件传输助手" && (field("transferPage").get(screen) as View).isShown)
-                check(header().getChildAt(0).contentDescription == "返回聊天")
-                check(navigationIcon() == "back")
-                check(navigation().performClick())
+                check((field("transferPage").get(screen) as View).isShown)
+                check(transferNavigation().contentDescription == "返回聊天")
+                check(navigationIcon(transferNavigation()) == "back")
+                val titles = arrayListOf<View>()
+                transferSurface().findViewsWithText(titles, "文件传输助手", View.FIND_VIEWS_WITH_TEXT)
+                check(titles.any { it is TextView && it.text == "文件传输助手" })
+            }
+            val page = ui { field("transferPage").get(screen) }
+            val history = ui { field("currentThreadId").get(screen) }
+            ui { previewTransferBack(fromRight = false) }
+            shot("transfer-back-preview")
+            ui { call("cancelSystemBack") }
+            settle()
+            ui {
+                check(field("transferPage").get(screen) === page)
+                check(transferSurface().translationX == 0f && transferSurface().isShown)
+                check(!(field("chatSurface").get(screen) as View).isShown)
+                previewTransferBack(fromRight = true)
+                call("invokeSystemBack")
+            }
+            settle()
+            ui {
+                check(field("transferPage").get(screen) == null && field("currentThreadId").get(screen) == history)
+                check(header().isShown && label() == "聊天顶栏")
+                call("openTransfers")
+                check(transferNavigation().performClick())
                 check(label() == "聊天顶栏" && field("transferPage").get(screen) == null)
                 check(navigationIcon() == "menu-minimal")
                 screen.javaClass.getDeclaredMethod("setDarkThemeMode", DarkThemeMode::class.java)
@@ -193,7 +233,7 @@ internal object ChatHeaderCheck {
             }
             clickMenuEntry("新会话")
             ui { check(label() == "CodexRM" && field("currentThreadId").get(screen) == "") }
-            test.finish(Activity.RESULT_OK, Bundle().apply { putString("stream", "\nChat header: capsule layout, themes, GPU blur (API 31+), sidebar, overflow, transfer back and reading mode OK\n") })
+            test.finish(Activity.RESULT_OK, Bundle().apply { putString("stream", "\nChat header: capsule layout, themes, GPU blur (API 31+), sidebar, overflow, predictive transfer back and reading mode OK\n") })
         } catch (error: Throwable) {
             test.finish(Activity.RESULT_CANCELED, Bundle().apply { putString("stream", "\n${error.stackTraceToString()}\n") })
         } finally { activity?.let { test.runOnMainSync { it.finish() } } }
