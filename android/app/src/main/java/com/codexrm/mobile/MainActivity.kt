@@ -139,6 +139,10 @@ internal class MainActivity : ComponentActivity() {
     private lateinit var chatBody: View
     private var transferPage: View? = null
     private lateinit var mainRoot: SidebarSwipeLayout
+    private val quotaPrefs by lazy { getSharedPreferences("agy-quota", MODE_PRIVATE) }
+    private var quotaOverlay: AgyQuotaOverlay? = null
+    private var quotaRequest: Any? = null
+    private var quotaError = false
     private lateinit var contentRoot: LinearLayout
     private lateinit var topbar: LinearLayout
     private lateinit var composerZone: LinearLayout
@@ -288,7 +292,7 @@ internal class MainActivity : ComponentActivity() {
     private var generation = 0
     private var openGeneration = 0
     private var sidebarOpen = false
-    private enum class BackTarget { DEVICES, SIDEBAR, TRANSFERS, PAIR }
+    private enum class BackTarget { QUOTA, DEVICES, SIDEBAR, TRANSFERS, PAIR }
 
     private class BackPreview(val draw: (Float) -> Unit, val restore: (committing: Boolean) -> Unit)
 
@@ -674,6 +678,7 @@ internal class MainActivity : ComponentActivity() {
                 val paired = routed.copy(secureKey = key)
                 expiredAgentIds.remove(paired.agentId)
                 val old = devices.firstOrNull { it.agentId == paired.agentId }
+                if (old != null && quotaKey(old) != quotaKey(paired)) quotaPrefs.edit().remove(quotaKey(old)).apply()
                 devices.removeAll { it.agentId == paired.agentId }; devices.add(0, paired)
                 store.save(devices); store.selectedId = paired.agentId; store.lastServer = paired.serverUrl
                 disconnect()
@@ -744,6 +749,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun buildMain() {
+        closeQuota()
         mainBuilt = true
         sidebarOpen = false
         devicesExpanded = false
@@ -757,7 +763,7 @@ internal class MainActivity : ComponentActivity() {
         updateDirectFiles()
         mainRoot = SidebarSwipeLayout(
             this,
-            canOpenSidebar = { mainVisible && !sidebarOpen && !readingMode },
+            canOpenSidebar = { mainVisible && quotaOverlay == null && !sidebarOpen && !readingMode },
             startSidebarDrag = {
                 sidebar.animate().cancel()
                 sidebarShade.animate().cancel()
@@ -765,6 +771,8 @@ internal class MainActivity : ComponentActivity() {
             },
             moveSidebar = ::drawSidebar,
             finishSidebarDrag = { open -> if (open) openSidebar() else closeSidebar() },
+            canOpenQuota = { mainVisible && !sidebarOpen && quotaOverlay == null && transferPage == null && device?.let(::isAgyDevice) == true },
+            openQuota = ::showQuota,
         ).apply {
             setBackgroundColor(Ui.BACKGROUND)
         }
@@ -1392,10 +1400,16 @@ internal class MainActivity : ComponentActivity() {
                     }
                 }
                 renderDevices()
+                if (!online && wasOnline) {
+                    quotaRequest = null
+                    quotaError = false
+                    renderQuota()
+                }
                 // A fast restart can replace the peer without an intervening offline status.
                 if (online && (!wasOnline || (versionChanged && current.pendingAgentUpdateFrom.isNotBlank()))) {
                     conversationPrefs.edit().putLong("seen:${current.agentId}", System.currentTimeMillis()).apply()
                     bootstrap()
+                    refreshQuota()
                 } else {
                     if (!online && wasOnline) abandonBackgroundDelivery()
                     updateControls()
@@ -1443,6 +1457,9 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun disconnect() {
+        quotaRequest = null
+        quotaError = false
+        closeQuota()
         handler.removeCallbacks(checkPhoneBackground)
         generation++
         abandonBackgroundDelivery()
@@ -1621,6 +1638,55 @@ internal class MainActivity : ComponentActivity() {
         return listVersion
     }
 
+    private fun isAgyDevice(item: Device): Boolean = item.agentId != LocalCodex.AGENT &&
+        item.serverName.equals("Antigravity", ignoreCase = true)
+
+    private fun quotaKey(item: Device): String = "${item.serverUrl}|${item.agentId}|${item.clientId}"
+
+    private fun showQuota(x: Float, y: Float) {
+        if (quotaOverlay != null) return
+        quotaOverlay = AgyQuotaOverlay(this, x - mainRoot.paddingLeft, y - mainRoot.paddingTop, ::closeQuota)
+            .also { mainRoot.addView(it, backPageParams()) }
+        contentRoot.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        renderQuota()
+        updateBackHandling()
+        refreshQuota()
+    }
+
+    private fun closeQuota() {
+        val overlay = quotaOverlay ?: return
+        quotaOverlay = null
+        mainRoot.removeView(overlay)
+        contentRoot.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        updateBackHandling()
+    }
+
+    private fun renderQuota() {
+        val overlay = quotaOverlay ?: return
+        val item = device ?: return
+        val cached = quotaPrefs.getString(quotaKey(item), null)
+            ?.let { runCatching { JSONObject(it) }.getOrNull() }?.let(AgyQuotaSnapshot::from)
+        overlay.render(cached, online, quotaRequest != null, quotaError)
+    }
+
+    private fun refreshQuota() {
+        val item = device?.takeIf(::isAgyDevice) ?: return
+        val connection = client ?: return
+        if (!online || quotaRequest != null) return
+        val token = Any()
+        quotaRequest = token
+        quotaError = false
+        renderQuota()
+        connection.request("agy/quota/read", timeoutMs = 20_000) { result, _ ->
+            if (device !== item || client !== connection || quotaRequest !== token) return@request
+            quotaRequest = null
+            val snapshot = result?.let(AgyQuotaSnapshot::from)
+            quotaError = snapshot == null
+            if (snapshot != null) quotaPrefs.edit().putString(quotaKey(item), result.toString()).apply()
+            renderQuota()
+        }
+    }
+
     private fun loadModels(refresh: Boolean = false) {
         if (!online) return
         val requestGeneration = generation
@@ -1628,7 +1694,12 @@ internal class MainActivity : ComponentActivity() {
         if (info.optBoolean("providerModels")) {
             rpc("codexrm/model/list") { result, error ->
                 if (requestGeneration != generation || sequence != modelLoadSequence) return@rpc
-                if (result != null) parseProviderModels(result, showWarnings = refresh || !modelCatalogLoaded)
+                if (result != null) {
+                    if (device?.let(::isAgyDevice) == true) {
+                        result.arrayAt("providers").optJSONObject(0)?.put("name", "Antigravity")
+                    }
+                    parseProviderModels(result, showWarnings = refresh || !modelCatalogLoaded)
+                }
                 if (refresh) toast(if (error == null) "模型列表已刷新" else error.message)
             }
         } else rpc("model/list", JSONObject().put("limit", 100)) { result, _ ->
@@ -5011,6 +5082,7 @@ internal class MainActivity : ComponentActivity() {
             disconnect()
         }
         conversationCache.removeAgent(target.agentId)
+        quotaPrefs.edit().remove(quotaKey(target)).apply()
         conversationPrefs.edit().remove("last:${target.agentId}").remove("seen:${target.agentId}").apply()
         TaskMonitor.enable(this, target.agentId, false)
         devices.removeAll { it.agentId == target.agentId }
@@ -6514,6 +6586,7 @@ internal class MainActivity : ComponentActivity() {
 
 
     private fun currentBackTarget(): BackTarget? = when {
+        mainVisible && quotaOverlay != null -> BackTarget.QUOTA
         mainVisible && sidebarOpen && devicesExpanded -> BackTarget.DEVICES
         mainVisible && sidebarOpen -> BackTarget.SIDEBAR
         mainVisible && transferPage != null -> BackTarget.TRANSFERS
@@ -6522,6 +6595,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun performBack(target: BackTarget) = when (target) {
+        BackTarget.QUOTA -> closeQuota()
         BackTarget.DEVICES -> toggleDevices()
         BackTarget.SIDEBAR -> closeSidebar()
         BackTarget.TRANSFERS -> closeTransfers()
@@ -6532,6 +6606,7 @@ internal class MainActivity : ComponentActivity() {
         if (backGesture != null) finishBackGesture(commit = backGesture?.completion != null)
         val target = currentBackTarget() ?: return
         val preview = when (target) {
+            BackTarget.QUOTA -> null
             BackTarget.DEVICES -> panelBackPreview(deviceDropdown, -Ui.dp(this, 16).toFloat())
             BackTarget.SIDEBAR -> sidebarBackPreview()
             BackTarget.TRANSFERS -> null
