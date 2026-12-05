@@ -104,8 +104,7 @@ internal class MainActivity : ComponentActivity() {
     private var cancelPairVerification: (() -> Unit)? = null
     private var pairOperation = 0
     private var outboxOwnerAgentId = ""
-    private data class DeferredOpen(val agentId: String, val threadId: String, val silent: Boolean, val archived: Boolean)
-    private var pendingOpenThread: DeferredOpen? = null
+    private var pendingOpenThread: DeferredThreadOpen? = null
     private val processPendingOpen = Runnable { drainPendingOpen() }
     private val pendingShares = ArrayDeque<Intent>()
     private var bootstrapListVersion = 0
@@ -249,8 +248,8 @@ internal class MainActivity : ComponentActivity() {
     private val outboxWaitUntil = mutableMapOf<OutboxTarget, Long>()
     private var backgroundDelivery: PendingSend? = null
     private var backgroundSent = false
-    private val backgroundActiveTurns = mutableMapOf<String, String>()
-    private var backgroundCompletedBeforeAck = ""
+    private val backgroundTurns = BackgroundTurnStreams()
+    private val flushBackgroundTurns = Runnable { flushBackgroundTranscript() }
     private var running = false
     private var readOnly = false
     private val providerUnavailable get() = currentThread?.optBoolean("codexrmProviderUnavailable") == true
@@ -1438,7 +1437,10 @@ internal class MainActivity : ComponentActivity() {
                     bootstrap()
                     refreshQuota()
                 } else {
-                    if (!online && wasOnline) abandonBackgroundDelivery()
+                    if (!online && wasOnline) {
+                        flushBackgroundTranscript()
+                        abandonBackgroundDelivery()
+                    }
                     updateControls()
                 }
             }
@@ -1489,9 +1491,10 @@ internal class MainActivity : ComponentActivity() {
         closeQuota()
         handler.removeCallbacks(checkPhoneBackground)
         generation++
+        flushBackgroundTranscript()
         abandonBackgroundDelivery()
         outboxWaitUntil.clear()
-        backgroundActiveTurns.clear()
+        backgroundTurns.clear()
         activePendingSendId.takeIf { it.isNotEmpty() }?.let {
             outbox.failed(it, outcomeUnknown = true)
             activePendingSendId = ""
@@ -2018,6 +2021,8 @@ internal class MainActivity : ComponentActivity() {
 
     private fun newChat(showKeyboard: Boolean = false) {
         if (sending || loading) { toast("请等待当前请求完成"); return }
+        pendingOpenThread = null
+        handler.removeCallbacks(processPendingOpen)
         if (showKeyboard) closeTransfers()
         restoreThreadId = ""
         conversationPrefs.edit().remove("last:${currentAgent()}").apply()
@@ -2067,7 +2072,7 @@ internal class MainActivity : ComponentActivity() {
     ) {
         if (id.isEmpty() || id in deletingThreads) return
         if (loading || sending || bootstrapping || backgroundTargets(id) && backgroundSent) {
-            pendingOpenThread = DeferredOpen(currentAgent(), id, silent, archived)
+            pendingOpenThread = DeferredThreadOpen(currentAgent(), id, silent, archived, openGeneration)
             return
         }
         pendingOpenThread = null
@@ -2117,9 +2122,10 @@ internal class MainActivity : ComponentActivity() {
 
     private fun drainPendingOpen() {
         val pending = pendingOpenThread ?: return
-        if (loading || sending || bootstrapping) return
+        if (!pending.stillRequested(currentAgent(), openGeneration)) { pendingOpenThread = null; return }
+        if (loading || sending || bootstrapping || backgroundTargets(pending.threadId) && backgroundSent) return
         pendingOpenThread = null
-        if (pending.agentId == currentAgent()) openThread(pending.threadId, pending.silent, pending.archived)
+        openThread(pending.threadId, pending.silent, pending.archived)
     }
 
     private fun finishOpenThread(
@@ -2889,6 +2895,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun abandonBackgroundDelivery() {
+        backgroundTurns.abandonAttempt().forEach { cacheBackgroundTurn(it) }
         val value = backgroundDelivery ?: return
         if (backgroundSent) {
             outbox.failed(value.id, outcomeUnknown = true)
@@ -2902,10 +2909,10 @@ internal class MainActivity : ComponentActivity() {
         val transport = client ?: return
         backgroundDelivery = value
         backgroundSent = false
-        backgroundCompletedBeforeAck = ""
         // All async steps use the immutable destination, never the current UI's thread/model/draft.
         fun active() = backgroundDelivery === value && transport === client && online && currentAgent() == value.agentId
         fun finish(defer: Boolean = false) {
+            backgroundTurns.finishAttempt()
             if (defer) outboxWaitUntil[target(value)] = android.os.SystemClock.elapsedRealtime() + 4_000L
             else outboxWaitUntil.remove(target(value))
             backgroundSent = false
@@ -2913,7 +2920,9 @@ internal class MainActivity : ComponentActivity() {
             updateControls()
         }
         fun fail(error: Exception?) {
-            outbox.failed(value.id, error is RpcOutcomeUnknown)
+            val outcomeUnknown = error is RpcOutcomeUnknown
+            if (outcomeUnknown) backgroundTurns.abandonAttempt().forEach { cacheBackgroundTurn(it) }
+            outbox.failed(value.id, outcomeUnknown)
             persistOutbox()
             finish()
         }
@@ -2936,6 +2945,7 @@ internal class MainActivity : ComponentActivity() {
             }
             if (!creating && markSending(destination) == null) { finish(defer = outbox.get(value.id) == value); return }
             backgroundSent = true
+            backgroundTurns.awaitAcknowledgement(id)
             transport.request("turn/start", params) { accepted, error ->
                 if (!active()) return@request
                 if (accepted == null || error != null) {
@@ -2955,9 +2965,9 @@ internal class MainActivity : ComponentActivity() {
                 persistOutbox()
                 val turn = accepted.optJSONObject("turn")
                 if (turn != null) {
-                    saveBackgroundReceipt(destination, thread, turn)
-                    if (turn.string("status") == "inProgress" && turn.string("id") != backgroundCompletedBeforeAck) {
-                        backgroundActiveTurns[id] = turn.string("id")
+                    val receipt = backgroundTurns.acknowledge(id, turn)
+                    cacheBackgroundTurn(receipt, thread, destination.submittedText.trim(), destination.mode)
+                    if (receipt.turn.string("status") == "inProgress") {
                         threadList.updateActivity(id, active = true, updatedAt = System.currentTimeMillis() / 1000)
                     }
                 }
@@ -3026,23 +3036,33 @@ internal class MainActivity : ComponentActivity() {
         } else resume()
     }
 
-    private fun saveBackgroundReceipt(value: PendingSend, thread: JSONObject, turn: JSONObject) {
-        val source = JSONObject(thread.toString())
-        val accepted = JSONObject(turn.toString())
-        val text = value.submittedText.trim()
-        conversationCache.update(value.agentId, value.threadId) { existing ->
-            val cached = existing?.optJSONObject("thread") ?: source
-            for (key in source.keys()) if (!cached.has(key) && key != "turns") cached.put(key, source.opt(key))
-            val updated = mergeCachedTurn(cached, accepted, acknowledgedText = text)
-            value.mode?.let { updated.put("codexrmCollaborationMode", it.wire) }
-            JSONObject().put("thread", cachedThreadTail(updated))
-                .put("savedAt", System.currentTimeMillis()).put("diff", existing?.string("diff").orEmpty())
+    private fun cacheBackgroundTurn(
+        update: BackgroundTurnUpdate, thread: JSONObject? = null, acknowledgedText: String = "", mode: ComposerMode? = null,
+    ) {
+        val agent = currentAgent()
+        if (agent.isEmpty() || update.turn.string("id").isEmpty()) return
+        val source = thread?.let { JSONObject(it.toString()) }
+        conversationCache.update(agent, update.threadId) { existing ->
+            val cached = existing?.optJSONObject("thread") ?: source ?: JSONObject().put("id", update.threadId)
+            if (source != null) for (key in source.keys()) if (!cached.has(key) && key != "turns") cached.put(key, source.opt(key))
+            val updated = update.mergeInto(cached, acknowledgedText)
+            mode?.let { updated.put("codexrmCollaborationMode", it.wire) }
+            (existing ?: JSONObject()).put("thread", cachedThreadTail(updated)).put("savedAt", System.currentTimeMillis())
         }
     }
 
-    private fun cancelQueuedMessage(id: String) {
+    private fun flushBackgroundTranscript() {
+        handler.removeCallbacks(flushBackgroundTurns)
+        backgroundTurns.drainUpdates().forEach { cacheBackgroundTurn(it) }
+    }
+
+    private fun cancelQueuedMessage(value: PendingSend) {
+        if (!outbox.canActOn(value, PendingSendStage.QUEUED, PendingSendStage.REJECTED)) {
+            toast("消息状态已变化，请重新打开")
+            return
+        }
         val before = outbox.values()
-        if (!outbox.cancelQueued(id)) { toast("此消息已开始发送，不能取消"); return }
+        if (!outbox.cancelQueued(value.id)) return
         if (!store.savePendingSends(outboxOwnerAgentId, outbox.values())) {
             outbox.restore(before)
             toast("无法保存取消结果，消息仍在等待")
@@ -3322,29 +3342,17 @@ internal class MainActivity : ComponentActivity() {
         }
         val turn = params.optJSONObject("turn")
         val threadId = params.string("threadId").ifEmpty { turn?.string("threadId").orEmpty() }
+        // Keep listening if the user opens a tracked chat while its background turn is still running.
+        val wasDirty = backgroundTurns.hasPendingUpdates
+        backgroundTurns.record(threadId, method, params)?.let { cacheBackgroundTurn(it) }
+        if (!wasDirty && backgroundTurns.hasPendingUpdates) handler.postDelayed(flushBackgroundTurns, 500)
         if (method == "turn/started" || method == "turn/completed") {
             val updatedAt = System.currentTimeMillis() / 1000
             threadList.updateActivity(threadId, active = method == "turn/started", updatedAt = updatedAt)
             if (method == "turn/completed") {
                 saveConversationIndex()
                 outboxWaitUntil.remove(OutboxTarget(threadId, ""))
-                if (threadId.isNotEmpty() && threadId != currentThreadId) {
-                    scheduleOutboxDrain()
-                    val completedId = turn?.string("id").orEmpty()
-                    val beforeAck = completedId.isNotEmpty() && backgroundTargets(threadId) && backgroundSent
-                    if (beforeAck) backgroundCompletedBeforeAck = completedId
-                    val tracked = completedId.isNotEmpty() && backgroundActiveTurns[threadId] == completedId
-                    if (tracked) backgroundActiveTurns.remove(threadId)
-                    if (turn != null && (beforeAck || tracked)) {
-                        val agent = currentAgent()
-                        val completed = JSONObject(turn.toString())
-                        conversationCache.update(agent, threadId) { cached ->
-                            val thread = cached?.optJSONObject("thread") ?: JSONObject().put("id", threadId)
-                            (cached ?: JSONObject()).put("thread", cachedThreadTail(mergeCachedTurn(thread, completed)))
-                                .put("savedAt", System.currentTimeMillis())
-                        }
-                    }
-                }
+                if (threadId.isNotEmpty() && threadId != currentThreadId) scheduleOutboxDrain()
             }
             renderWorkspaces()
         }
@@ -5162,7 +5170,7 @@ internal class MainActivity : ComponentActivity() {
     private fun removeArchivedThread(id: String) {
         if (id.isEmpty()) return
         conversationCache.remove(currentAgent(), id)
-        backgroundActiveTurns.remove(id)
+        backgroundTurns.forgetThread(id)
         outboxWaitUntil.remove(OutboxTarget(id, ""))
         if (conversationPrefs.getString("last:${currentAgent()}", null) == id) {
             conversationPrefs.edit().remove("last:${currentAgent()}").apply()
@@ -5599,10 +5607,14 @@ internal class MainActivity : ComponentActivity() {
 
     private fun showPendingSend(id: String) {
         val value = outbox.get(id) ?: return
+        if (value.stage == PendingSendStage.WAITING) {
+            toast("请求仍在等待设备确认")
+            return
+        }
         if (value.stage == PendingSendStage.QUEUED) {
             val dialog = MiuixDialog.Builder(this).setTitle("消息等待发送")
                 .setMessage("尚未提交到设备。设备连接且此会话可发送后会自动发送。\n\n${value.submittedText.take(500)}")
-                .setPositiveButton("取消发送") { _, _ -> cancelQueuedMessage(id) }
+                .setPositiveButton("取消发送") { _, _ -> cancelQueuedMessage(value) }
                 .setNegativeButton("保留消息", null)
             if (value.threadId.isNotEmpty() && value.threadId != currentThreadId) {
                 dialog.setNeutralButton("打开会话") { _, _ -> openThread(value.threadId) }
@@ -5616,11 +5628,7 @@ internal class MainActivity : ComponentActivity() {
             styledDialog(MiuixDialog.Builder(this).setTitle("消息未发送")
                 .setMessage("设备没有接受这条消息。可以重试或取消。\n\n${value.submittedText.take(500)}")
                 .setPositiveButton("重试") { _, _ -> requeuePendingSend(value) }
-                .setNegativeButton("取消发送") { _, _ -> cancelQueuedMessage(id) })
-            return
-        }
-        if (id == activePendingSendId && value.stage == PendingSendStage.WAITING) {
-            toast("请求仍在等待设备确认")
+                .setNegativeButton("取消发送") { _, _ -> cancelQueuedMessage(value) })
             return
         }
         val dialog = MiuixDialog.Builder(this)
@@ -5640,6 +5648,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun verifyPendingSend(value: PendingSend) {
+        if (!outbox.canActOn(value, PendingSendStage.UNCONFIRMED)) { toast("消息状态已变化，请重新打开"); return }
         if (!value.queuedSubmission) preservePendingDraft(value)
         if (value.threadId.isNotEmpty()) {
             if (sending || loading) { toast("请等待当前请求完成后核对"); return }
@@ -5651,8 +5660,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun requeuePendingSend(value: PendingSend) {
-        if (outbox.get(value.id) != value) return
-        outbox.enqueue(value)
+        if (!outbox.requeue(value)) { toast("消息状态已变化，请重新打开"); return }
         if (!store.savePendingSends(value.agentId, outbox.values())) {
             outbox.update(value)
             toast("无法保存重试状态")
@@ -5661,6 +5669,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun retryPendingSend(value: PendingSend) {
+        if (!outbox.canActOn(value, PendingSendStage.UNCONFIRMED)) { toast("消息状态已变化，请重新打开"); return }
         if (value.queuedSubmission) { requeuePendingSend(value); return }
         if (outbox.matching(composerBinding, ::pathKey).none { it.id == value.id }) {
             toast("先打开对应会话并核对内容")
@@ -5674,6 +5683,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun resolvePendingSend(value: PendingSend) {
+        if (!outbox.canActOn(value, PendingSendStage.UNCONFIRMED)) { toast("消息状态已变化，请重新打开"); return }
         preservePendingDraft(value)
         outbox.confirmed(value.id); persistOutbox()
         restoreDraft(ComposerRestoreToken(composerBinding, composerEditVersion))

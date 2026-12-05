@@ -109,6 +109,16 @@ internal class OutboxState(initial: List<PendingSend> = emptyList()) {
         value.agentId == binding.agentId && value.threadId == binding.threadId &&
             (binding.threadId.isNotEmpty() || pathKey(value.cwd) == pathKey(binding.cwd))
 
+    /** Dialog callbacks must still refer to the same record and never mutate an in-flight send. */
+    fun canActOn(expected: PendingSend, vararg stages: PendingSendStage): Boolean =
+        expected.stage != PendingSendStage.WAITING && expected.stage in stages && entries[expected.id] === expected
+
+    fun requeue(expected: PendingSend): Boolean {
+        if (!expected.queuedSubmission || !canActOn(expected, PendingSendStage.REJECTED, PendingSendStage.UNCONFIRMED)) return false
+        enqueue(expected)
+        return true
+    }
+
     fun cancelQueued(id: String): Boolean {
         val state = entries[id]?.stage
         if (state != PendingSendStage.QUEUED && state != PendingSendStage.REJECTED) return false

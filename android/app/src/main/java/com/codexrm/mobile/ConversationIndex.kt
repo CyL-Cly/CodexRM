@@ -94,8 +94,9 @@ internal fun mergeCachedTurn(
     addItems(turn.arrayAt("items"), "latest")
     addItems(JSONArray(liveItems), "live")
     val localKey = "$id:codexrm-acknowledged"
-    if (merged.any { (key, item) -> key != localKey && item.string("type") == "userMessage" }) merged.remove(localKey)
-    else if (acknowledgedText.isNotEmpty()) merged[localKey] = JSONObject().put("id", localKey).put("type", "userMessage")
+    val realUser = merged.entries.firstOrNull { (key, item) -> key != localKey && item.string("type") == "userMessage" }
+    val replacedReceipt = if (realUser != null && merged.remove(localKey) != null) realUser.key else null
+    if (realUser == null && acknowledgedText.isNotEmpty()) merged[localKey] = JSONObject().put("id", localKey).put("type", "userMessage")
         .put("content", ProtocolFormatter.input(acknowledgedText))
     val value = JSONObject(old?.toString() ?: "{}")
     for (key in turn.keys()) if (key != "items") value.put(key, turn.opt(key))
@@ -103,7 +104,9 @@ internal fun mergeCachedTurn(
     if (old != null && old.string("status") in listOf("completed", "failed", "interrupted") && turn.string("status") == "inProgress") {
         value.put("status", old.string("status"))
     }
-    val items = if (merged.containsKey(localKey)) listOf(merged.getValue(localKey)) + merged.filterKeys { it != localKey }.values else merged.values
+    // A real user item can arrive after streamed replies. Replace the synthetic receipt in its original position.
+    val first = replacedReceipt ?: localKey.takeIf(merged::containsKey)
+    val items = if (first == null) merged.values else listOf(merged.getValue(first)) + merged.filterKeys { it != first }.values
     value.put("items", JSONArray(items))
     val updated = if (old == null) previous + value else previous.map { if (it === old) value else it }
     return JSONObject(thread.toString()).put("turns", JSONArray(updated))

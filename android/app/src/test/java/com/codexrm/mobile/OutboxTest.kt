@@ -119,6 +119,37 @@ class OutboxTest {
         assertEquals(true, state.cancelQueued("first"))
         assertEquals("second", state.next(here) { it }?.id)
     }
+    @Test fun `stale dialog cannot requeue or clear a background submission awaiting its receipt`() {
+        val state = OutboxState()
+        state.enqueue(pending().copy(files = emptyList(), threadId = "background"))
+        val queuedAtOpen = state.get("send-1")!!
+        state.begin(queuedAtOpen)
+        val onWire = state.get("send-1")!!
+        assertEquals(false, state.canActOn(queuedAtOpen, PendingSendStage.QUEUED))
+        assertEquals(false, state.canActOn(onWire, PendingSendStage.WAITING))
+        assertEquals(false, state.requeue(onWire))
+        assertEquals(false, state.cancelQueued(onWire.id))
+        val restarted = OutboxState(state.values().map { PendingSend.fromJson(it.toJson())!! })
+        assertEquals(PendingSendStage.UNCONFIRMED, restarted.get(onWire.id)?.stage)
+        assertNull(restarted.next(ComposerBinding("agent-a", "background", "/work")) { it })
+    }
+
+    @Test fun `explicit retry is allowed only on the current rejected or unconfirmed attempt`() {
+        val state = OutboxState()
+        state.enqueue(pending().copy(files = emptyList()))
+        state.failed("send-1", outcomeUnknown = false)
+        assertEquals(true, state.requeue(state.get("send-1")!!))
+        state.begin(state.get("send-1")!!)
+        state.failed("send-1", outcomeUnknown = true)
+        val firstAttempt = state.get("send-1")!!
+        assertEquals(true, state.requeue(firstAttempt))
+        state.begin(state.get("send-1")!!)
+        state.failed("send-1", outcomeUnknown = true)
+        assertEquals(firstAttempt, state.get("send-1"))
+        assertEquals(false, state.requeue(firstAttempt))
+        assertEquals(true, state.requeue(state.get("send-1")!!))
+    }
+
     @Test fun otherConversationsAreIndependentAndKeepTheirOriginalMode() {
         fun queued(id: String, thread: String, mode: ComposerMode? = null, path: String = "/work") =
             PendingSend(id, "agent", thread, path, id, emptyList(), "", false, "", 1L, mode = mode)

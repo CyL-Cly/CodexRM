@@ -118,7 +118,7 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 		for p := range f.peers {
 			p.status("agent_status", f.online)
 		}
-	case "/qa/ack", "/qa/ack-streamed":
+	case "/qa/ack", "/qa/ack-streamed", "/qa/ack-background-streamed":
 		if len(f.waiting) > 0 {
 			a := f.waiting[0]
 			f.waiting = f.waiting[1:]
@@ -135,6 +135,20 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 				}
 				// Deliberately omit the assistant item from both completion and the snapshot.
 				a.peer.event("turn/completed", object{"threadId": a.thread, "turn": a.turn})
+			} else if r.URL.Path == "/qa/ack-background-streamed" {
+				turnID := a.turn["id"]
+				started := object{"id": turnID, "status": "inProgress", "items": a.turn["items"]}
+				a.peer.event("turn/started", object{"threadId": a.thread, "turn": started})
+				a.peer.event("item/agentMessage/delta", object{
+					"threadId": a.thread, "turnId": turnID, "itemId": "qa-background-reply", "delta": "Background reply survives sparse completion.",
+				})
+				a.peer.event("item/completed", object{
+					"threadId": a.thread, "turnId": turnID,
+					"item": object{"id": "qa-background-note", "type": "agentMessage", "text": "Background item was retained."},
+				})
+				// Both kinds of reply are deliberately excluded from completion and the snapshot; the receipt arrives last.
+				a.peer.event("turn/completed", object{"threadId": a.thread, "turn": a.turn})
+				a.peer.reply(a.id, object{"turn": started})
 			} else {
 				a.peer.reply(a.id, object{"turn": a.turn})
 			}

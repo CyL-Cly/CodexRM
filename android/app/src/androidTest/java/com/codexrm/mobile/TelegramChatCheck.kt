@@ -200,17 +200,44 @@ internal object TelegramChatCheck {
             check(planned.getString("threadId") == id && planned.getJSONObject("mode").getString("mode") == "plan")
             check(planned.getJSONObject("mode").getJSONObject("settings").getString("model") == "qa-model")
             check(ui { field("currentThreadId") == other && composer().text.toString() == "Keep B draft untouched" })
-            control("ack")
+            val inFlight = store.pendingSends(agent).first { it.submittedText == "Plan from A without opening it" }
+            check(inFlight.stage == PendingSendStage.WAITING)
+            // Emulate tapping an entry from a list opened before the background send began.
+            ui {
+                activity.javaClass.getDeclaredMethod("showPendingSend", String::class.java).apply { isAccessible = true }
+                    .invoke(activity, inFlight.id)
+            }
+            test.waitForIdleSync()
+            check(node("仍然重发") == null && node("清除标记") == null)
+            check(store.pendingSends(agent).first { it.id == inFlight.id }.stage == PendingSendStage.WAITING)
+            open(id)
+            check(ui { field("pendingOpenThread") != null && field("currentThreadId") == other })
+            ui {
+                activity.javaClass.getDeclaredMethod("newChat", Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+                    .invoke(activity, false)
+                check(field("pendingOpenThread") == null && field("currentThreadId") == "")
+            }
+            control("ack-background-streamed")
             await("second message preserves explicit default and follows A FIFO") { texts().lastOrNull() == "Default from A after the plan" }
             check(submission("Default from A after the plan").getJSONObject("mode").getString("mode") == "default")
             control("ack")
-            await("offscreen receipts persisted") { store.pendingSends(agent).isEmpty() &&
-                cache.read(agent, id)?.toString()?.contains("Default from A after the plan") == true }
+            await("offscreen receipts and both reply item types persisted") {
+                store.pendingSends(agent).isEmpty() && cache.read(agent, id)?.toString()?.let {
+                    "Default from A after the plan" in it && "Background reply survives sparse completion." in it &&
+                        "Background item was retained." in it
+                } == true
+            }
+            check(ui { field("currentThreadId") == "" })
             control("offline")
             await("went offline after cross-chat sends") { ui { field("online") == false } }
             open(id)
-            await("offscreen sent bubble restores with check") {
-                ui { messages().any { it.body == "Default from A after the plan" && it.delivery == Delivery.RECEIVED } }
+            await("offscreen sent bubble and streamed content restore offline") {
+                ui {
+                    val rows = messages()
+                    rows.any { it.body == "Default from A after the plan" && it.delivery == Delivery.RECEIVED } &&
+                        rows.any { it.id == "qa-background-reply" && it.body == "Background reply survives sparse completion." } &&
+                        rows.any { it.id == "qa-background-note" && it.body == "Background item was retained." }
+                }
             }
             send("uncertain-no-auto-retry")
             control("online")
@@ -222,7 +249,7 @@ internal object TelegramChatCheck {
             check(store.pendingSends(agent).single().stage == PendingSendStage.UNCONFIRMED)
             check(texts() == listOf("survive-restart", "second-in-order", "Plan from A without opening it", "Default from A after the plan", "uncertain-no-auto-retry"))
             check(ui { messages().none { it.body == "uncertain-no-auto-retry" && it.delivery == Delivery.RECEIVED } })
-            return "offline-cache=pass streamed-cache=pass delivered-cache=pass command-menu=pass reply-button-draft=pass cancel=pass restart=pass FIFO=pass acknowledgement=pass uncertain-not-resent=pass offscreen=pass native-plan=pass default-switch=pass final-buttons=pass"
+            return "offline-cache=pass streamed-cache=pass delivered-cache=pass command-menu=pass reply-button-draft=pass cancel=pass restart=pass FIFO=pass acknowledgement=pass uncertain-not-resent=pass offscreen=pass background-streamed-cache=pass waiting-guard=pass superseded-navigation=pass native-plan=pass default-switch=pass final-buttons=pass"
         } catch (failure: Throwable) {
             runCatching { capture("telegram-failure") }
             throw failure
