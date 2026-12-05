@@ -37,14 +37,15 @@ internal class MessageAdapter(
     private val expanded = HashSet<String>()
     // Any member can keep a group open while streaming or paging changes its boundaries.
     private val expandedGroupMessageIds = HashSet<String>()
-    private val markdown by lazy { Markdown(context, images, download) }
-    private val streamMarkdown by lazy { Markdown(context, images, download) }
+    private fun markdownRenderer() = lazy { Markdown(context, images, download) }
+    private var markdown = markdownRenderer()
+    private var streamMarkdown = markdownRenderer()
     private val handler = Handler(Looper.getMainLooper())
     private data class RenderRequest(val text: String, val streaming: Boolean)
     private class StreamRow(val message: ChatMessage) {
         var requested: RenderRequest? = null
         var submitted: RenderRequest? = null
-        var displayed: Spanned = SpannedString("")
+        var displayed: Spanned? = SpannedString("")
     }
     private val streamRows = LinkedHashMap<String, StreamRow>()
     private var rendering = false
@@ -67,9 +68,10 @@ internal class MessageAdapter(
         val request = row.requested ?: return
         row.submitted = request
         rendering = true
+        val renderer = streamMarkdown
         renderWorker.execute {
             val result = try {
-                streamMarkdown.render(request.text, row.message.id, request.streaming, assistant = row.message.kind == MessageKind.ASSISTANT)
+                renderer.value.render(request.text, row.message.id, request.streaming, assistant = row.message.kind == MessageKind.ASSISTANT)
             } catch (_: RuntimeException) {
                 SpannedString(request.text)
             }
@@ -126,6 +128,18 @@ internal class MessageAdapter(
             field = value
             refreshFileCards()
         }
+
+    fun refreshTheme() {
+        markdown = markdownRenderer()
+        streamMarkdown = markdownRenderer()
+        messages.forEach { it.rendered = null; it.dirty = true }
+        // In-flight results belong to the old palette; keep each request but discard its spans.
+        streamRows.replaceAll { _, row -> StreamRow(row.message).apply {
+            requested = row.requested
+            displayed = null
+        } }
+        renderNext()
+    }
 
     fun refreshFileCards() {
         messages.filter { it.files.isNotEmpty() }.forEach { it.dirty = true }
@@ -239,7 +253,7 @@ internal class MessageAdapter(
         val iconFrame: FrameLayout,
         val title: TextView,
         val status: TextView,
-        val body: TextView,
+        val body: MathTextView,
         val receipt: TextView,
         val replyButtons: LinearLayout,
         val copy: TextView,
@@ -404,8 +418,7 @@ internal class MessageAdapter(
             else -> null
         }
         holder.content.setPadding(0, if (assistant) Ui.dp(context, 7) else 0, 0, 0)
-        holder.body.maxWidth = if (user || assistant) (parent.width.takeIf { it > 0 }
-            ?: context.resources.displayMetrics.widthPixels) * (if (user) 80 else 91) / 100 else Int.MAX_VALUE
+        holder.body.wrapWidthPercent = if (user) 80 else 100
         bindMessageReceipt(holder.receipt, message)
         bindReplyButtons(holder.replyButtons, presentation.rows)
         val rowGutter = Ui.dp(context, Ui.CHAT_GUTTER) -
@@ -429,9 +442,9 @@ internal class MessageAdapter(
         holder.body.setLineSpacing(0f, if (collapsible) 1.35f else 1.23f)
         holder.body.typeface = if (collapsible) android.graphics.Typeface.MONOSPACE else android.graphics.Typeface.create("sans", android.graphics.Typeface.NORMAL)
         val hasUserMarkdownImage = if (!groupHeader && (!collapsible || open)) {
-            markdown.bind(holder.body, message, prepared, preserveMathScroll = sameMessage)
+            markdown.value.bind(holder.body, message, prepared, preserveMathScroll = sameMessage)
         } else {
-            markdown.clear(holder.body)
+            markdown.value.clear(holder.body)
             false
         }
         if (hasUserMarkdownImage) holder.body.setPadding(0, holder.body.paddingTop, 0, holder.body.paddingBottom)

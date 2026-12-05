@@ -151,6 +151,7 @@ internal class MainActivity : ComponentActivity() {
     private lateinit var topbarMenu: FrameLayout
     private lateinit var composerZone: LinearLayout
     private var readingMode = false
+    private var mainThemeDark = true
     private lateinit var sidebar: LinearLayout
     private lateinit var sidebarShade: View
     private lateinit var deviceRows: LinearLayout
@@ -384,7 +385,7 @@ internal class MainActivity : ComponentActivity() {
         }
         attachmentPickerKey = savedInstanceState?.getString("attachmentPickerKey").orEmpty()
         attachmentCameraFile = savedInstanceState?.getString("attachmentCameraFile").orEmpty()
-        Ui.configure(this, store.darkTheme)
+        Ui.configure(this, store.darkThemeMode.isDark(systemDark(resources.configuration)))
         devices = store.load()
         restoreThreadId = savedInstanceState?.getString("threadId").orEmpty()
         device = if (store.selectedId == LocalCodex.AGENT && LocalCodex.supported) localCodexDevice
@@ -429,6 +430,7 @@ internal class MainActivity : ComponentActivity() {
     }
     override fun onResume() {
         super.onResume()
+        applyTheme(resources.configuration)
         TaskMonitor.stop(this)
         resumed = true
         transfers.resume()
@@ -545,7 +547,6 @@ internal class MainActivity : ComponentActivity() {
             sidebarShade.animate().cancel()
             drawSidebar(-sidebar.layoutParams.width.toFloat())
         }
-        Ui.configure(this, store.darkTheme)
         renderPairPage()
     }
 
@@ -730,6 +731,7 @@ internal class MainActivity : ComponentActivity() {
         invalidateBackPreview()
         if (reset) { closeTransfers(); disconnect() }
         if (!mainBuilt) buildMain()
+        else if (mainThemeDark != Ui.dark) rebuildMainForTheme()
         mainVisible = true
         pairPage = null
         setContentView(mainRoot)
@@ -749,13 +751,16 @@ internal class MainActivity : ComponentActivity() {
         if (started) connect()
     }
 
-    private fun buildMain() {
+    private fun buildMain() = buildMain(null)
+
+    private fun buildMain(existingAdapter: MessageAdapter?) {
         closeQuota()
         mainBuilt = true
+        mainThemeDark = Ui.dark
         sidebarOpen = false
         devicesExpanded = false
         devicePopup?.dismiss()
-        adapter = MessageAdapter(this, imageLoader, { file, done ->
+        adapter = existingAdapter ?: MessageAdapter(this, imageLoader, { file, done ->
             workspaceFiles.size(RemoteFile(currentCwd, currentThreadId, file.path), done)
         }, ::openMessageFile, { file ->
             workspaceFiles.isDownloaded(RemoteFile(currentCwd, currentThreadId, file.path))
@@ -855,6 +860,7 @@ internal class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        applyTheme(newConfig)
         if (mainBuilt) applyReadingMode(newConfig)
     }
 
@@ -4460,7 +4466,8 @@ internal class MainActivity : ComponentActivity() {
                 listOfNotNull(
                     SettingsPage.Section(
                         "外观", actions = listOf(SettingsPage.Action("背景与透明度", { settingsPage?.showAppearance() })),
-                        toggle = SettingsPage.Toggle("深色模式", { store.darkTheme }, ::setDarkTheme),
+                        choice = SettingsPage.Choice("深色模式", DarkThemeMode.entries.map { it.label },
+                            { store.darkThemeMode.ordinal }, { setDarkThemeMode(DarkThemeMode.entries[it]) }),
                     ),
                     device?.takeUnless { it.agentId == LocalCodex.AGENT }?.let { current ->
                         SettingsPage.Section("通知", toggle = SettingsPage.Toggle(
@@ -5200,21 +5207,51 @@ internal class MainActivity : ComponentActivity() {
         if (oldServer != null) serverInput?.setText(oldServer)
     }
 
-    private fun setDarkTheme(dark: Boolean) {
-        if (store.darkTheme == dark) return
-        store.darkTheme = dark
+    private fun setDarkThemeMode(mode: DarkThemeMode) {
+        if (store.darkThemeMode == mode) return
+        store.darkThemeMode = mode
+        applyTheme(resources.configuration)
+    }
+
+    private fun systemDark(config: Configuration): Boolean =
+        (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    private fun applyTheme(config: Configuration) {
+        val dark = store.darkThemeMode.isDark(systemDark(config))
+        if (Ui.dark == dark) return
         Ui.configure(this, dark)
         if (!mainVisible) {
             restylePairPage()
-            return
+            settingsPage?.refreshAppearance()
+        } else {
+            rebuildMainForTheme()
         }
+    }
+
+    private fun rebuildMainForTheme() {
         invalidateBackPreview()
-        saveDraft(); val savedMessages = if (mainBuilt) adapter.snapshot() else emptyList()
+        saveDraft()
+        val selectionStart = composer.selectionStart
+        val selectionEnd = composer.selectionEnd
+        val position = messageList.readingPosition()
         val reopenTransfers = transferPage != null
+        val reopenSidebar = sidebarOpen
+        val expandDevices = devicesExpanded
+        val transcriptAdapter = adapter
         closeTransfers()
-        mainBuilt = false; buildMain(); adapter.replace(savedMessages); mainVisible = true; setContentView(mainRoot)
+        messageList.adapter = null
+        transcriptAdapter.refreshTheme()
+        buildMain(transcriptAdapter)
+        messageList.restoreReadingPosition(position)
+        if (mainVisible) setContentView(mainRoot)
         if (reopenTransfers) openTransfers()
-        restoreDraft(); renderDevices(); renderWorkspaces(); renderApproval(); renderQueue(); refreshModelChoices(); updateControls()
+        devicesExpanded = expandDevices
+        restoreDraft()
+        if (selectionStart >= 0 && selectionEnd >= 0) {
+            composer.setSelection(selectionStart.coerceAtMost(composer.length()), selectionEnd.coerceAtMost(composer.length()))
+        }
+        renderDevices(); renderWorkspaces(); renderApproval(); renderQueue(); refreshModelChoices(); updateControls()
+        if (reopenSidebar && !readingMode) openSidebar()
         updateSidebarAccessibility()
         updateBackHandling()
     }

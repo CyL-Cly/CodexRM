@@ -49,9 +49,12 @@ internal class DeviceStore(context: Context) {
         get() = uiPrefs.getBoolean("share_to_new_draft", false)
         set(value) = uiPrefs.edit().putBoolean("share_to_new_draft", value).apply()
 
-    var darkTheme: Boolean
-        get() = uiPrefs.getBoolean("dark_theme", true)
-        set(value) = uiPrefs.edit().putBoolean("dark_theme", value).apply()
+    var darkThemeMode: DarkThemeMode
+        get() = DarkThemeMode.fromPreference(
+            uiPrefs.getString("dark_theme_mode", null),
+            uiPrefs.getBoolean("dark_theme", true).takeIf { uiPrefs.contains("dark_theme") },
+        )
+        set(value) = uiPrefs.edit().putString("dark_theme_mode", value.key).remove("dark_theme").apply()
 
     var legacySystemWarningShown: Boolean
         get() = uiPrefs.getBoolean("legacy_system_warning_shown", false)

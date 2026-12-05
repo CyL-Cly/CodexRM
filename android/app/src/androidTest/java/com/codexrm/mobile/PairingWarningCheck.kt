@@ -24,7 +24,7 @@ internal object PairingWarningCheck {
                 save(emptyList())
                 selectedId = ""
                 legacySystemWarningShown = true
-                darkTheme = true
+                darkThemeMode = DarkThemeMode.ON
             }
             activity = test.startActivitySync(
                 Intent().setClassName(context.packageName, "com.codexrm.mobile.MainActivity")

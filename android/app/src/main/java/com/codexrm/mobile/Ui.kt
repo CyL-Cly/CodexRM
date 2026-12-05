@@ -18,9 +18,12 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 
 internal object Ui {
-    var dark = true
+    var dark by mutableStateOf(true)
         private set
     var BACKGROUND = 0xff151515.toInt(); private set
     var SIDEBAR = 0xff101010.toInt(); private set
@@ -36,7 +39,6 @@ internal object Ui {
     var DANGER = 0xffed9c96.toInt(); private set
 
     fun configure(activity: Activity, dark: Boolean) {
-        this.dark = dark
         if (dark) {
             BACKGROUND = 0xff151515.toInt(); SIDEBAR = 0xff101010.toInt(); SURFACE = 0xff202020.toInt()
             SURFACE_ALT = 0xff292929.toInt(); TEXT = 0xffececec.toInt(); MUTED = 0xffa3a3a3.toInt()
@@ -48,6 +50,7 @@ internal object Ui {
             DIM = 0xff696970.toInt(); BORDER = 0xffe5e5e8.toInt(); ACCENT = 0xff244c37.toInt()
             ACCENT_TEXT = Color.WHITE; GREEN = 0xff36815a.toInt(); DANGER = 0xffbd443d.toInt()
         }
+        this.dark = dark
         configureSystemBars(activity, dark)
     }
 

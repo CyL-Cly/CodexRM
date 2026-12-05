@@ -31,7 +31,7 @@ internal object ChatHeaderCheck {
                 save(listOf(Device("cli_00000000-0000-4000-8000-000000000001", "header-qa", "http://127.0.0.1:1",
                     "header-qa", "顶栏验收设备", secureKey = android.util.Base64.encodeToString(ByteArray(32), android.util.Base64.NO_WRAP))))
                 selectedId = "header-qa"
-                darkTheme = true
+                darkThemeMode = DarkThemeMode.ON
                 legacySystemWarningShown = true
             }
             val screen = test.startActivitySync(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
@@ -151,8 +151,8 @@ internal object ChatHeaderCheck {
                 check(navigation().performClick())
                 check(label() == "聊天顶栏" && field("transferPage").get(screen) == null)
                 check(navigationIcon() == "menu-minimal")
-                screen.javaClass.getDeclaredMethod("setDarkTheme", Boolean::class.javaPrimitiveType)
-                    .apply { isAccessible = true }.invoke(screen, false)
+                screen.javaClass.getDeclaredMethod("setDarkThemeMode", DarkThemeMode::class.java)
+                    .apply { isAccessible = true }.invoke(screen, DarkThemeMode.OFF)
             }
             shot("chat-header-light")
             if (Build.VERSION.SDK_INT >= 31) {

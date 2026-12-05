@@ -34,7 +34,7 @@ internal object UiReviewCheck {
                 save(emptyList())
                 selectedId = ""
                 legacySystemWarningShown = true
-                darkTheme = true
+                darkThemeMode = DarkThemeMode.ON
             }
             val density = context.resources.displayMetrics.density
             val fontScale = context.resources.configuration.fontScale
@@ -114,10 +114,12 @@ internal object UiReviewCheck {
             clickText(if (originalShareMode) "直接加入新会话草稿" else "每次选择去向")
             check(DeviceStore(screen).shareToNewDraft == originalShareMode) { "Share mode was not restored" }
             clickText("深色模式")
+            clickText("关闭")
             capture("03c-settings-light")
-            check(!DeviceStore(screen).darkTheme) { "Light theme was not saved" }
+            check(DeviceStore(screen).darkThemeMode == DarkThemeMode.OFF && !Ui.dark) { "Light theme was not saved" }
             clickText("深色模式")
-            check(DeviceStore(screen).darkTheme) { "Dark theme was not saved" }
+            clickText("开启")
+            check(DeviceStore(screen).darkThemeMode == DarkThemeMode.ON && Ui.dark) { "Dark theme was not saved" }
             clickText("电脑 Agent 设置")
             capture("03d-agent-settings")
             expectAbsent("后台任务通知")
