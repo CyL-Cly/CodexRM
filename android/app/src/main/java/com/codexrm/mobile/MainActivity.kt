@@ -144,7 +144,12 @@ internal class MainActivity : ComponentActivity() {
     private var quotaRequest: Any? = null
     private var quotaError = false
     private lateinit var contentRoot: LinearLayout
+    private lateinit var chatSurface: ChatHeaderSurface
     private lateinit var topbar: LinearLayout
+    private lateinit var topbarNavigation: FrameLayout
+    private lateinit var topbarIdentity: LinearLayout
+    private lateinit var topbarAvatar: IconView
+    private lateinit var topbarMenu: FrameLayout
     private lateinit var composerZone: LinearLayout
     private var readingMode = false
     private lateinit var sidebar: LinearLayout
@@ -163,11 +168,7 @@ internal class MainActivity : ComponentActivity() {
     private var configSheet: PredictiveBackDialog? = null
     private var configModelValue: TextView? = null
     private var configEffortValue: TextView? = null
-    private lateinit var deviceButton: LinearLayout
-    private lateinit var connectionButton: FrameLayout
     private var sidebarConnectionButton: FrameLayout? = null
-    private lateinit var deviceLabel: TextView
-    private lateinit var connectionDot: View
     private lateinit var connectionNotice: TextView
     private lateinit var topbarTitle: TextView
     private lateinit var topbarStatus: TextView
@@ -778,7 +779,8 @@ internal class MainActivity : ComponentActivity() {
         }
         Ui.applyWindowInsets(mainRoot)
         contentRoot = Ui.column(this)
-        mainRoot.addView(contentRoot, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        chatSurface = ChatHeaderSurface(this, contentRoot)
+        mainRoot.addView(chatSurface, FrameLayout.LayoutParams(-1, -1))
         buildTopbar()
         val body = Ui.column(this)
         chatBody = body
@@ -862,7 +864,7 @@ internal class MainActivity : ComponentActivity() {
         val enabled = compactLandscape
         val changed = enabled != readingMode
         readingMode = enabled
-        topbar.visibility = if (enabled && transferPage == null) View.GONE else View.VISIBLE
+        updateTopbarLayout()
         composerZone.visibility = if (enabled) View.GONE else View.VISIBLE
         if (changed && enabled) {
             composer.clearFocus()
@@ -872,61 +874,86 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun buildTopbar() {
-        val compact = resources.configuration.screenWidthDp < 400
-        val actionSize = if (compact) 38 else 48
-        fun iconWidth() = LinearLayout.LayoutParams(Ui.dp(this, actionSize), Ui.dp(this, 48))
+        val pill = Ui.dp(this, ChatHeaderSurface.PILL_DP)
+        val gap = Ui.dp(this, 6)
         topbar = Ui.column(this, false).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(Ui.dp(context, 8), 0, Ui.dp(context, 8), 0)
+            val inset = Ui.dp(context, 8)
+            setPaddingRelative(inset, 0, inset, 0)
+            // Prevent a tap in the gaps from activating a message under the header.
+            setOnTouchListener { _, _ -> true }
         }
-        topbar.addView(ReferenceUi.circle(this, "menu-minimal", "打开侧栏", 44) { toggleSidebar() }, LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 44)))
-        topbarTitle = Ui.text(this, "CodexRM", 15f, bold = true).apply {
-            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        topbarNavigation = Ui.iconButton(this, "menu-minimal", "打开侧栏") {
+            if (transferPage != null) closeTransfers() else toggleSidebar()
+        }.apply {
+            background = ChatHeaderSurface.pillBackground(context)
+            (getChildAt(0) as IconView).setColor(Ui.TEXT)
+        }
+        topbar.addView(topbarNavigation, LinearLayout.LayoutParams(pill, pill))
+        topbarTitle = Ui.text(this, "CodexRM", 16f, bold = true).apply {
             isSingleLine = true
+            includeFontPadding = false
             ellipsize = android.text.TextUtils.TruncateAt.END
-            setPaddingRelative(Ui.dp(context, 4), 0, Ui.dp(context, 4), 0)
-            background = Ui.ripple(Color.TRANSPARENT, Ui.dp(context, 8).toFloat())
+        }
+        topbarStatus = Ui.text(this, "", 12f, Ui.MUTED).apply {
+            isSingleLine = true
+            includeFontPadding = false
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        topbarAvatar = IconView(this, "terminal", if (Ui.dark) 0xffbadcff.toInt() else 0xff254d72.toInt()).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        topbarIdentity = Ui.column(this, false).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            val avatarPad = Ui.dp(context, 7)
+            setPaddingRelative(avatarPad, 0, Ui.dp(context, 12), 0)
+            background = ChatHeaderSurface.pillBackground(context)
             setOnClickListener { renameCurrentThread() }
+            addView(FrameLayout(context).apply {
+                addView(topbarAvatar, FrameLayout.LayoutParams(Ui.dp(context, 19), Ui.dp(context, 19), Gravity.CENTER))
+                background = Ui.rounded(if (Ui.dark) 0xff304d68.toInt() else 0xffdcebf9.toInt(), Ui.dp(context, 17).toFloat())
+            }, LinearLayout.LayoutParams(Ui.dp(context, 34), Ui.dp(context, 34)))
+            addView(Ui.column(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(topbarTitle, LinearLayout.LayoutParams(-1, -2))
+                addView(topbarStatus, LinearLayout.LayoutParams(-1, -2))
+            }, LinearLayout.LayoutParams(0, -1, 1f).apply { marginStart = Ui.dp(context, 8) })
         }
-        topbarStatus = Ui.text(this, "", 11f, Ui.MUTED).apply {
-            isSingleLine = true
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            setPaddingRelative(Ui.dp(context, 4), 0, Ui.dp(context, 4), 0)
+        topbar.addView(topbarIdentity, LinearLayout.LayoutParams(0, pill, 1f).apply { marginStart = gap; marginEnd = gap })
+        topbarMenu = Ui.iconButton(this, "more-vertical", "顶栏更多操作", onClick = ::showTopbarMenu).apply {
+            background = ChatHeaderSurface.pillBackground(context)
+            (getChildAt(0) as IconView).setColor(Ui.TEXT)
         }
-        topbar.addView(Ui.column(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(topbarTitle, LinearLayout.LayoutParams(-1, -2))
-            addView(topbarStatus, LinearLayout.LayoutParams(-1, -2))
-        }, LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1f))
-        connectionButton = Ui.iconButton(this, "relay", "RM 中继", 36) { showConnectionDetails() }.apply {
-            visibility = View.GONE
-            layoutParams = iconWidth()
-        }
-        topbar.addView(connectionButton)
-        deviceButton = Ui.column(this, false).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            background = Ui.ripple(Color.TRANSPARENT, Ui.dp(context, 20).toFloat(), Ui.BORDER)
-            setPadding(Ui.dp(context, 10), 0, Ui.dp(context, 8), 0)
-            setOnClickListener { showDevices(this) }
-        }
-        connectionDot = Ui.dot(this, Ui.DIM)
-        deviceButton.addView(connectionDot, LinearLayout.LayoutParams(Ui.dp(this, 6), Ui.dp(this, 6)))
-        deviceLabel = Ui.text(this, "连接设备", 12f, Ui.MUTED).apply {
-            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(Ui.dp(context, 7), 0, Ui.dp(context, 5), 0)
-        }
-        deviceButton.addView(deviceLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        deviceButton.addView(IconView(this, "chevron", Ui.MUTED), LinearLayout.LayoutParams(Ui.dp(this, 12), Ui.dp(this, 12)))
-        topbar.addView(deviceButton, LinearLayout.LayoutParams(Ui.dp(this, if (compact) 84 else 132), Ui.dp(this, 48)).apply { leftMargin = Ui.dp(this@MainActivity, 4) })
-        topbar.addView(Ui.iconButton(this, "transfer", "文件传输助手", 40) { openTransfers() }, iconWidth())
-        topbar.addView(Ui.iconButton(this, "chat-plus", "新会话", 42) { newChat(showKeyboard = true) }.apply {
-            (getChildAt(0) as IconView).apply {
-                setColor(Ui.TEXT)
-                val iconSize = Ui.dp(context, 24)
-                layoutParams = FrameLayout.LayoutParams(iconSize, iconSize, Gravity.CENTER)
+        topbar.addView(topbarMenu, LinearLayout.LayoutParams(pill, pill))
+        chatSurface.addHeader(topbar)
+    }
+
+    private fun showTopbarMenu(anchor: View) {
+        ChatCommandPopup.show(anchor, buildList {
+            add(ChatCommand("chat-plus", "新会话", "开始一段独立的对话") { newChat(showKeyboard = true) })
+            if (transferPage == null) {
+                add(ChatCommand("transfer", "文件传输助手", "与当前设备互传文件") { openTransfers() })
             }
-        }, iconWidth())
-        contentRoot.addView(topbar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 60)))
+            add(ChatCommand("monitor", "选择设备", device?.serverName?.ifBlank { "切换已配对设备" } ?: "切换已配对设备") {
+                showDevices(anchor)
+            })
+            add(ChatCommand("info", "连接状态", "查看当前设备的连接详情") {
+                if (activeConnectionStatus() == null) showConnectionActions() else showConnectionDetails()
+            })
+        }, below = true)
+    }
+
+    private fun updateTopbarLayout() {
+        val visible = !readingMode || transferPage != null
+        topbar.visibility = if (visible) View.VISIBLE else View.GONE
+        val headerHeight = if (visible) Ui.dp(this, ChatHeaderSurface.HEIGHT_DP) else 0
+        val hasDiffBanner = diffButton.visibility == View.VISIBLE
+        chatBody.setPadding(0, if (hasDiffBanner) headerHeight else 0, 0, 0)
+        welcome.setPadding(0, if (hasDiffBanner) 0 else headerHeight, 0, 0)
+        val listTop = Ui.dp(this, 8) + if (hasDiffBanner) 0 else headerHeight
+        if (messageList.paddingTop != listTop) {
+            messageList.setPadding(messageList.paddingLeft, listTop, messageList.paddingRight, messageList.paddingBottom)
+        }
     }
 
     private fun buildComposer(body: LinearLayout) {
@@ -1350,7 +1377,7 @@ internal class MainActivity : ComponentActivity() {
 
     private fun updateSidebarAccessibility() {
         sidebar.importantForAccessibility = if (sidebarOpen) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        contentRoot.importantForAccessibility = if (sidebarOpen) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        chatSurface.importantForAccessibility = if (sidebarOpen) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
     }
 
     private fun drawSidebar(translationX: Float) {
@@ -1647,7 +1674,7 @@ internal class MainActivity : ComponentActivity() {
         if (quotaOverlay != null) return
         quotaOverlay = AgyQuotaOverlay(this, x - mainRoot.paddingLeft, y - mainRoot.paddingTop, ::closeQuota)
             .also { mainRoot.addView(it, backPageParams()) }
-        contentRoot.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        chatSurface.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         renderQuota()
         updateBackHandling()
         refreshQuota()
@@ -1657,7 +1684,7 @@ internal class MainActivity : ComponentActivity() {
         val overlay = quotaOverlay ?: return
         quotaOverlay = null
         mainRoot.removeView(overlay)
-        contentRoot.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        chatSurface.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         updateBackHandling()
     }
 
@@ -4317,7 +4344,7 @@ internal class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun showDevices(anchor: View = deviceButton) {
+    private fun showDevices(anchor: View) {
         if (devicePopup?.isShowing == true) {
             devicePopup?.dismiss()
             return
@@ -4351,7 +4378,10 @@ internal class MainActivity : ComponentActivity() {
 
     private fun applyAppearance(area: AppearanceArea? = null) {
         if (mainBuilt) {
-            if (area == null || area == AppearanceArea.CHAT) mainRoot.background = appearance.drawable(AppearanceArea.CHAT)
+            if (area == null || area == AppearanceArea.CHAT) {
+                mainRoot.background = appearance.drawable(AppearanceArea.CHAT)
+                chatSurface.invalidate()
+            }
             if (area == null || area == AppearanceArea.SIDEBAR) sidebar.background = appearance.drawable(AppearanceArea.SIDEBAR)
             if (area == null) {
                 adapter.bubbleOpacity = appearance.bubbleOpacity()
@@ -5182,16 +5212,10 @@ internal class MainActivity : ComponentActivity() {
         if (!mainBuilt) return
         val status = activeConnectionStatus()
         updateSidebarConnectionButton(status)
-        connectionButton.visibility = when {
-            currentThreadId.isNotEmpty() -> View.GONE
-            status != null -> View.VISIBLE
-            else -> View.GONE
-        }
         if (status == null) {
             connectionDialog?.dismiss()
             return
         }
-        updateConnectionButton(connectionButton, status)
         connectionDialog?.let { updateConnectionDialog(it, status) }
     }
 
@@ -5305,7 +5329,7 @@ internal class MainActivity : ComponentActivity() {
         when (action) {
             HomeAction.START_INPUT -> focusComposer()
             HomeAction.CHOOSE_WORKSPACE -> showWorkspaceChoices()
-            HomeAction.CHOOSE_DEVICE -> showDevices(welcomeSecondary.takeIf { it.isShown } ?: deviceButton)
+            HomeAction.CHOOSE_DEVICE -> showDevices(welcomeSecondary.takeIf { it.isShown } ?: topbarMenu)
             HomeAction.RETRY_CONNECTION -> {
                 if (currentAgent() == LocalCodex.AGENT) chooseLocalCodex()
                 else { disconnect(); connect(); toast("正在重新连接设备") }
@@ -5365,30 +5389,35 @@ internal class MainActivity : ComponentActivity() {
         connectionNotice.visibility = if (device != null && started && notice.isNotEmpty()) View.VISIBLE else View.GONE
         connectionNotice.setOnClickListener { showConnectionActions() }
         updateDiffButton()
-        val currentDeviceName = device?.serverName?.takeIf { it.isNotBlank() } ?: "连接设备"
-        deviceLabel.text = currentDeviceName
-        deviceButton.contentDescription = "选择设备，当前设备：$currentDeviceName，${if (online) "已连接" else "离线"}"
-        connectionDot.background = Ui.rounded(if (online) Ui.GREEN else Ui.DIM, Ui.dp(this, 3).toFloat())
         val hasOpenThread = currentThreadId.isNotEmpty()
         val inTransfers = transferPage != null
-        deviceButton.visibility = if (hasOpenThread && !inTransfers) View.GONE else View.VISIBLE
+        (topbarNavigation.getChildAt(0) as IconView).setIcon(if (inTransfers || hasOpenThread) "back" else "menu-minimal")
+        topbarNavigation.contentDescription = if (inTransfers) "返回聊天" else "打开侧栏"
+        topbarAvatar.setIcon(when {
+            inTransfers -> "transfer"
+            hasOpenThread -> "chat"
+            else -> "terminal"
+        })
         topbarTitle.text = when {
             inTransfers -> "文件传输助手"
             hasOpenThread -> currentThread?.string("name").orEmpty().ifBlank { "无题" }
             else -> "CodexRM"
         }
-        topbarStatus.text = when {
-            inTransfers -> ""
+        val status = when {
             running && online -> "Codex 正在处理…"
             online && loaded -> "设备在线"
             online -> "正在同步…"
             else -> "设备离线"
         }
+        val deviceName = device?.serverName?.takeIf { it.isNotBlank() }
+        topbarStatus.text = if (!hasOpenThread && deviceName != null) "$status · $deviceName" else status
         topbarStatus.visibility = if (inTransfers) View.GONE else View.VISIBLE
         val canRename = hasOpenThread && !loading && !inTransfers
-        topbarTitle.isClickable = canRename
-        topbarTitle.isFocusable = canRename
-        topbarTitle.tooltipText = if (canRename) "修改会话标题" else null
+        topbarIdentity.apply {
+            isClickable = canRename
+            isFocusable = canRename
+            tooltipText = if (canRename) "修改会话标题" else null
+        }
         cwdLabel.text = currentCwd.ifEmpty { "点击设置工作目录" }
         workspaceButton.contentDescription = "选择工作目录，当前目录：${currentCwd.ifEmpty { "未设置" }}"
         workspaceButton.isEnabled = (online || workspaces.isNotEmpty()) && !sending && !loading
@@ -5865,8 +5894,10 @@ internal class MainActivity : ComponentActivity() {
         chatBody.visibility = View.GONE
         val page = transfers.createPage()
         transferPage = page
-        contentRoot.addView(page, LinearLayout.LayoutParams(-1, 0, 1f))
-        topbar.visibility = View.VISIBLE
+        contentRoot.addView(page, LinearLayout.LayoutParams(-1, 0, 1f).apply {
+            topMargin = Ui.dp(this@MainActivity, ChatHeaderSurface.HEIGHT_DP)
+        })
+        updateTopbarLayout()
         updateControls()
         updateBackHandling()
     }
@@ -5881,7 +5912,7 @@ internal class MainActivity : ComponentActivity() {
         contentRoot.removeView(page)
         transfers.detachPage()
         chatBody.visibility = View.VISIBLE
-        topbar.visibility = if (readingMode) View.GONE else View.VISIBLE
+        updateTopbarLayout()
         updateControls()
         updateBackHandling()
     }
@@ -6455,8 +6486,12 @@ internal class MainActivity : ComponentActivity() {
 
     private fun updateDiffButton() {
         if (!::diffButton.isInitialized) return
-        diffButton.visibility = if (latestDiff.isNotBlank() && currentThreadId.isNotEmpty()) View.VISIBLE else View.GONE
-        if (diffButton.visibility == View.VISIBLE) {
+        val visible = if (latestDiff.isNotBlank() && currentThreadId.isNotEmpty()) View.VISIBLE else View.GONE
+        if (diffButton.visibility != visible) {
+            diffButton.visibility = visible
+            updateTopbarLayout()
+        }
+        if (visible == View.VISIBLE) {
             val files = diffFiles(latestDiff)
             diffButton.text = "本轮改动 · ${files.size} 个文件  +${files.sumOf { it.added }}  −${files.sumOf { it.removed }}"
         }

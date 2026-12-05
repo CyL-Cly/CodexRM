@@ -12,7 +12,7 @@ import android.widget.ScrollView
 internal data class ChatCommand(val icon: String, val title: String, val detail: String, val action: () -> Unit)
 
 internal object ChatCommandPopup {
-    fun show(anchor: View, commands: List<ChatCommand>) {
+    fun show(anchor: View, commands: List<ChatCommand>, below: Boolean = false) {
         val context = anchor.context
         val density = context.resources.displayMetrics.density
         val popup = PopupWindow(context)
@@ -49,7 +49,9 @@ internal object ChatCommandPopup {
         val location = IntArray(2)
         anchor.getLocationOnScreen(location)
         val visible = android.graphics.Rect().also(anchor::getWindowVisibleDisplayFrame)
-        val height = minOf(Ui.dp(context, 10 + commands.size * 52), (location[1] - visible.top - Ui.dp(context, 8)).coerceAtLeast(Ui.dp(context, 96)))
+        val gap = Ui.dp(context, 8)
+        val available = if (below) visible.bottom - location[1] - anchor.height - gap else location[1] - visible.top - gap
+        val height = minOf(Ui.dp(context, 10 + commands.size * 52), available.coerceAtLeast(Ui.dp(context, 96)))
         popup.apply {
             contentView = frame
             width = minOf(Ui.dp(context, 340), visible.width() - Ui.dp(context, 20)).coerceAtLeast(Ui.dp(context, 140))
@@ -59,7 +61,8 @@ internal object ChatCommandPopup {
             inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
             elevation = Ui.dp(context, 12).toFloat()
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            showAsDropDown(anchor, 0, -height - anchor.height - Ui.dp(context, 8), Gravity.START)
+            if (below) showAsDropDown(anchor, 0, gap, Gravity.END)
+            else showAsDropDown(anchor, 0, -height - anchor.height - gap, Gravity.START)
         }
     }
 }
