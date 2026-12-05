@@ -94,8 +94,8 @@ android {
         minSdk = 28
         targetSdk = 35
         ndk { abiFilters.add(if (emulatorQa) "x86_64" else "arm64-v8a") }
-        versionCode = 76
-        versionName = "1.6.25"
+        versionCode = 77
+        versionName = "1.6.26"
         testInstrumentationRunner = if (p2pQa || fileTransferQa || secureRelayQa) {
             "com.codexrm.mobile.DirectInstrumentation"
         } else if (mathQa) {
