@@ -44,6 +44,15 @@ internal object ChatHeaderCheck {
             fun field(name: String) = screen.javaClass.getDeclaredField(name).apply { isAccessible = true }
             fun call(name: String) = screen.javaClass.getDeclaredMethod(name).apply { isAccessible = true }.invoke(screen)
             fun header() = field("topbar").get(screen) as ViewGroup
+            fun navigation() = header().getChildAt(0) as ViewGroup
+            fun navigationIcon() = IconView::class.java.getDeclaredField("icon").apply { isAccessible = true }
+                .get(navigation().getChildAt(0)) as String
+            fun checkSidebarButton() {
+                check(navigationIcon() == "menu-minimal")
+                check(navigation().performClick() && field("sidebarOpen").getBoolean(screen))
+                screen.javaClass.getDeclaredMethod("closeSidebar", Boolean::class.javaPrimitiveType)
+                    .apply { isAccessible = true }.invoke(screen, true)
+            }
             fun label() = (field("topbarTitle").get(screen) as TextView).text.toString()
             fun settle() { test.waitForIdleSync(); SystemClock.sleep(250) }
             fun shot(name: String) {
@@ -87,9 +96,7 @@ internal object ChatHeaderCheck {
                     "Header layout: left=${left.right}, center=${center.left}..${center.right}, right=${right.left}..${right.right}, total=${header.width}"
                 }
                 check(!center.isClickable)
-                check(left.performClick() && field("sidebarOpen").getBoolean(screen))
-                screen.javaClass.getDeclaredMethod("closeSidebar", Boolean::class.javaPrimitiveType)
-                    .apply { isAccessible = true }.invoke(screen, true)
+                checkSidebarButton()
             }
 
             ui {
@@ -103,6 +110,7 @@ internal object ChatHeaderCheck {
                     .apply { isAccessible = true }.invoke(screen, snapshot, null)
                 call("updateControls")
                 check(label() == "聊天顶栏" && header().getChildAt(1).isClickable)
+                checkSidebarButton()
             }
             shot("chat-header-dark")
             val list = ui { field("messageList").get(screen) as ChatListView }
@@ -139,8 +147,10 @@ internal object ChatHeaderCheck {
             ui {
                 check(label() == "文件传输助手" && (field("transferPage").get(screen) as View).isShown)
                 check(header().getChildAt(0).contentDescription == "返回聊天")
-                check(header().getChildAt(0).performClick())
+                check(navigationIcon() == "back")
+                check(navigation().performClick())
                 check(label() == "聊天顶栏" && field("transferPage").get(screen) == null)
+                check(navigationIcon() == "menu-minimal")
                 screen.javaClass.getDeclaredMethod("setDarkTheme", Boolean::class.javaPrimitiveType)
                     .apply { isAccessible = true }.invoke(screen, false)
             }

@@ -5404,7 +5404,7 @@ internal class MainActivity : ComponentActivity() {
         updateDiffButton()
         val hasOpenThread = currentThreadId.isNotEmpty()
         val inTransfers = transferPage != null
-        (topbarNavigation.getChildAt(0) as IconView).setIcon(if (inTransfers || hasOpenThread) "back" else "menu-minimal")
+        (topbarNavigation.getChildAt(0) as IconView).setIcon(if (inTransfers) "back" else "menu-minimal")
         topbarNavigation.contentDescription = if (inTransfers) "返回聊天" else "打开侧栏"
         topbarAvatar.setIcon(when {
             inTransfers -> "transfer"
