@@ -119,6 +119,7 @@ internal data class ChatMessage(
 ) {
     var turnId: String = ""
     var userInput: JSONArray? = null
+    var outboxEchoId: String? = null
     var replyPhase = ReplyPhase.NOT_ANSWER
         set(value) { if (field != value) dirty = true; field = value }
     var legacyFinalReply = false

@@ -217,7 +217,8 @@ internal class MainActivity : ComponentActivity() {
     private lateinit var modelButton: TextView
     private lateinit var modeButton: TextView
     private lateinit var cwdLabel: TextView
-    private lateinit var steerButton: MiuixButtonView
+    private var queueSendLabel: String? = null
+    private var steerFromMenu = false
     private lateinit var bootstrapArea: LinearLayout
     private lateinit var outboxArea: LinearLayout
     private lateinit var queueArea: LinearLayout
@@ -1045,11 +1046,11 @@ internal class MainActivity : ComponentActivity() {
             }
         })
         composer.setOnKeyListener { _, key, event ->
-            if (key != KeyEvent.KEYCODE_ENTER || event.isShiftPressed || PlanCommand.parse(composer.text.toString()) == null) false
-            else {
-                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && sendButton.isEnabled) sendMessage(false)
-                true
-            }
+            if (key != KeyEvent.KEYCODE_ENTER || event.isShiftPressed) return@setOnKeyListener false
+            val command = PlanCommand.parse(composer.text.toString()) ?: return@setOnKeyListener false
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+                (sendButton.isEnabled || command.prompt.isEmpty() && modeButton.isEnabled)) sendMessage(false)
+            true
         }
         val primary = Ui.column(this, false).apply { gravity = Gravity.BOTTOM }
         val menu = Ui.text(this, "☰ 菜单", 13f, Color.WHITE, true).apply {
@@ -1066,7 +1067,12 @@ internal class MainActivity : ComponentActivity() {
         attachButton = Ui.iconButton(this, "paperclip", "添加文件或图片") { showAttachmentSheet() }
         primary.addView(attachButton, LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)))
         sendButton = circleButton("send", "发送消息") { sendMessage(false) }
-        primary.addView(sendButton, LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)))
+        stopButton = circleButton("stop", "停止任务") { stopTurn() }.apply { visibility = View.GONE }
+        val sendSlot = FrameLayout(this).apply {
+            addView(sendButton, FrameLayout.LayoutParams(-1, -1))
+            addView(stopButton, FrameLayout.LayoutParams(-1, -1))
+        }
+        primary.addView(sendSlot, LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)))
         val toolbar = Ui.column(this, false).apply { gravity = Gravity.CENTER_VERTICAL }
         modelButton = Ui.text(this, InteractionCopy.composerModelLabel(null), 16f).apply {
             isSingleLine = true
@@ -1077,37 +1083,29 @@ internal class MainActivity : ComponentActivity() {
             background = Ui.ripple(Color.TRANSPARENT, Ui.dp(context, 23).toFloat())
             setOnClickListener { showConfiguration() }
         }
-        modeButton = Ui.text(this, "", 13f, Ui.TEXT, true).apply {
+        modeButton = Ui.text(this, "计划模式 ×", 13f, TelegramChatStyle.accent, true).apply {
+            visibility = View.GONE
+            contentDescription = "退出计划模式"
             gravity = Gravity.CENTER
             setPaddingRelative(Ui.dp(context, 12), 0, Ui.dp(context, 12), 0)
             background = Ui.ripple(TelegramChatStyle.composer, Ui.dp(context, 16).toFloat())
             isFocusable = true
             setOnClickListener {
                 val slash = PlanCommand.isMenuPrefix(composer.text.toString())
-                if (setComposerMode((composerMode() ?: ComposerMode.DEFAULT).toggle()) && slash) {
+                if (setComposerMode(ComposerMode.DEFAULT) && slash) {
                     setComposerText("")
                     saveDraft()
                 }
             }
         }
         toolbar.addView(modeButton, LinearLayout.LayoutParams(-2, Ui.dp(this, 48)))
-        // Only the model slot flexes; the action buttons are measured first.
+        // The model slot flexes around the active-mode chip and resume action.
         val modelSlot = FrameLayout(this).apply {
             addView(modelButton, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END,
             ))
         }
         toolbar.addView(modelSlot, LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1f))
-        steerButton = MiuixButtonView(this, "立即发送", compact = true).apply {
-            visibility = View.GONE
-            tooltipText = "将消息交给当前任务，不排队"
-            setOnClickListener { sendMessage(steer = true) }
-        }
-        toolbar.addView(steerButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 48)).apply {
-            marginStart = Ui.dp(this@MainActivity, 4)
-        })
-        stopButton = circleButton("stop", "停止任务") { stopTurn() }.apply { visibility = View.GONE }
-        toolbar.addView(stopButton, LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)).apply { leftMargin = Ui.dp(this@MainActivity, 4) })
         continueButton = circleButton("play", "继续中断的任务") { continueTurn() }.apply { visibility = View.GONE }
         toolbar.addView(continueButton, LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)).apply { marginStart = Ui.dp(this@MainActivity, 4) })
         zone.addView(toolbar, matchWidth())
@@ -1161,7 +1159,13 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun showChatMenu(anchor: View) {
-        val commands = mutableListOf(
+        val commands = mutableListOf<ChatCommand>()
+        queueSendLabel?.let { label ->
+            commands += ChatCommand("send", label, "将输入内容加入待发队列") { sendMessage(steer = false) }
+        }
+        if (steerFromMenu) commands += ChatCommand("send", "立即发送", "将消息交给当前任务，不排队") { sendMessage(steer = true) }
+        val sendActions = commands.size
+        commands += listOf(
             ChatCommand("chat-plus", "新会话", "开始一段独立的对话") { newChat(showKeyboard = true) },
             ChatCommand("terminal", "代码审查", "把代码审查请求填入输入框") {
                 insertSuggestedPrompt("请审查当前未提交的改动，按严重程度列出问题、证据和修复建议；暂不修改文件。")
@@ -1178,7 +1182,7 @@ internal class MainActivity : ComponentActivity() {
             ChatCommand("settings", "应用设置", "主题、模型和其他设置") { showAppSettings() },
         )
         val pending = outbox.values().filter { it.stage != PendingSendStage.WAITING }
-        if (pending.isNotEmpty()) commands.add(1, ChatCommand("info", "待发消息", "查看或取消 ${pending.size} 条待处理消息") {
+        if (pending.isNotEmpty()) commands.add(sendActions + 1, ChatCommand("info", "待发消息", "查看或取消 ${pending.size} 条待处理消息") {
             styledDialog(MiuixDialog.Builder(this).setTitle("待发消息")
                 .setItems(pending.map {
                     val target = threads.firstOrNull { thread -> thread.id == it.threadId }?.title
@@ -3145,7 +3149,7 @@ internal class MainActivity : ComponentActivity() {
         val threadId = currentThreadId
         val params = turnParams(threadId, text, files, pending.mode)
         if (params == null) { failStartTurn(pending, files, IllegalStateException("找不到计划模式所需的模型，请选择模型后重试")); return }
-        val optimisticId = "optimistic-${System.nanoTime()}"
+        val optimisticId = pending.id
         val input = ProtocolFormatter.input(text, files)
         userMessages.begin(optimisticId, input)
         adapter.add(optimisticUserMessage(optimisticId, input, pending.createdAt))
@@ -3199,7 +3203,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun sendFollowup(text: String, steer: Boolean, sendOpenGeneration: Int, files: List<JSONObject>, pending: PendingSend) {
-        val threadId = currentThreadId; val optimisticId = "steer-${System.nanoTime()}"
+        val threadId = currentThreadId; val optimisticId = pending.id
         if (steer) {
             val turnId = pending.expectedTurnId
             val input = ProtocolFormatter.input(text, files)
@@ -3527,6 +3531,7 @@ internal class MainActivity : ComponentActivity() {
 
     private fun confirmedUserMessage(localId: String, turnId: String, item: JSONObject): ChatMessage =
         ProtocolFormatter.fromItem(item).apply {
+            outboxEchoId = localId
             this.turnId = turnId
             if (sentAt == 0L) sentAt = adapter.message(localId)?.sentAt ?: 0L
         }
@@ -5469,17 +5474,9 @@ internal class MainActivity : ComponentActivity() {
 
     private fun updateSendState() {
         if (!mainBuilt || !::sendButton.isInitialized) return
-        val mode = composerMode()
         val command = PlanCommand.parse(composer.text.toString())
         val canSwitchMode = composer.isEnabled && !loading && !sending
-        val slash = PlanCommand.isMenuPrefix(composer.text.toString())
-        modeButton.text = when {
-            slash -> if (mode == ComposerMode.PLAN) "/plan · 退出" else "/plan · 计划模式"
-            mode == ComposerMode.PLAN -> "计划模式 ×"
-            else -> "计划模式"
-        }
-        modeButton.contentDescription = if (mode == ComposerMode.PLAN) "退出计划模式" else "开启计划模式"
-        modeButton.setTextColor(if (mode == ComposerMode.PLAN) TelegramChatStyle.accent else Ui.MUTED)
+        modeButton.visibility = if (composerMode() == ComposerMode.PLAN) View.VISIBLE else View.GONE
         modeButton.isEnabled = canSwitchMode
         val hasPayload = composer.text.isNotBlank() || attachmentFiles.isNotEmpty()
         val editingQueuedMessage = editingQueueDraft == composerBinding
@@ -5506,14 +5503,20 @@ internal class MainActivity : ComponentActivity() {
             providerUnavailable -> providerSwitchHint
             else -> localBlock ?: InteractionCopy.sendBlockReason(sendState)
         }
-        steerButton.visibility = if (running) View.VISIBLE else View.GONE
-        steerButton.isEnabled = command == null && running && !providerUnavailable && localBlock == null && InteractionCopy.sendBlockReason(sendState, steer = true) == null
+        val showStop = running && !readOnly
+        queueSendLabel = if (showStop && hasPayload && blockReason == null && command?.prompt != "") {
+            if (canWait) "等待发送" else "排队发送"
+        } else null
+        steerFromMenu = showStop && command == null && !providerUnavailable && localBlock == null &&
+            InteractionCopy.sendBlockReason(sendState, steer = true) == null
         val showContinue = canContinueTurn()
         continueButton.visibility = if (showContinue) View.VISIBLE else View.GONE
         continueButton.isEnabled = showContinue && online && loaded && !loading && !sending && currentThreadId !in deletingThreads
         continueButton.alpha = if (continueButton.isEnabled) 1f else .35f
-        sendButton.visibility = View.VISIBLE
-        sendButton.isEnabled = blockReason == null
+        sendButton.visibility = if (showStop) View.GONE else View.VISIBLE
+        sendButton.isEnabled = !showStop && blockReason == null
+        stopButton.visibility = if (showStop) View.VISIBLE else View.GONE
+        stopButton.isEnabled = showStop && online && !sending && !loading && activeTurnId.isNotEmpty()
         sendButton.alpha = if (sendButton.isEnabled) 1f else .35f
         val sendAction = when {
             command?.prompt?.isEmpty() == true -> "切换计划模式"
@@ -5527,14 +5530,12 @@ internal class MainActivity : ComponentActivity() {
         closeCodexDesktopButton.visibility = if (readOnly && currentThreadId.isNotEmpty() &&
             currentThreadId != archivedThreadId && canCloseCodexDesktop()) View.VISIBLE else View.GONE
         closeCodexDesktopButton.isEnabled = !closingCodexDesktop
-        stopButton.visibility = if (running && !readOnly) View.VISIBLE else View.GONE
         // Keep the button clickable when merely offline or unsupported so a tap explains
         // why (a disabled button gave Android 12 users silent "no response"); dim it instead.
         attachButton.isEnabled = !sending && !loading && !readOnly && !preparingAttachments && !editingQueuedMessage
         val attachReady = attachButton.isEnabled && online && loaded && info.has("attachments")
         attachButton.alpha = if (attachReady) 1f else .35f
         if (!attachReady) attachmentSheet?.dismiss()
-        stopButton.isEnabled = !readOnly && online && !sending && !loading
     }
 
     private fun persistOutbox() {
@@ -5567,9 +5568,7 @@ internal class MainActivity : ComponentActivity() {
         if (!mainBuilt) return
         outboxArea.removeAllViews()
         val matching = outbox.matching(composerBinding, ::pathKey)
-        val hasOptimisticRow = adapter.snapshot().any { it.delivery == Delivery.SENDING }
-        adapter.setPendingRows(matching.filter { it.stage != PendingSendStage.WAITING || !hasOptimisticRow }
-            .filterNot { it.continuation }.map { value ->
+        adapter.setPendingRows(matching.filterNot { it.continuation }.map { value ->
                 ChatMessage(value.id, MessageKind.USER, "", value.submittedText.trim().ifEmpty {
                     value.files.joinToString("\n") { it.string("name") }
                 }, sentAt = value.createdAt, delivery = when (value.stage) {

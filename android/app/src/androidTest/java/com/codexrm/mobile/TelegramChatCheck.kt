@@ -82,6 +82,12 @@ internal object TelegramChatCheck {
             selectedId = agent
             selectWorkspace(agent, "/qa")
             legacySystemWarningShown = true
+            // This fixture deliberately leaves an unconfirmed send at the end of each run.
+            check(savePendingSends(agent, emptyList()))
+            for (thread in listOf(id, other, "")) {
+                saveDraft(agent, thread, "", "/qa")
+                saveComposerMode(ComposerBinding(agent, thread, "/qa"), "/qa", null)
+            }
         }
         val cache = ConversationCache(context)
         cache.writeIndex(agent, ConversationIndex(listOf(ThreadSummary(id, "聊天缓存验收", "/qa", false, 1),
@@ -122,10 +128,14 @@ internal object TelegramChatCheck {
             check(composer().text.isEmpty())
         }
         fun texts() = control("state").getJSONArray("sent").let { a -> List(a.length()) { a.getString(it) } }
-        fun messages() = (field("adapter") as MessageAdapter).snapshot()
+        fun adapter() = field("adapter") as MessageAdapter
+        fun messages() = adapter().snapshot()
+        fun displayed(text: String) = adapter().let { list -> (0 until list.count).map(list::getItem).filter { it.body == text } }
+        fun visible(name: String) = (field(name) as View).visibility == View.VISIBLE
         try {
             await("offline cached chat") { node("离线也能读到这条回复") != null }
             check(ui { messages().single { it.id == "progress" }.presentation().let { it.rows.isEmpty() && !it.text.contains("codexrm-actions") } })
+            check(ui { !visible("modeButton") && visible("sendButton") && !visible("stopButton") })
             capture("telegram-offline")
             click("菜单")
             await("command popup") { node("代码审查") != null && node("连接状态") != null }
@@ -159,13 +169,38 @@ internal object TelegramChatCheck {
             control("online")
             await("wire submission") { texts() == listOf("survive-restart") }
             check(submission("survive-restart").getJSONObject("mode").getString("mode") == "default")
-            check(ui { messages().any { it.body == "survive-restart" && it.delivery == Delivery.SENDING } })
-            check(ui { messages().none { it.body == "survive-restart" && it.delivery == Delivery.RECEIVED } })
-            control("ack")
-            await("first acknowledgement and second submission") {
-                ui { messages().any { it.body == "survive-restart" && it.delivery == Delivery.RECEIVED } } &&
+            check(ui { displayed("survive-restart").single().delivery == Delivery.SENDING })
+            check(ui { displayed("second-in-order").single().delivery == Delivery.QUEUED })
+            control("early-echo")
+            await("server user item before acknowledgement") {
+                ui { messages().any { it.body == "survive-restart" && it.delivery == Delivery.RECEIVED } }
+            }
+            check(store.pendingSends(agent).first().stage == PendingSendStage.WAITING)
+            check(ui {
+                displayed("survive-restart").single().delivery == Delivery.RECEIVED &&
+                    !visible("sendButton") && visible("stopButton") &&
+                    (field("sendButton") as View).parent === (field("stopButton") as View).parent
+            })
+            control("ack-running")
+            await("stop available after acknowledgement") { ui { (field("stopButton") as View).isEnabled } }
+            ui {
+                check(composer().text.isEmpty())
+                composer().setText("Follow-up draft")
+            }
+            check(node("立即发送") == null && node("排队发送") == null)
+            click("菜单")
+            await("running follow-up actions are in the menu") {
+                node("立即发送") != null && node("等待发送，将输入内容加入待发队列") != null
+            }
+            test.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+            await("menu dismissed") { node("立即发送") == null }
+            ui { composer().setText("") }
+            click("停止任务")
+            await("interrupted turn restores send and releases the next queued message") {
+                ui { visible("sendButton") && !visible("stopButton") && messages().any { it.body == "任务已停止" } } &&
                     texts() == listOf("survive-restart", "second-in-order")
             }
+            check(ui { displayed("survive-restart").single().delivery == Delivery.RECEIVED })
             control("ack-streamed")
             await("received and removed from queue") {
                 store.pendingSends(agent).isEmpty() && ui { messages().any { it.body == "second-in-order" && it.delivery == Delivery.RECEIVED } }
@@ -186,10 +221,11 @@ internal object TelegramChatCheck {
             }
             send("/plan")
             check(texts() == listOf("survive-restart", "second-in-order"))
-            check(ui { (field("modeButton") as View).contentDescription == "退出计划模式" })
+            check(ui { visible("modeButton") && (field("modeButton") as View).contentDescription == "退出计划模式" })
             capture("telegram-plan")
             send("/plan Plan from A without opening it")
             send("/plan")
+            check(ui { !visible("modeButton") })
             send("Default from A after the plan")
             open(other)
             await("B remains visible offline") { ui { field("currentThreadId") == other } }
@@ -249,7 +285,7 @@ internal object TelegramChatCheck {
             check(store.pendingSends(agent).single().stage == PendingSendStage.UNCONFIRMED)
             check(texts() == listOf("survive-restart", "second-in-order", "Plan from A without opening it", "Default from A after the plan", "uncertain-no-auto-retry"))
             check(ui { messages().none { it.body == "uncertain-no-auto-retry" && it.delivery == Delivery.RECEIVED } })
-            return "offline-cache=pass streamed-cache=pass delivered-cache=pass command-menu=pass reply-button-draft=pass cancel=pass restart=pass FIFO=pass acknowledgement=pass uncertain-not-resent=pass offscreen=pass background-streamed-cache=pass waiting-guard=pass superseded-navigation=pass native-plan=pass default-switch=pass final-buttons=pass"
+            return "offline-cache=pass streamed-cache=pass delivered-cache=pass command-menu=pass reply-button-draft=pass cancel=pass restart=pass FIFO=pass acknowledgement=pass single-bubble=pass send-stop-slot=pass running-menu=pass inactive-plan-hidden=pass uncertain-not-resent=pass offscreen=pass background-streamed-cache=pass waiting-guard=pass superseded-navigation=pass native-plan=pass default-switch=pass final-buttons=pass"
         } catch (failure: Throwable) {
             runCatching { capture("telegram-failure") }
             throw failure

@@ -136,7 +136,14 @@ internal class MessageAdapter(
         val rows = MessageDisplayGrouping.rows(messages, expandedGroupMessageIds)
         displayRows.clear()
         displayRows.addAll(rows)
-        pendingRows.forEach { displayRows.add(MessageDisplayRow(it)) }
+        // A send can be shown as an optimistic row, then as a server echo before its RPC returns.
+        // Resolve both against the outbox when building the list, so neither transition draws a second bubble.
+        if (pendingRows.isNotEmpty()) {
+            val transcriptIds = messages.mapTo(HashSet()) { it.id }
+            val echoedIds = messages.mapNotNullTo(HashSet()) { it.outboxEchoId }
+            pendingRows.filterNot { it.id in transcriptIds || it.delivery == Delivery.SENDING && it.id in echoedIds }
+                .forEach { displayRows.add(MessageDisplayRow(it)) }
+        }
     }
 
     private fun changed() {

@@ -33,6 +33,7 @@ type request struct {
 	Method string `json:"method"`
 	Params struct {
 		ThreadID          string   `json:"threadId"`
+		TurnID            string   `json:"turnId"`
 		Input             []object `json:"input"`
 		CollaborationMode object   `json:"collaborationMode"`
 	} `json:"params"`
@@ -118,12 +119,23 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 		for p := range f.peers {
 			p.status("agent_status", f.online)
 		}
-	case "/qa/ack", "/qa/ack-streamed", "/qa/ack-background-streamed":
+	case "/qa/early-echo":
+		if len(f.waiting) > 0 {
+			a := f.waiting[0]
+			a.peer.event("turn/started", object{"threadId": a.thread, "turn": object{"id": a.turn["id"], "status": "inProgress"}})
+			for _, item := range a.turn["items"].([]object) {
+				a.peer.event("item/started", object{"threadId": a.thread, "turnId": a.turn["id"], "item": item})
+			}
+		}
+	case "/qa/ack", "/qa/ack-running", "/qa/ack-streamed", "/qa/ack-background-streamed":
 		if len(f.waiting) > 0 {
 			a := f.waiting[0]
 			f.waiting = f.waiting[1:]
 			f.turns[a.thread] = append(f.turns[a.thread], a.turn)
-			if r.URL.Path == "/qa/ack-streamed" {
+			if r.URL.Path == "/qa/ack-running" {
+				a.turn["status"] = "inProgress"
+				a.peer.reply(a.id, object{"turn": a.turn})
+			} else if r.URL.Path == "/qa/ack-streamed" {
 				turnID := a.turn["id"]
 				started := object{"id": turnID, "status": "inProgress", "items": a.turn["items"]}
 				a.peer.event("turn/started", object{"threadId": a.thread, "turn": started})
@@ -172,6 +184,7 @@ func (f *fixture) rpc(p *peer, req request) {
 	case "codexrm/info":
 		r["cwd"] = cwd
 		r["threadSnapshots"] = true
+		r["messageQueue"] = true
 	case "codexrm/thread/snapshot":
 		r["thread"] = f.thread(req.Params.ThreadID)
 	case "codexrm/workspace/list":
@@ -183,6 +196,14 @@ func (f *fixture) rpc(p *peer, req request) {
 	case "thread/resume":
 		r["thread"] = f.thread(req.Params.ThreadID)
 		r["model"], r["reasoningEffort"] = "qa-model", "medium"
+	case "turn/interrupt":
+		for _, turn := range f.turns[req.Params.ThreadID] {
+			if turn["id"] == req.Params.TurnID && turn["status"] == "inProgress" {
+				turn["status"] = "interrupted"
+				p.event("turn/completed", object{"threadId": req.Params.ThreadID, "turn": turn})
+				break
+			}
+		}
 	case "turn/start":
 		if req.Params.ThreadID != id && req.Params.ThreadID != otherID {
 			log.Printf("unexpected thread: %s", req.Params.ThreadID)
