@@ -16,6 +16,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.drawable.ColorDrawable
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -37,6 +38,7 @@ import android.view.KeyboardShortcutInfo
 import android.view.Menu
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.Window
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
@@ -153,6 +155,7 @@ internal class MainActivity : ComponentActivity() {
     private var readingMode = false
     private var mainThemeDark = true
     private lateinit var sidebar: LinearLayout
+    private lateinit var sidebarHeader: ChatHeaderSurface
     private lateinit var sidebarShade: View
     private lateinit var deviceRows: LinearLayout
     private lateinit var deviceListScroll: ScrollView
@@ -1257,9 +1260,50 @@ internal class MainActivity : ComponentActivity() {
             }.setNegativeButton("取消", null))
     }
 
+    private fun sidebarPill(radiusDp: Int = ChatHeaderSurface.PILL_DP / 2, selected: Boolean = false) =
+        ChatHeaderSurface.pillBackground(this, radiusDp = radiusDp, blurred = false, selected = selected)
+
+    private fun sidebarPillButton(icon: String, label: String, blurred: Boolean = false, click: (View) -> Unit) =
+        Ui.iconButton(this, icon, label, onClick = click).apply {
+            background = ChatHeaderSurface.pillBackground(context, blurred = blurred)
+            (getChildAt(0) as IconView).setColor(Ui.TEXT)
+        }
+
+    private fun buildSidebarHeader(): ChatHeaderSurface {
+        val size = Ui.dp(this, ChatHeaderSurface.PILL_DP)
+        val gap = Ui.dp(this, 6)
+        val header = Ui.column(this, false).apply {
+            isBaselineAligned = false
+            gravity = Gravity.CENTER_VERTICAL
+            addView(sidebarPillButton("menu-minimal", "关闭侧栏", blurred = true) { closeSidebar() }, LinearLayout.LayoutParams(size, size))
+            val search = Ui.column(context, false).apply {
+                gravity = Gravity.CENTER
+                setPaddingRelative(Ui.dp(context, 8), 0, Ui.dp(context, 8), 0)
+                background = ChatHeaderSurface.pillBackground(context)
+                contentDescription = "搜索对话"
+                isFocusable = true
+                setOnClickListener { openSearchEntry() }
+                addView(IconView(context, "search", Ui.TEXT).apply {
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, LinearLayout.LayoutParams(Ui.dp(context, 18), Ui.dp(context, 18)))
+                addView(Ui.text(context, "搜索对话", 14f, bold = true).apply {
+                    isSingleLine = true
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = gap })
+            }
+            addView(search, LinearLayout.LayoutParams(0, size, 1f).apply { marginStart = gap })
+            addView(sidebarPillButton("transfer", "文件传输助手", blurred = true) { openTransfers() },
+                LinearLayout.LayoutParams(size, size).apply { marginStart = gap })
+            addView(sidebarPillButton("chat-plus", "新建会话", blurred = true) { newChat(showKeyboard = true) },
+                LinearLayout.LayoutParams(size, size).apply { marginStart = gap })
+        }
+        return ChatHeaderSurface(this).apply { addHeader(header) }
+    }
+
     private fun buildSidebar() {
         sidebarShade = View(this).apply {
-            setBackgroundColor(0x99000000.toInt()); alpha = 0f; visibility = View.GONE
+            setBackgroundColor(if (Ui.dark) 0x8008101a.toInt() else 0x4d263a4f); alpha = 0f; visibility = View.GONE
             contentDescription = "关闭侧栏"
             isClickable = true
             isFocusable = true
@@ -1267,24 +1311,25 @@ internal class MainActivity : ComponentActivity() {
         }
         mainRoot.addView(sidebarShade, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         sidebar = Ui.column(this).apply {
-            setPadding(Ui.dp(context, 14), Ui.dp(context, 8), Ui.dp(context, 14), Ui.dp(context, 8))
-            setBackgroundColor(Ui.SIDEBAR)
-            elevation = Ui.dp(context, 16).toFloat()
+            setPaddingRelative(Ui.dp(context, 8), 0, Ui.dp(context, 8), Ui.dp(context, 8))
+            val radius = Ui.dp(context, 20)
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    // The drawer meets the left edge; curve only the corners facing the chat.
+                    outline.setRoundRect(-radius, 0, view.width, view.height, radius.toFloat())
+                }
+            }
+            clipToOutline = true
+            elevation = Ui.dp(context, 12).toFloat()
             isFocusableInTouchMode = true
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
-        val brand = Ui.column(this, false).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(Ui.iconButton(context, "menu", "关闭侧栏", 38) { closeSidebar() })
-            addView(Ui.text(context, "CodexRM", 20f, bold = true))
-            addView(ReferenceUi.circle(this@MainActivity, "search", "搜索对话", 44) { openSearchEntry() },
-                LinearLayout.LayoutParams(Ui.dp(context, 44), Ui.dp(context, 44)).apply { marginStart = Ui.dp(context, 9) })
-            addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
-            addView(Ui.iconButton(context, "transfer", "文件传输助手", 40) { openTransfers() })
-            addView(Ui.iconButton(context, "chat-plus", "新建会话", 40) { newChat(showKeyboard = true) })
+        sidebarHeader = buildSidebarHeader()
+        sidebar.addView(sidebarHeader, LinearLayout.LayoutParams(-1, Ui.dp(this, ChatHeaderSurface.HEIGHT_DP)))
+        val tabs = Ui.column(this, false).apply {
+            isBaselineAligned = false
+            background = Ui.rounded(appearanceOpacity(TelegramChatStyle.composer, 90), Ui.dp(context, 24).toFloat(), Ui.BORDER)
         }
-        sidebar.addView(brand, matchWidth(bottom = 12))
-        val tabs = Ui.column(this, false).apply { isBaselineAligned = false }
         recentTab = sidebarTab("最近", false)
         workspacesTab = sidebarTab("工作区", true)
         tabs.addView(recentTab, LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1f))
@@ -1312,13 +1357,13 @@ internal class MainActivity : ComponentActivity() {
         sidebar.addView(sidebarScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         sidebarDeviceButton = Ui.column(this, false).apply {
             gravity = Gravity.CENTER_VERTICAL
-            background = Ui.ripple(Color.TRANSPARENT, Ui.dp(context, 10).toFloat())
-            setPadding(Ui.dp(context, 10), 0, Ui.dp(context, 10), 0)
+            background = sidebarPill()
+            setPaddingRelative(Ui.dp(context, 8), 0, Ui.dp(context, 12), 0)
             isClickable = true; isFocusable = true
             setOnClickListener { toggleDevices() }
             val icon = FrameLayout(context).apply {
-                background = Ui.rounded(Ui.SURFACE_ALT, Ui.dp(context, 8).toFloat())
-                addView(IconView(context, "monitor", Ui.MUTED), FrameLayout.LayoutParams(Ui.dp(context, 18), Ui.dp(context, 18), Gravity.CENTER))
+                background = Ui.rounded(TelegramChatStyle.inline, Ui.dp(context, 17).toFloat())
+                addView(IconView(context, "monitor", Ui.TEXT), FrameLayout.LayoutParams(Ui.dp(context, 18), Ui.dp(context, 18), Gravity.CENTER))
             }
             addView(icon, LinearLayout.LayoutParams(Ui.dp(context, 34), Ui.dp(context, 34)))
             val labels = Ui.column(context).apply { setPadding(Ui.dp(context, 10), 0, 0, 0) }
@@ -1336,7 +1381,7 @@ internal class MainActivity : ComponentActivity() {
         }
         deviceDropdown = Ui.column(this).apply {
             visibility = View.GONE
-            background = Ui.rounded(Ui.SURFACE, Ui.dp(context, 12).toFloat(), Ui.BORDER)
+            background = sidebarPill(radiusDp = 18)
             setPadding(Ui.dp(context, 4), Ui.dp(context, 4), Ui.dp(context, 4), Ui.dp(context, 4))
         }
         deviceListScroll = ScrollView(this).apply {
@@ -1353,9 +1398,13 @@ internal class MainActivity : ComponentActivity() {
         sidebar.addView(deviceDropdown, matchWidth(top = 4))
         val profile = Ui.column(this, false).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(sidebarDeviceButton, LinearLayout.LayoutParams(0, Ui.dp(context, 56), 1f))
-            addView(Ui.iconButton(context, "wrench", "工具") { showTools() })
-            addView(Ui.iconButton(context, "settings", "设置") { showAppSettings() })
+            val pill = Ui.dp(context, ChatHeaderSurface.PILL_DP)
+            val gap = Ui.dp(context, 6)
+            addView(sidebarDeviceButton, LinearLayout.LayoutParams(0, pill, 1f))
+            addView(sidebarPillButton("wrench", "工具") { showTools() },
+                LinearLayout.LayoutParams(pill, pill).apply { marginStart = gap })
+            addView(sidebarPillButton("settings", "设置") { showAppSettings() },
+                LinearLayout.LayoutParams(pill, pill).apply { marginStart = gap })
         }
         sidebar.addView(profile, matchWidth(top = 6))
         val width = min(Ui.dp(this, 336), (resources.displayMetrics.widthPixels * 0.88).toInt())
@@ -3975,7 +4024,10 @@ internal class MainActivity : ComponentActivity() {
         }
         sidebarDeviceStatus.setTextColor(if (online) Ui.GREEN else Ui.MUTED)
         sidebarDeviceButton.contentDescription = (if (devicesExpanded) "收起设备列表，当前设备：" else "展开设备列表，当前设备：") + currentName
-        sidebarDeviceButton.isSelected = devicesExpanded
+        if (sidebarDeviceButton.isSelected != devicesExpanded) {
+            sidebarDeviceButton.background = sidebarPill(selected = devicesExpanded)
+            sidebarDeviceButton.isSelected = devicesExpanded
+        }
         sidebarDeviceChevron.rotation = if (devicesExpanded) 180f else 0f
         deviceDropdown.visibility = if (devicesExpanded) View.VISIBLE else View.GONE
         deviceListScroll.layoutParams = LinearLayout.LayoutParams(
@@ -4076,7 +4128,8 @@ internal class MainActivity : ComponentActivity() {
     ): LinearLayout = Ui.column(this, false).apply {
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = Ui.dp(context, 56)
-        background = Ui.ripple(if (selected) Ui.SURFACE_ALT else Color.TRANSPARENT, Ui.dp(context, 9).toFloat())
+        background = if (inSidebar && selected) sidebarPill(radiusDp = 16, selected = true)
+            else Ui.ripple(if (selected) Ui.SURFACE_ALT else Color.TRANSPARENT, Ui.dp(context, 16).toFloat())
         setPadding(Ui.dp(context, 10), 0, Ui.dp(context, 10), 0)
         isClickable = true; isFocusable = true; isSelected = selected
         val name = item.serverName.ifBlank { "未命名设备" }
@@ -4135,7 +4188,7 @@ internal class MainActivity : ComponentActivity() {
             tab.isSelected = selected
             tab.contentDescription = "${tab.text}页签，${if (selected) "已选中" else "未选中"}"
             tab.setTextColor(if (selected) Ui.TEXT else Ui.MUTED)
-            tab.background = Ui.ripple(if (selected) Ui.SURFACE_ALT else Color.TRANSPARENT, Ui.dp(this, 24).toFloat())
+            tab.background = if (selected) sidebarPill(selected = true) else Ui.ripple(Color.TRANSPARENT, Ui.dp(this, 24).toFloat())
         }
         workspaceActions.visibility = if (showSidebarWorkspaces) View.VISIBLE else View.GONE
         historyLabel.text = when {
@@ -4178,7 +4231,11 @@ internal class MainActivity : ComponentActivity() {
             shown++
             val key = pathKey(group.path)
             val expanded = key !in collapsedPaths
-            val heading = Ui.column(this, false).apply { gravity = Gravity.CENTER_VERTICAL; background = Ui.ripple(if (expanded) Ui.SURFACE else Color.TRANSPARENT, Ui.dp(context, 7).toFloat()) }
+            val heading = Ui.column(this, false).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                background = if (expanded) sidebarPill(radiusDp = 16) else Ui.ripple(Color.TRANSPARENT, Ui.dp(context, 16).toFloat())
+                setPaddingRelative(Ui.dp(context, 6), 0, Ui.dp(context, 4), 0)
+            }
             val toggle = Ui.column(this, false).apply {
                 gravity = Gravity.CENTER_VERTICAL; setOnClickListener {
                     if (!collapsedPaths.add(key)) collapsedPaths.remove(key)
@@ -4229,7 +4286,8 @@ internal class MainActivity : ComponentActivity() {
         gravity = Gravity.CENTER_VERTICAL
         isFocusable = true
         isSelected = selected
-        background = Ui.ripple(if (selected) Ui.SURFACE_ALT else Color.TRANSPARENT, Ui.dp(context, 20).toFloat())
+        background = if (selected) sidebarPill(radiusDp = 18, selected = true)
+            else Ui.ripple(Color.TRANSPARENT, Ui.dp(context, 18).toFloat())
         setPaddingRelative(Ui.dp(context, 12), 0, Ui.dp(context, 12), 0)
         setOnClickListener { openThread(thread.id) }
         setOnLongClickListener { showSidebarThreadActions(thread); true }
@@ -4415,7 +4473,11 @@ internal class MainActivity : ComponentActivity() {
                 chatSurface.invalidate()
                 transferSurface?.invalidate()
             }
-            if (area == null || area == AppearanceArea.SIDEBAR) sidebar.background = appearance.drawable(AppearanceArea.SIDEBAR)
+            val sidebarUsesChat = appearance.source(AppearanceArea.SIDEBAR) == BackgroundSource.DEFAULT
+            if (area == null || area == AppearanceArea.SIDEBAR || (area == AppearanceArea.CHAT && sidebarUsesChat)) {
+                sidebar.background = appearance.drawable(if (sidebarUsesChat) AppearanceArea.CHAT else AppearanceArea.SIDEBAR)
+                sidebarHeader.invalidate()
+            }
             if (area == null) {
                 adapter.bubbleOpacity = appearance.bubbleOpacity()
                 renderBootstrapState()

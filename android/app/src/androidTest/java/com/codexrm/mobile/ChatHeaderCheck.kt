@@ -8,6 +8,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Bundle
@@ -19,6 +20,8 @@ import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 internal object ChatHeaderCheck {
@@ -73,14 +76,25 @@ internal object ChatHeaderCheck {
                 check(surface.getChildAt(1).translationX == 0f) // Header moves with the same page layer.
                 check(chat.isShown && chat.translationX == previousX && chat.importantForAccessibility == accessibility)
             }
-            fun shot(name: String) {
+            fun sidebarBar() = (field("sidebarHeader").get(screen) as ViewGroup).getChildAt(0) as ViewGroup
+            fun verifySidebarLayout() {
+                val drawer = field("sidebar").get(screen) as ViewGroup
+                val bar = sidebarBar()
+                check(drawer.background is ChatWallpaper && drawer.clipToOutline)
+                check(bar.height == header().height && bar.childCount == 4)
+                val pills = (0 until bar.childCount).map(bar::getChildAt)
+                check(pills.all { it.width >= Ui.dp(screen, 48) && it.height == Ui.dp(screen, 48) })
+                check(pills.zipWithNext().all { (a, b) -> a.right < b.left } && pills.last().right <= bar.width)
+                check(pills.map { it.contentDescription } == listOf("关闭侧栏", "搜索对话", "文件传输助手", "新建会话"))
+            }
+            fun shot(name: String, fullHeight: Boolean = false) {
                 settle()
                 val full = checkNotNull(test.uiAutomation.takeScreenshot())
                 val y = ui { IntArray(2).also(header()::getLocationOnScreen)[1] }
-                val image = Bitmap.createBitmap(full, 0, y, full.width, Ui.dp(screen, 112))
+                val image = if (fullHeight) full else Bitmap.createBitmap(full, 0, y, full.width, Ui.dp(screen, 112))
                 File(context.filesDir, "$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
                 image.recycle()
-                full.recycle()
+                if (image !== full) full.recycle()
             }
             fun clickMenuEntry(title: String) {
                 ui { check(header().getChildAt(2).performClick()) }
@@ -131,6 +145,61 @@ internal object ChatHeaderCheck {
                 checkSidebarButton()
             }
             shot("chat-header-dark")
+            val appearance = ui { field("appearance").get(screen) as ChatAppearance }
+            ui {
+                appearance.reset(AppearanceArea.CHAT)
+                appearance.reset(AppearanceArea.SIDEBAR)
+                (field("threadList").get(screen) as ThreadListState).commit(listOf(
+                    ThreadSummary("header-thread", "聊天顶栏", "/project", false, 6),
+                    ThreadSummary("android-test", "Android 布局验收", "/project", true, 5),
+                    ThreadSummary("file-test", "文件传输助手", "/project", false, 4),
+                ))
+                check(navigation().performClick())
+            }
+            settle()
+            ui {
+                verifySidebarLayout()
+                val recent = field("recentTab").get(screen) as View
+                val workspaces = field("workspacesTab").get(screen) as View
+                val devices = field("sidebarDeviceButton").get(screen) as View
+                check(recent.isSelected)
+                check(workspaces.performClick() && workspaces.isSelected && !recent.isSelected)
+                check(recent.performClick() && recent.isSelected)
+                check(devices.performClick() && (field("deviceDropdown").get(screen) as View).isShown)
+                check(devices.performClick() && !(field("deviceDropdown").get(screen) as View).isShown)
+            }
+            shot("sidebar-dark", fullHeight = true)
+            val tile = Bitmap.createBitmap(40, 40, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.MAGENTA) }
+            fun saveWallpaper(area: AppearanceArea) {
+                val complete = CountDownLatch(1)
+                var saved = false
+                ui {
+                    appearance.saveCrop(area, tile, RectF(0f, 0f, 40f, 40f)) {
+                        saved = it
+                        complete.countDown()
+                    }
+                }
+                check(complete.await(6, TimeUnit.SECONDS) && saved)
+            }
+            try {
+                saveWallpaper(AppearanceArea.CHAT)
+                ui { check((field("sidebar").get(screen) as View).background is WallpaperDrawable) }
+                saveWallpaper(AppearanceArea.SIDEBAR)
+                ui {
+                    val drawer = field("sidebar").get(screen) as View
+                    val override = drawer.background
+                    appearance.reset(AppearanceArea.CHAT)
+                    check(override is WallpaperDrawable && drawer.background === override)
+                }
+            } finally {
+                ui { appearance.reset(AppearanceArea.SIDEBAR); appearance.reset(AppearanceArea.CHAT) }
+                tile.recycle()
+            }
+            ui {
+                verifySidebarLayout()
+                check(sidebarBar().getChildAt(0).performClick() && !field("sidebarOpen").getBoolean(screen))
+            }
+            settle()
             val list = ui { field("messageList").get(screen) as ChatListView }
             ui {
                 check(!list.clipToPadding && list.paddingTop > header().height)
@@ -195,6 +264,12 @@ internal object ChatHeaderCheck {
                     .apply { isAccessible = true }.invoke(screen, DarkThemeMode.OFF)
             }
             shot("chat-header-light")
+            ui { check(navigation().performClick()) }
+            settle()
+            ui { verifySidebarLayout() }
+            shot("sidebar-light", fullHeight = true)
+            ui { check(sidebarBar().getChildAt(0).performClick()) }
+            settle()
             if (Build.VERSION.SDK_INT >= 31) {
                 val boundary = ui {
                     (field("chatBody").get(screen) as View).visibility = View.INVISIBLE
@@ -233,7 +308,7 @@ internal object ChatHeaderCheck {
             }
             clickMenuEntry("新会话")
             ui { check(label() == "CodexRM" && field("currentThreadId").get(screen) == "") }
-            test.finish(Activity.RESULT_OK, Bundle().apply { putString("stream", "\nChat header: capsule layout, themes, GPU blur (API 31+), sidebar, overflow, predictive transfer back and reading mode OK\n") })
+            test.finish(Activity.RESULT_OK, Bundle().apply { putString("stream", "\nChat header: capsule layout, themes, GPU blur (API 31+), sidebar styles and wallpaper, overflow, predictive transfer back and reading mode OK\n") })
         } catch (error: Throwable) {
             test.finish(Activity.RESULT_CANCELED, Bundle().apply { putString("stream", "\n${error.stackTraceToString()}\n") })
         } finally { activity?.let { test.runOnMainSync { it.finish() } } }

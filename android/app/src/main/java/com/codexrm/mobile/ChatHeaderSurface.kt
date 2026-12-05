@@ -16,10 +16,10 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 
-/** Draw the same chat content below the header and, blurred, inside its three pills. */
+/** Draw a shared wallpaper and optional page content, blurred inside the header pills. */
 internal class ChatHeaderSurface(
     context: Context,
-    private val content: View,
+    private val content: View? = null,
     private val wallpaperHost: View? = null,
 ) : FrameLayout(context) {
     private lateinit var header: LinearLayout
@@ -29,7 +29,7 @@ internal class ChatHeaderSurface(
 
     init {
         if (wallpaperHost != null) setWillNotDraw(false)
-        addView(content, LayoutParams(-1, -1))
+        content?.let { addView(it, LayoutParams(-1, -1)) }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -71,7 +71,7 @@ internal class ChatHeaderSurface(
         try {
             drawWallpaper(sample)
             // Reuse the content child's hardware display list, not a bitmap capture or the header itself.
-            super.drawChild(sample, content, drawingTime)
+            if (content != null) super.drawChild(sample, content, drawingTime)
         } finally {
             layer.end()
         }
@@ -111,17 +111,28 @@ internal class ChatHeaderSurface(
         const val HEIGHT_DP = 64
         const val PILL_DP = 48
 
-        fun pillBackground(context: Context): Drawable {
-            val radius = Ui.dp(context, PILL_DP / 2).toFloat()
-            val supportsBlur = Build.VERSION.SDK_INT >= 31
+        fun pillBackground(
+            context: Context,
+            radiusDp: Int = PILL_DP / 2,
+            blurred: Boolean = true,
+            selected: Boolean = false,
+        ): Drawable {
+            val useBlur = blurred && Build.VERSION.SDK_INT >= 31
             val surface = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, when {
-                Ui.dark && supportsBlur -> intArrayOf(0xd326394c.toInt(), 0xd31a2b3a.toInt())
+                selected && Ui.dark -> intArrayOf(0xf53b5470.toInt(), 0xf5293f57.toInt())
+                selected -> intArrayOf(0xffe6f3ff.toInt(), 0xffd5e7f8.toInt())
+                Ui.dark && useBlur -> intArrayOf(0xd326394c.toInt(), 0xd31a2b3a.toInt())
                 Ui.dark -> intArrayOf(0xf226394c.toInt(), 0xf21a2b3a.toInt())
-                supportsBlur -> intArrayOf(0xe1f8fbff.toInt(), 0xe1e9f1fa.toInt())
+                useBlur -> intArrayOf(0xe1f8fbff.toInt(), 0xe1e9f1fa.toInt())
                 else -> intArrayOf(0xf7f8fbff.toInt(), 0xf7e9f1fa.toInt())
             }).apply {
-                cornerRadius = radius
-                setStroke(Ui.dp(context, 0.5f).coerceAtLeast(1), if (Ui.dark) 0x289ec2e4 else 0x28658eae)
+                cornerRadius = Ui.dp(context, radiusDp).toFloat()
+                setStroke(Ui.dp(context, 0.5f).coerceAtLeast(1), when {
+                    selected && Ui.dark -> 0x609ec2e4
+                    selected -> 0x60658eae
+                    Ui.dark -> 0x289ec2e4
+                    else -> 0x28658eae
+                })
             }
             return RippleDrawable(ColorStateList.valueOf(if (Ui.dark) 0x24ffffff else 0x1a24587e), surface, null)
         }
