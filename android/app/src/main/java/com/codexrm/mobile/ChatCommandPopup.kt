@@ -58,7 +58,7 @@ internal object ChatCommandPopup {
                     contentDescription = description
                     isChecked = command.checked
                     minimumHeight = Ui.dp(context, 48)
-                    setOnCheckedChangeListener { _, _ -> command.action() }
+                    setOnCheckedChangeListener { _, _ -> popup.dismiss(); command.action() }
                 }
                 row.addView(toggle, LinearLayout.LayoutParams(-2, -2).apply { marginStart = Ui.dp(context, 8) })
                 row.setOnClickListener { toggle.performClick() }

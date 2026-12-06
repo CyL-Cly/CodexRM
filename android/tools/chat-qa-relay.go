@@ -36,6 +36,8 @@ type request struct {
 		TurnID            string   `json:"turnId"`
 		Input             []object `json:"input"`
 		CollaborationMode object   `json:"collaborationMode"`
+		Path              string   `json:"path"`
+		Enabled           bool     `json:"enabled"`
 	} `json:"params"`
 }
 type approval struct {
@@ -46,14 +48,15 @@ type approval struct {
 }
 type fixture struct {
 	sync.Mutex
-	online            bool
-	peers             map[*peer]bool
-	turns             map[string][]object
-	waiting           []approval
-	sent              []string
-	sends             []object
-	desktopWriter     bool
-	desktopCloseCalls int
+	online               bool
+	peers                map[*peer]bool
+	turns                map[string][]object
+	waiting              []approval
+	sent                 []string
+	sends                []object
+	desktopWriter        bool
+	desktopCloseCalls    int
+	replyButtonsDisabled bool
 }
 
 func (f *fixture) thread(thread string) object {
@@ -106,6 +109,7 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 		f.online, f.waiting, f.sent = false, nil, []string{}
 		f.sends = []object{}
 		f.desktopWriter, f.desktopCloseCalls = false, 0
+		f.replyButtonsDisabled = false
 		f.turns = map[string][]object{id: {{"id": "cached-turn", "status": "completed", "startedAt": 1796406600, "completedAt": 1796406600,
 			"items": []object{
 				{"id": "cached-user", "type": "userMessage", "content": []object{{"type": "text", "text": "请给出下一步选项。"}}},
@@ -203,7 +207,13 @@ func (f *fixture) rpc(p *peer, req request) {
 	case "codexrm/thread/snapshot":
 		r["thread"] = f.thread(req.Params.ThreadID)
 	case "codexrm/workspace/list":
-		r["workspaces"] = []object{{"name": "QA", "path": cwd}}
+		r["workspaceReplyButtons"] = true
+		r["workspaces"] = []object{{"name": "QA", "path": cwd, "replyButtonsDisabled": f.replyButtonsDisabled}, {"name": "Other", "path": "/qa-other"}}
+	case "codexrm/workspace/replyButtons":
+		if req.Params.Path == cwd {
+			f.replyButtonsDisabled = !req.Params.Enabled
+			r = object{"name": "QA", "path": cwd, "replyButtonsDisabled": f.replyButtonsDisabled}
+		}
 	case "model/list":
 		r["data"] = []object{{"id": "qa-model", "model": "qa-model", "isDefault": true, "defaultReasoningEffort": "medium"}}
 	case "thread/list":

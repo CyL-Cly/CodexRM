@@ -180,7 +180,13 @@ internal class MainActivity : ComponentActivity() {
     private lateinit var diffButton: TextView
     private val conversationCache by lazy { ConversationCache(this) }
     private val conversationPrefs by lazy { getSharedPreferences("conversation_ui", MODE_PRIVATE) }
-    private val replyButtonsEnabled: Boolean get() = conversationPrefs.getBoolean(ReplyButtons.PREF_KEY, false)
+    private var workspaceReplyButtonsSupported = false
+    private var workspaceReplyButtonsChange = 0L
+    private var workspaceReplyButtonsUpdating = false
+    private fun replyButtonsWorkspace(): Workspace? = currentCwd.takeIf(String::isNotBlank)?.let { cwd ->
+        workspaces.firstOrNull { pathKey(it.path) == pathKey(cwd) }
+    }
+    private val replyButtonsEnabled: Boolean get() = replyButtonsWorkspace()?.replyButtonsDisabled == false
     private var cachedAt = 0L
     private var latestDiff = ""
     private var diffTurn = ""
@@ -1198,13 +1204,15 @@ internal class MainActivity : ComponentActivity() {
                 if (!openWorkspaceFiles(currentCwd, currentThreadId)) toast("当前离线或设备不支持文件管理")
             },
             ChatCommand("info", "连接状态", "查看设备与连接详情") { showConnectionDetails() },
-            ChatCommand("menu", "回复按钮", "显示 Codex 给出的可点击选项", checked = replyButtonsEnabled) {
-                val enabled = !replyButtonsEnabled
-                conversationPrefs.edit().putBoolean(ReplyButtons.PREF_KEY, enabled).apply()
-                adapter.showReplyButtons = enabled
-            },
-            ChatCommand("settings", "应用设置", "主题、模型和其他设置") { showAppSettings() },
         )
+        replyButtonsWorkspace()?.let { workspace ->
+            if (workspaceReplyButtonsSupported) {
+                commands += ChatCommand("menu", "回复按钮", "仅作用于当前工作区", checked = !workspace.replyButtonsDisabled) {
+                    setWorkspaceReplyButtons(workspace)
+                }
+            }
+        }
+        commands += ChatCommand("settings", "应用设置", "主题、模型和其他设置") { showAppSettings() }
         val pending = outbox.values().filter { it.stage != PendingSendStage.WAITING }
         if (pending.isNotEmpty()) commands.add(sendActions + 1, ChatCommand("info", "待发消息", "查看或取消 ${pending.size} 条待处理消息") {
             styledDialog(MiuixDialog.Builder(this).setTitle("待发消息")
@@ -1217,6 +1225,31 @@ internal class MainActivity : ComponentActivity() {
                 })
         })
         ChatCommandPopup.show(anchor, commands)
+    }
+
+    private fun setWorkspaceReplyButtons(workspace: Workspace) {
+        if (!online || !loaded) { toast("连接工作区所在设备后再切换"); return }
+        val currentGeneration = generation
+        if (workspaceReplyButtonsUpdating) { toast("正在更新工作区规则"); return }
+        workspaceReplyButtonsUpdating = true
+        val change = ++workspaceReplyButtonsChange
+        rpc(ReplyButtons.WORKSPACE_METHOD, JSONObject().put("path", workspace.path)
+            .put("enabled", workspace.replyButtonsDisabled)) { result, error ->
+            if (change != workspaceReplyButtonsChange) return@rpc
+            workspaceReplyButtonsUpdating = false
+            if (!active(currentGeneration)) return@rpc
+            val updated = result?.let(Workspace::fromJson)
+            if (updated == null || pathKey(updated.path) != pathKey(workspace.path)) {
+                toast(error?.message ?: "无法更新工作区的回复按钮规则")
+                return@rpc
+            }
+            // Invalidate workspace lists fetched before this acknowledgement.
+            workspaceReplyButtonsChange++
+            workspaces = workspaces.map { if (pathKey(it.path) == pathKey(updated.path)) updated else it }
+            saveConversationIndex()
+            updateControls()
+            toast(if (updated.replyButtonsDisabled) "已关闭此工作区的回复按钮" else "已开启此工作区的回复按钮")
+        }
     }
 
     private fun composerMode(): ComposerMode? = store.composerMode(composerBinding, pathKey(composerBinding.cwd))
@@ -1637,7 +1670,10 @@ internal class MainActivity : ComponentActivity() {
             if (currentCwd.isEmpty()) currentCwd = store.selectedWorkspace(currentAgent()).ifEmpty { info.string("cwd") }
             bindNewSessionDraft()
             renderApproval()
-            loadWorkspaces(currentGeneration); loadModels(); loadThreads(currentGeneration, reopenCurrent = true).also { bootstrapListVersion = it }
+            loadModels()
+            loadWorkspaces(currentGeneration) {
+                bootstrapListVersion = loadThreads(currentGeneration, reopenCurrent = true)
+            }
         }
     }
 
@@ -1649,14 +1685,14 @@ internal class MainActivity : ComponentActivity() {
         if (currentThreadId.isNotEmpty()) openThread(currentThreadId, silent = true)
     }
 
-    private fun loadWorkspaces(currentGeneration: Int) {
+    private fun loadWorkspaces(currentGeneration: Int, complete: () -> Unit = {}) {
+        val change = workspaceReplyButtonsChange
         rpc("codexrm/workspace/list") { result, _ ->
             if (!active(currentGeneration)) return@rpc
-            if (result != null) {
+            if (result != null && change == workspaceReplyButtonsChange) {
+                workspaceReplyButtonsSupported = result.optBoolean("workspaceReplyButtons")
                 val array = result.arrayAt("workspaces")
-                workspaces = (0 until array.length()).mapNotNull { index ->
-                    array.optJSONObject(index)?.let { Workspace(it.string("name"), it.string("path")) }
-                }
+                workspaces = (0 until array.length()).mapNotNull { array.optJSONObject(it)?.let(Workspace::fromJson) }
                 if (loaded) saveConversationIndex()
                 val saved = store.selectedWorkspace(currentAgent())
                 val inThread = currentThreadId.isNotEmpty() || openingThreadId.isNotEmpty()
@@ -1666,6 +1702,7 @@ internal class MainActivity : ComponentActivity() {
                 }
                 renderWorkspaces(); updateControls()
             }
+            complete()
         }
     }
 
@@ -2066,7 +2103,9 @@ internal class MainActivity : ComponentActivity() {
     private fun resetConversation() {
         generation++; openGeneration++; invalidateSnapshots()
         currentThread = null; currentThreadId = ""; openingThreadId = ""
-        currentCwd = store.selectedWorkspace(currentAgent()); info = JSONObject()
+        currentCwd = store.selectedWorkspace(currentAgent()); info = JSONObject(); workspaceReplyButtonsSupported = false
+        workspaceReplyButtonsUpdating = false
+        workspaceReplyButtonsChange++
         modelCatalog = ModelCatalog(); selectedModelOption = null
         explicitModelChoice = null
         modelCatalogLoaded = false
@@ -2803,7 +2842,6 @@ internal class MainActivity : ComponentActivity() {
         val pending = PendingSend(
             UUID.randomUUID().toString(), currentAgent(), currentThreadId, currentCwd, text,
             emptyList(), attachmentDraftKey(), false, "", System.currentTimeMillis(), continuation = true, mode = composerMode(),
-            replyButtons = replyButtonsEnabled,
         )
         outbox.begin(pending); activePendingSendId = pending.id; persistOutbox()
         sending = true; updateControls()
@@ -2862,7 +2900,6 @@ internal class MainActivity : ComponentActivity() {
         val pending = PendingSend(
             UUID.randomUUID().toString(), currentAgent(), currentThreadId, currentCwd,
             submittedText, files, key, steer, activeTurnId, System.currentTimeMillis(), mode = composerMode(),
-            replyButtons = replyButtonsEnabled,
         )
         outbox.begin(pending); activePendingSendId = pending.id; persistOutbox()
         val currentGeneration = generation
@@ -2911,7 +2948,7 @@ internal class MainActivity : ComponentActivity() {
         val before = outbox.values()
         val pending = PendingSend(UUID.randomUUID().toString(), binding.agentId, binding.threadId, binding.cwd,
             text, emptyList(), attachmentDraftKey(), false, "", System.currentTimeMillis(),
-            mode = composerMode() ?: ComposerMode.DEFAULT, replyButtons = replyButtonsEnabled)
+            mode = composerMode() ?: ComposerMode.DEFAULT)
         outbox.enqueue(pending)
         val workspace = if (binding.threadId.isEmpty()) pathKey(binding.cwd) else null
         if (!store.savePendingSends(binding.agentId, outbox.values(), binding, "", workspace)) {
@@ -3016,8 +3053,7 @@ internal class MainActivity : ComponentActivity() {
             if (!creating && (id == currentThreadId || id == openingThreadId || id == pendingOpenThread?.threadId)) { finish(); return }
             if (id in deletingThreads || thread.optBoolean("codexrmArchived")) { finish(defer = true); return }
             val (model, effort) = TurnModel.from(result, thread)
-            val params = turnParams(id, destination.submittedText.trim(), emptyList(), destination.mode, model, effort,
-                replyButtons = destination.replyButtons)
+            val params = turnParams(id, destination.submittedText.trim(), emptyList(), destination.mode, model, effort)
             if (params == null) {
                 if (creating) fail(IllegalStateException("找不到计划模式所需的模型")) else reject("找不到计划模式所需的模型")
                 return
@@ -3065,7 +3101,7 @@ internal class MainActivity : ComponentActivity() {
             if (value.agentId == LocalCodex.AGENT && choice == null) { finish(defer = true); return }
             if (markSending(value) == null) { finish(defer = outbox.get(value.id) == value); return }
             backgroundSent = true
-            transport.request("thread/start", threadStartParams(path, choice)) { result, error ->
+            transport.request("thread/start", workspaceInstructionParams("thread/start", threadStartParams(path, choice))) { result, error ->
                 if (!active()) return@request
                 val thread = result?.optJSONObject("thread")
                 val id = thread?.string("id").orEmpty()
@@ -3088,7 +3124,7 @@ internal class MainActivity : ComponentActivity() {
         fun resume() {
             if (!active()) return
             if (outbox.get(value.id) != value || !canTryOtherTarget(value) || id == currentThreadId || id == openingThreadId) { finish(); return }
-            transport.request("thread/resume", JSONObject().put("threadId", id).put("excludeTurns", true), timeoutMs = 20_000) { result, error ->
+            transport.request("thread/resume", workspaceInstructionParams("thread/resume", JSONObject().put("threadId", id).put("excludeTurns", true)), timeoutMs = 20_000) { result, error ->
                 if (!active()) return@request
                 if (outbox.get(value.id) != value) { finish(); return@request }
                 val thread = result?.optJSONObject("thread")
@@ -3222,7 +3258,7 @@ internal class MainActivity : ComponentActivity() {
         resumeIfUnloaded: Boolean = !creating,
     ) {
         val threadId = currentThreadId
-        val params = turnParams(threadId, text, files, pending.mode, replyButtons = pending.replyButtons)
+        val params = turnParams(threadId, text, files, pending.mode)
         if (params == null) { failStartTurn(pending, files, IllegalStateException("找不到计划模式所需的模型，请选择模型后重试")); return }
         val optimisticId = pending.id
         val input = params.arrayAt("input")
@@ -3281,11 +3317,11 @@ internal class MainActivity : ComponentActivity() {
         val threadId = currentThreadId
         val turnId = pending.expectedTurnId
         val params = if (steer) {
-            val input = ReplyButtons.request(ProtocolFormatter.input(text, files), pending.replyButtons)
+            val input = ProtocolFormatter.input(text, files)
             userMessages.begin(pending.id, input, turnId)
             adapter.add(optimisticUserMessage(pending.id, input, pending.createdAt))
             JSONObject().put("threadId", threadId).put("expectedTurnId", turnId).put("input", input)
-        } else turnParams(threadId, text, files, pending.mode, replyButtons = pending.replyButtons)
+        } else turnParams(threadId, text, files, pending.mode)
         if (params == null) { failSend(pending, null, "找不到计划模式所需的模型，请选择模型后重试"); return }
         rpc(if (steer) "turn/steer" else "codexrm/queue/add", params) { result, error ->
             if (sendOpenGeneration != openGeneration) return@rpc
@@ -3343,11 +3379,10 @@ internal class MainActivity : ComponentActivity() {
         effort: String = selectedEffort().ifEmpty {
             selectedModel()?.defaultEffort.orEmpty().ifEmpty { currentThread?.string("codexrmReasoningEffort").orEmpty() }
         },
-        replyButtons: Boolean = replyButtonsEnabled,
     ): JSONObject? {
         val params = JSONObject().put("threadId", threadId).put("approvalPolicy", store.approvalPolicy)
             .put("sandboxPolicy", ProtocolFormatter.sandboxPolicy(store.sandbox))
-            .put("input", ReplyButtons.request(ProtocolFormatter.input(text, files), replyButtons))
+            .put("input", ProtocolFormatter.input(text, files))
         if (mode != null) {
             if (model.isEmpty()) return null
             mode.applyTo(params, model, effort)
@@ -5490,6 +5525,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun updateControls() {
+        if (::adapter.isInitialized) adapter.showReplyButtons = replyButtonsEnabled
         if (!mainBuilt) return
         renderBootstrapState(); renderOutbox(); updateModelButton()
         updateConnectionIndicator()
@@ -6674,8 +6710,19 @@ internal class MainActivity : ComponentActivity() {
             .setItems(actions.keys.toTypedArray()) { _, which -> actions.values.elementAt(which).invoke() })
     }
 
+    private fun workspaceInstructionParams(method: String, params: JSONObject): JSONObject {
+        if (workspaceReplyButtonsSupported && method in workspaceInstructionMethods) {
+            params.put(ReplyButtons.WORKSPACE_PARAM, true)
+        }
+        return params
+    }
+
+    private val workspaceInstructionMethods = setOf("thread/start", "thread/resume", "thread/fork")
+
     private fun rpc(method: String, params: JSONObject = JSONObject(), callback: RpcCallback) {
-        val current = client; if (current == null) callback.onComplete(null, IOException("设备未连接")) else current.request(method, params, callback = callback)
+        val current = client
+        if (current == null) callback.onComplete(null, IOException("设备未连接"))
+        else current.request(method, workspaceInstructionParams(method, params), callback = callback)
     }
     private fun active(value: Int): Boolean = value == generation && online && mainVisible
     private fun openActive(id: String, value: Int): Boolean = value == openGeneration && id == openingThreadId && online

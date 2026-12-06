@@ -79,7 +79,16 @@ internal data class ThreadSummary(
     val lastActivityAt: Long get() = if (updatedAt != 0L) updatedAt else createdAt
 }
 
-internal data class Workspace(val name: String, val path: String)
+internal data class Workspace(val name: String, val path: String, val replyButtonsDisabled: Boolean = false) {
+    fun toJson(): JSONObject = JSONObject().put("name", name).put("path", path)
+        .put("replyButtonsDisabled", replyButtonsDisabled)
+
+    companion object {
+        fun fromJson(value: JSONObject): Workspace? = value.string("path").takeIf(String::isNotBlank)?.let {
+            Workspace(value.string("name"), it, value.optBoolean("replyButtonsDisabled"))
+        }
+    }
+}
 
 internal data class ModelOption(
     val providerId: String,

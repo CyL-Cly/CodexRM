@@ -119,7 +119,7 @@ internal data class ConversationIndex(val threads: List<ThreadSummary>, val work
             JSONObject().put("id", it.id).put("title", it.title).put("cwd", it.cwd)
                 .put("updatedAt", it.updatedAt).put("createdAt", it.createdAt)
         }))
-        .put("workspaces", JSONArray(workspaces.map { JSONObject().put("name", it.name).put("path", it.path) }))
+        .put("workspaces", JSONArray(workspaces.map(Workspace::toJson)))
 
     companion object {
         fun fromJson(value: JSONObject): ConversationIndex {
@@ -130,10 +130,8 @@ internal data class ConversationIndex(val threads: List<ThreadSummary>, val work
                     val id = it.string("id").takeIf(String::isNotBlank) ?: return@mapNotNull null
                     ThreadSummary(id, it.string("title"), it.string("cwd"), false, it.optLong("updatedAt"), it.optLong("createdAt"))
                 }.distinctBy { it.id },
-                (0 until workspaces.length()).mapNotNull { workspaces.optJSONObject(it) }.mapNotNull {
-                    val path = it.string("path").takeIf(String::isNotBlank) ?: return@mapNotNull null
-                    Workspace(it.string("name"), path)
-                }.distinctBy { it.path },
+                (0 until workspaces.length()).mapNotNull { workspaces.optJSONObject(it)?.let(Workspace::fromJson) }
+                    .distinctBy { it.path },
             )
         }
     }
