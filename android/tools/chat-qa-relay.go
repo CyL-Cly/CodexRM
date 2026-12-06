@@ -46,12 +46,14 @@ type approval struct {
 }
 type fixture struct {
 	sync.Mutex
-	online  bool
-	peers   map[*peer]bool
-	turns   map[string][]object
-	waiting []approval
-	sent    []string
-	sends   []object
+	online            bool
+	peers             map[*peer]bool
+	turns             map[string][]object
+	waiting           []approval
+	sent              []string
+	sends             []object
+	desktopWriter     bool
+	desktopCloseCalls int
 }
 
 func (f *fixture) thread(thread string) object {
@@ -103,6 +105,7 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 		}
 		f.online, f.waiting, f.sent = false, nil, []string{}
 		f.sends = []object{}
+		f.desktopWriter, f.desktopCloseCalls = false, 0
 		f.turns = map[string][]object{id: {{"id": "cached-turn", "status": "completed", "startedAt": 1796406600, "completedAt": 1796406600,
 			"items": []object{
 				{"id": "cached-user", "type": "userMessage", "content": []object{{"type": "text", "text": "请给出下一步选项。"}}},
@@ -111,6 +114,10 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 				{"id": "cached-reply", "type": "agentMessage", "phase": "final_answer", "text": "离线也能读到这条回复。\n\n可点击下面的建议继续。\n\n" +
 					"```codexrm-actions\n[[{\"label\":\"列出改动\",\"prompt\":\"请列出改动。\"},{\"label\":\"查看文档\",\"url\":\"https://example.org/docs\"}]]\n```"},
 			}}}, otherID: {}}
+	case "/qa/desktop-writer":
+		f.desktopWriter = true
+	case "/qa/desktop-gone":
+		f.desktopWriter = false
 	case "/qa/online", "/qa/offline":
 		f.online = r.URL.Path == "/qa/online"
 		if !f.online {
@@ -167,7 +174,7 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
-	value := object{"sent": f.sent, "submissions": f.sends}
+	value := object{"sent": f.sent, "submissions": f.sends, "desktopCloseCalls": f.desktopCloseCalls}
 	if r.URL.Path == "/qa/snapshot" {
 		thread := r.URL.Query().Get("thread")
 		if thread == "" {
@@ -180,11 +187,19 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 
 func (f *fixture) rpc(p *peer, req request) {
 	r := object{}
+	if f.desktopWriter && req.Params.ThreadID == id && (req.Method == "thread/resume" || req.Method == "turn/start") {
+		p.rpcMessage(object{"id": req.ID, "error": object{"code": -32000, "message": "thread has an active writer"}})
+		return
+	}
 	switch req.Method {
 	case "codexrm/info":
 		r["cwd"] = cwd
 		r["threadSnapshots"] = true
 		r["messageQueue"] = true
+		r["closeCodexDesktop"], r["forceCloseCodexDesktop"] = true, true
+	case "codexrm/desktop/close":
+		f.desktopCloseCalls++
+		r["closed"], f.desktopWriter = f.desktopWriter, false
 	case "codexrm/thread/snapshot":
 		r["thread"] = f.thread(req.Params.ThreadID)
 	case "codexrm/workspace/list":

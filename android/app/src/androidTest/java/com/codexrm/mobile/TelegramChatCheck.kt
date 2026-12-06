@@ -133,6 +133,40 @@ internal object TelegramChatCheck {
         fun displayed(text: String) = adapter().let { list -> (0 until list.count).map(list::getItem).filter { it.body == text } }
         fun visible(name: String) = (field(name) as View).visibility == View.VISIBLE
         try {
+            if (args.getString("desktopClose") == "true") {
+                control("desktop-writer")
+                control("online")
+                await("read-only desktop conversation") { ui {
+                    field("online") == true && field("loaded") == true && field("currentThreadId") == id &&
+                        field("readOnly") == true && visible("closeCodexDesktopButton")
+                } }
+                // Codex can exit on its own before the phone's request arrives.
+                control("desktop-gone")
+                ui { check((field("closeCodexDesktopButton") as View).performClick()) }
+                click("强制关闭")
+                await("no process to close, but writer status refreshed") {
+                    control("state").getInt("desktopCloseCalls") == 1 && ui { field("readOnly") == false && composer().isEnabled }
+                }
+                control("desktop-writer")
+                ui {
+                    composer().setText("draft after writer conflict")
+                    val send = field("sendButton") as View
+                    check(send.isEnabled && send.performClick())
+                }
+                await("conflict on a previously writable conversation") { node("草稿已保留") != null }
+                check(ui { field("readOnly") == false })
+                val before = ui { field("openGeneration") as Int }
+                click("强制关闭")
+                await("force-close resumes the same conversation and restores the draft") {
+                    control("state").getInt("desktopCloseCalls") == 2 && ui {
+                        (field("openGeneration") as Int) > before && field("currentThreadId") == id &&
+                            field("loading") == false && field("readOnly") == false && composer().isEnabled &&
+                            composer().text.toString() == "draft after writer conflict"
+                    }
+                }
+                check(texts().isEmpty())
+                return "desktop-close=pass read-only-no-op-refresh=pass writer-conflict-refresh=pass draft-not-resent=pass"
+            }
             await("offline cached chat") { node("离线也能读到这条回复") != null }
             check(ui { messages().single { it.id == "progress" }.presentation().let { it.rows.isEmpty() && !it.text.contains("codexrm-actions") } })
             check(ui { !visible("modeButton") && visible("sendButton") && !visible("stopButton") })

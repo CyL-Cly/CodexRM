@@ -3306,6 +3306,7 @@ internal class MainActivity : ComponentActivity() {
         failSend(pending, error, showToast = !conflict)
         if (conflict) {
             if (canCloseCodexDesktop()) confirmCodexDesktopClose(writerConflict = true)
+            else if (info.optBoolean("closeCodexDesktop")) toast("会话仍被占用，更新电脑 Agent 后可强制关闭桌面 Codex")
             else toast("会话仍被占用，请关闭桌面 Codex 后重试")
         }
     }
@@ -4743,7 +4744,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun canCloseCodexDesktop(): Boolean =
-        online && currentAgent().let { it.isNotEmpty() && it != LocalCodex.AGENT } && info.optBoolean("closeCodexDesktop")
+        online && currentAgent().let { it.isNotEmpty() && it != LocalCodex.AGENT } && info.optBoolean("forceCloseCodexDesktop")
 
     private fun confirmCodexDesktopClose(writerConflict: Boolean = false) {
         val current = device ?: return
@@ -4754,11 +4755,11 @@ internal class MainActivity : ComponentActivity() {
         val explanation = if (writerConflict) "会话被占用，消息草稿已保留。\n\n" else ""
         styledDialog(MiuixDialog.Builder(this)
             .setTitle("关闭桌面 Codex")
-            .setMessage("${explanation}关闭「$name」上的 Codex 桌面版？桌面版正在运行的任务可能会中断，CodexRM Agent 会继续运行。")
-            .setPositiveButton("确认关闭") { _, _ ->
+            .setMessage("${explanation}强制结束「$name」上的 Codex 桌面进程？这会中断桌面版正在运行的任务，CodexRM Agent 会继续运行。")
+            .setPositiveButton("强制关闭") { _, _ ->
                 if (generation != requestGeneration || device !== current || client !== connection ||
                     !canCloseCodexDesktop() || closingCodexDesktop) return@setPositiveButton
-                val thread = currentThreadId.takeIf { readOnly && it.isNotEmpty() && it != archivedThreadId }
+                val thread = currentThreadId.takeIf { it.isNotEmpty() && it != archivedThreadId }
                 val currentOpen = openGeneration
                 closingCodexDesktop = true
                 updateSendState()
@@ -4767,18 +4768,19 @@ internal class MainActivity : ComponentActivity() {
                     closingCodexDesktop = false
                     if (isFinishing || isDestroyed) return@request
                     updateSendState()
-                    if (generation != requestGeneration || device !== current) return@request
-                    when {
-                        error is RpcOutcomeUnknown -> toast("无法确认桌面 Codex 是否已退出，请在电脑上检查")
-                        error != null || result == null -> toast(error?.message ?: "关闭桌面 Codex 失败")
-                        !result.optBoolean("closed") -> toast("未找到可关闭的桌面 Codex 窗口；如仍在后台，请在电脑上退出")
-                        else -> {
-                            toast("桌面 Codex 已退出")
-                            // Reopen only the same read-only conversation. Do not resend its draft.
-                            if (thread != null && currentOpen == openGeneration && thread == currentThreadId && readOnly && online) {
-                                openThread(thread, silent = true)
-                            }
-                        }
+                    if (generation != requestGeneration || device !== current || client !== connection) return@request
+                    toast(when {
+                        error is RpcOutcomeUnknown -> "无法确认桌面 Codex 是否已退出，请在电脑上检查"
+                        error != null || result == null -> error?.message ?: "关闭桌面 Codex 失败"
+                        !result.optBoolean("closed") -> "未找到可关闭的桌面 Codex 进程"
+                        else -> "桌面 Codex 已强制退出"
+                    })
+                    // Probe the actual writer status even after a failed or no-op close: a
+                    // writer conflict can first appear on send, before the UI shows read-only.
+                    // Never replace pending navigation or resend the saved draft.
+                    if (thread != null && currentOpen == openGeneration && thread == currentThreadId && online &&
+                        (openingThreadId.isEmpty() || openingThreadId == thread) && pendingOpenThread == null) {
+                        openThread(thread, silent = true)
                     }
                 }
             }
