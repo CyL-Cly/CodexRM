@@ -1,5 +1,7 @@
 package com.codexrm.mobile
 
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -7,6 +9,33 @@ import org.junit.Test
 class ReplyButtonsTest {
     private val buttons = """[[{"label":"看差异","prompt":"请列出改动"},{"label":"文档","url":"https://example.org/docs"}],[{"label":"下一步","prompt":"继续"}]]"""
     private fun reply(json: String = buttons) = "可选下一步\n\n```codexrm-actions\n$json\n```"
+
+    @Test fun `format guidance is sent separately and kept out of Android chat and editable drafts`() {
+        val draft = "Review the changes"
+        val file = JSONObject().put("path", "C:/qa/test.png").put("name", "test.png").put("mimeType", "image/png")
+        val original = ProtocolFormatter.input(draft, listOf(file))
+        assertEquals(original.toString(), ReplyButtons.request(ProtocolFormatter.input(draft, listOf(file)), false).toString())
+        val withRequest = ReplyButtons.request(ProtocolFormatter.input(draft, listOf(file)), true)
+        assertEquals(original.length() + 1, withRequest.length())
+        assertTrue(withRequest.getJSONObject(withRequest.length() - 1).getString("text").contains("codexrm-actions"))
+        assertEquals(original.toString(), ReplyButtons.withoutRequest(withRequest).toString())
+        val echo = ProtocolFormatter.fromItem(JSONObject().put("type", "userMessage").put("content", withRequest))
+        assertEquals(draft, echo.body)
+        assertEquals(original.toString(), echo.userInput.toString())
+        assertEquals(draft, QueuedComposerDraft.fromInput(withRequest)?.text)
+        assertEquals(listOf("test.png"), QueuedComposerDraft.fromInput(withRequest)?.files?.map { it.string("name") })
+
+        val suffix = ReplyButtons.request(JSONArray(), true).getJSONObject(0).getString("text")
+        val merged = ProtocolFormatter.input(draft + suffix)
+        assertEquals(draft, QueuedComposerDraft.fromInput(merged)?.text)
+        assertEquals(draft + "\nAbout codexrm-actions", QueuedComposerDraft.fromInput(ProtocolFormatter.input(draft + "\nAbout codexrm-actions"))?.text)
+    }
+
+    @Test fun `outbox stores the switch state without changing the draft`() {
+        val pending = PendingSend("id", "agent", "thread", "/qa", "draft", emptyList(), "key", false, "", 1L, replyButtons = true)
+        assertEquals(pending, PendingSend.fromJson(pending.toJson()))
+        assertEquals(pending.copy(replyButtons = false), PendingSend.fromJson(pending.toJson().apply { remove("replyButtons") }))
+    }
 
     @Test fun `terminal rows are extracted with two different actions`() {
         val result = ReplyButtons.parse(reply().replace("\n", "\r\n"))

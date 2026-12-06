@@ -51,7 +51,8 @@ internal data class QueuedComposerDraft(val text: String, val files: List<JSONOb
     fun appendTo(existing: String): String = listOf(existing, text).filter(String::isNotEmpty).joinToString("\n\n")
 
     companion object {
-        fun fromInput(input: JSONArray): QueuedComposerDraft? {
+        fun fromInput(wireInput: JSONArray): QueuedComposerDraft? {
+            val input = ReplyButtons.withoutRequest(wireInput)
             val text = mutableListOf<String>()
             val files = mutableListOf<JSONObject>()
             val images = mutableListOf<String>()

@@ -21,6 +21,7 @@ internal data class PendingSend(
     val continuation: Boolean = false,
     val queuedSubmission: Boolean = false,
     val mode: ComposerMode? = null,
+    val replyButtons: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -37,6 +38,7 @@ internal data class PendingSend(
         .put("continuation", continuation)
         .put("queuedSubmission", queuedSubmission)
         .put("mode", mode?.wire)
+        .put("replyButtons", replyButtons)
 
     companion object {
         fun fromJson(value: JSONObject): PendingSend? {
@@ -58,6 +60,7 @@ internal data class PendingSend(
                 continuation = value.optBoolean("continuation"),
                 queuedSubmission = value.optBoolean("queuedSubmission", value.string("stage") == "QUEUED"),
                 mode = ComposerMode.fromWire(value.string("mode")),
+                replyButtons = value.optBoolean("replyButtons"),
                 stage = runCatching { PendingSendStage.valueOf(value.string("stage")) }
                     .getOrDefault(PendingSendStage.UNCONFIRMED),
             )

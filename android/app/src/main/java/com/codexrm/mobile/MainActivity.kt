@@ -180,6 +180,7 @@ internal class MainActivity : ComponentActivity() {
     private lateinit var diffButton: TextView
     private val conversationCache by lazy { ConversationCache(this) }
     private val conversationPrefs by lazy { getSharedPreferences("conversation_ui", MODE_PRIVATE) }
+    private val replyButtonsEnabled: Boolean get() = conversationPrefs.getBoolean(ReplyButtons.PREF_KEY, false)
     private var cachedAt = 0L
     private var latestDiff = ""
     private var diffTurn = ""
@@ -770,6 +771,7 @@ internal class MainActivity : ComponentActivity() {
             workspaceFiles.isDownloaded(RemoteFile(currentCwd, currentThreadId, file.path))
         }, ::showAsyncQuestions, ::asyncQuestionStatus, { message -> replySpeech.toggle(message.id, message.presentation().text) },
             ::loadVisualization, ::acceptReplyButton, ::showPendingSend)
+        adapter.showReplyButtons = replyButtonsEnabled
         updateDirectFiles()
         mainRoot = SidebarSwipeLayout(
             this,
@@ -1196,7 +1198,11 @@ internal class MainActivity : ComponentActivity() {
                 if (!openWorkspaceFiles(currentCwd, currentThreadId)) toast("当前离线或设备不支持文件管理")
             },
             ChatCommand("info", "连接状态", "查看设备与连接详情") { showConnectionDetails() },
-            ChatCommand("menu", "回复按钮", "让 Codex 在回复下方给出可点击选项") { insertSuggestedPrompt(ReplyButtons.instructions) },
+            ChatCommand("menu", "回复按钮", "显示 Codex 给出的可点击选项", checked = replyButtonsEnabled) {
+                val enabled = !replyButtonsEnabled
+                conversationPrefs.edit().putBoolean(ReplyButtons.PREF_KEY, enabled).apply()
+                adapter.showReplyButtons = enabled
+            },
             ChatCommand("settings", "应用设置", "主题、模型和其他设置") { showAppSettings() },
         )
         val pending = outbox.values().filter { it.stage != PendingSendStage.WAITING }
@@ -1248,6 +1254,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun acceptReplyButton(button: ReplyButton) {
+        if (!replyButtonsEnabled) return
         if (button.prompt.isNotEmpty()) { insertSuggestedPrompt(button.prompt); return }
         styledDialog(MiuixDialog.Builder(this).setTitle("打开外部链接？").setMessage(button.url)
             .setPositiveButton("在浏览器打开") { _, _ ->
@@ -2796,6 +2803,7 @@ internal class MainActivity : ComponentActivity() {
         val pending = PendingSend(
             UUID.randomUUID().toString(), currentAgent(), currentThreadId, currentCwd, text,
             emptyList(), attachmentDraftKey(), false, "", System.currentTimeMillis(), continuation = true, mode = composerMode(),
+            replyButtons = replyButtonsEnabled,
         )
         outbox.begin(pending); activePendingSendId = pending.id; persistOutbox()
         sending = true; updateControls()
@@ -2854,6 +2862,7 @@ internal class MainActivity : ComponentActivity() {
         val pending = PendingSend(
             UUID.randomUUID().toString(), currentAgent(), currentThreadId, currentCwd,
             submittedText, files, key, steer, activeTurnId, System.currentTimeMillis(), mode = composerMode(),
+            replyButtons = replyButtonsEnabled,
         )
         outbox.begin(pending); activePendingSendId = pending.id; persistOutbox()
         val currentGeneration = generation
@@ -2901,7 +2910,8 @@ internal class MainActivity : ComponentActivity() {
         val binding = composerBinding
         val before = outbox.values()
         val pending = PendingSend(UUID.randomUUID().toString(), binding.agentId, binding.threadId, binding.cwd,
-            text, emptyList(), attachmentDraftKey(), false, "", System.currentTimeMillis(), mode = composerMode() ?: ComposerMode.DEFAULT)
+            text, emptyList(), attachmentDraftKey(), false, "", System.currentTimeMillis(),
+            mode = composerMode() ?: ComposerMode.DEFAULT, replyButtons = replyButtonsEnabled)
         outbox.enqueue(pending)
         val workspace = if (binding.threadId.isEmpty()) pathKey(binding.cwd) else null
         if (!store.savePendingSends(binding.agentId, outbox.values(), binding, "", workspace)) {
@@ -3006,7 +3016,8 @@ internal class MainActivity : ComponentActivity() {
             if (!creating && (id == currentThreadId || id == openingThreadId || id == pendingOpenThread?.threadId)) { finish(); return }
             if (id in deletingThreads || thread.optBoolean("codexrmArchived")) { finish(defer = true); return }
             val (model, effort) = TurnModel.from(result, thread)
-            val params = turnParams(id, destination.submittedText.trim(), emptyList(), destination.mode, model, effort)
+            val params = turnParams(id, destination.submittedText.trim(), emptyList(), destination.mode, model, effort,
+                replyButtons = destination.replyButtons)
             if (params == null) {
                 if (creating) fail(IllegalStateException("找不到计划模式所需的模型")) else reject("找不到计划模式所需的模型")
                 return
@@ -3211,10 +3222,10 @@ internal class MainActivity : ComponentActivity() {
         resumeIfUnloaded: Boolean = !creating,
     ) {
         val threadId = currentThreadId
-        val params = turnParams(threadId, text, files, pending.mode)
+        val params = turnParams(threadId, text, files, pending.mode, replyButtons = pending.replyButtons)
         if (params == null) { failStartTurn(pending, files, IllegalStateException("找不到计划模式所需的模型，请选择模型后重试")); return }
         val optimisticId = pending.id
-        val input = ProtocolFormatter.input(text, files)
+        val input = params.arrayAt("input")
         userMessages.begin(optimisticId, input)
         adapter.add(optimisticUserMessage(optimisticId, input, pending.createdAt))
         val previousTurn = latestTurn
@@ -3270,11 +3281,11 @@ internal class MainActivity : ComponentActivity() {
         val threadId = currentThreadId
         val turnId = pending.expectedTurnId
         val params = if (steer) {
-            val input = ProtocolFormatter.input(text, files)
+            val input = ReplyButtons.request(ProtocolFormatter.input(text, files), pending.replyButtons)
             userMessages.begin(pending.id, input, turnId)
             adapter.add(optimisticUserMessage(pending.id, input, pending.createdAt))
             JSONObject().put("threadId", threadId).put("expectedTurnId", turnId).put("input", input)
-        } else turnParams(threadId, text, files, pending.mode)
+        } else turnParams(threadId, text, files, pending.mode, replyButtons = pending.replyButtons)
         if (params == null) { failSend(pending, null, "找不到计划模式所需的模型，请选择模型后重试"); return }
         rpc(if (steer) "turn/steer" else "codexrm/queue/add", params) { result, error ->
             if (sendOpenGeneration != openGeneration) return@rpc
@@ -3332,9 +3343,11 @@ internal class MainActivity : ComponentActivity() {
         effort: String = selectedEffort().ifEmpty {
             selectedModel()?.defaultEffort.orEmpty().ifEmpty { currentThread?.string("codexrmReasoningEffort").orEmpty() }
         },
+        replyButtons: Boolean = replyButtonsEnabled,
     ): JSONObject? {
         val params = JSONObject().put("threadId", threadId).put("approvalPolicy", store.approvalPolicy)
-            .put("sandboxPolicy", ProtocolFormatter.sandboxPolicy(store.sandbox)).put("input", ProtocolFormatter.input(text, files))
+            .put("sandboxPolicy", ProtocolFormatter.sandboxPolicy(store.sandbox))
+            .put("input", ReplyButtons.request(ProtocolFormatter.input(text, files), replyButtons))
         if (mode != null) {
             if (model.isEmpty()) return null
             mode.applyTo(params, model, effort)
@@ -3862,7 +3875,7 @@ internal class MainActivity : ComponentActivity() {
         val entries = messageQueues[currentThreadId]?.arrayAt("entries") ?: return null
         for (index in 0 until entries.length()) {
             val input = entries.optJSONObject(index)?.arrayAt("input") ?: continue
-            if (AsyncQuestions.repliesIn(input).any { it.id in ids }) return "回答已排队"
+            if (AsyncQuestions.repliesIn(ReplyButtons.withoutRequest(input)).any { it.id in ids }) return "回答已排队"
         }
         return null
     }
@@ -6496,7 +6509,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun showMessageActions(message: ChatMessage) {
-        if (message.kind == MessageKind.ASSISTANT && message.presentation().rows.isNotEmpty()) {
+        if (message.kind == MessageKind.ASSISTANT && replyButtonsEnabled && message.presentation().rows.isNotEmpty()) {
             val text = message.presentation().text
             styledDialog(MiuixDialog.Builder(this).setItems(arrayOf("复制回复", "朗读回复")) { _, index ->
                 if (index == 0) copyMessage(text) else replySpeech.toggle(message.id, text)

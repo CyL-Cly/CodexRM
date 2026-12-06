@@ -230,7 +230,7 @@ func (f *fixture) rpc(p *peer, req request) {
 		text, _ := req.Params.Input[0]["text"].(string)
 		key := time.Now().Format("150405.000000000")
 		f.sent = append(f.sent, text)
-		f.sends = append(f.sends, object{"threadId": req.Params.ThreadID, "text": text, "mode": req.Params.CollaborationMode})
+		f.sends = append(f.sends, object{"threadId": req.Params.ThreadID, "text": text, "mode": req.Params.CollaborationMode, "input": req.Params.Input})
 		f.waiting = append(f.waiting, approval{p, req.ID, object{"id": "turn-" + key, "status": "completed", "startedAt": time.Now().Unix(),
 			"items": []object{{"id": "item-" + key, "type": "userMessage", "content": req.Params.Input}}}, req.Params.ThreadID})
 		return

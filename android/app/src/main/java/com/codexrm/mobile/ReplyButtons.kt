@@ -1,6 +1,7 @@
 package com.codexrm.mobile
 
 import org.json.JSONArray
+import org.json.JSONObject
 import java.net.URI
 
 internal data class ReplyButton(val label: String, val prompt: String = "", val url: String = "")
@@ -8,10 +9,39 @@ internal data class ReplyPresentation(val text: String, val rows: List<List<Repl
 
 internal object ReplyButtons {
     const val FENCE = "codexrm-actions"
-    val instructions = "在最终回复末尾，如有适合用户选择的下一步，附一个 codexrm-actions 围栏。" +
+    const val PREF_KEY = "reply_buttons_enabled"
+    private val instructions = "[CodexRM 回复按钮] 在最终回复末尾，如有适合用户选择的下一步，附一个 codexrm-actions 围栏。" +
         "围栏内是 JSON 二维数组（最多 3 行、每行 2 个按钮）。每个按钮是 " +
         "{\"label\":\"简短按钮名\",\"prompt\":\"可填入输入框的完整文本\"}，或用 url 代替 prompt（仅 HTTPS）。" +
         "仅当有用且不涉及敏感数据时提供；不要在正文里重复按钮 JSON。"
+
+    // Use a separate text item rather than a mode override, so this also works on
+    // older Agents and for turn/steer. The identical input is used for the RPC and its local echo.
+    private val requestSuffix = "\n\n$instructions"
+
+    fun request(input: JSONArray, enabled: Boolean): JSONArray = if (!enabled) input else input.put(
+        JSONObject().put("type", "text").put("text", requestSuffix).put("text_elements", JSONArray()),
+    )
+
+    fun withoutRequest(input: JSONArray): JSONArray {
+        var clean: JSONArray? = null
+        for (index in 0 until input.length()) {
+            val item = input.optJSONObject(index)
+            val original = item?.takeIf { it.string("type") == "text" }?.string("text")
+            val text = when {
+                original == instructions -> ""
+                else -> original?.removeSuffix(requestSuffix)
+            }
+            if (text != original) {
+                val result = clean ?: JSONArray().also { copy ->
+                    for (before in 0 until index) copy.put(input.opt(before))
+                    clean = copy
+                }
+                if (!text.isNullOrEmpty()) result.put(JSONObject(item!!.toString()).put("text", text))
+            } else clean?.put(input.opt(index))
+        }
+        return clean ?: input
+    }
 
     private val fence = Regex("^ {0,3}(`{3,}|~{3,})(.*)$")
 

@@ -21,9 +21,13 @@ internal object ProtocolFormatter {
         val id = item.string("id").ifEmpty { stableId.ifEmpty { "item-${item.toString().hashCode()}" } }
         val type = item.string("type")
         val images = MessageImages.fromItem(item)
+        val userInput = if (type == "userMessage") item.optJSONArray("content")?.let(ReplyButtons::withoutRequest) else null
         return when (type) {
-            "userMessage" -> ChatMessage(id, MessageKind.USER, "", userText(item),
-                questionReplies = AsyncQuestions.repliesIn(item.arrayAt("content")))
+            "userMessage" -> {
+                val content = userInput ?: JSONArray()
+                val replies = AsyncQuestions.repliesIn(content)
+                ChatMessage(id, MessageKind.USER, "", userText(content, replies), questionReplies = replies)
+            }
             "agentMessage" -> ChatMessage(id, MessageKind.ASSISTANT, "Codex", item.string("text"),
                 files = ArtifactCard.fromItem(item), questions = AsyncQuestions.fromItem(item))
             "planMessage" -> ChatMessage(id, MessageKind.ASSISTANT, "Codex", item.string("text"))
@@ -54,7 +58,7 @@ internal object ProtocolFormatter {
         }.also {
             it.images = images
             it.sentAt = messageEpochMillis(item.optLong("createdAt", item.optLong("startedAt")))
-            if (type == "userMessage") it.userInput = item.optJSONArray("content")
+            it.userInput = userInput
             if (type == "agentMessage") it.replyPhase = when (item.string("phase")) {
                 "final_answer" -> ReplyPhase.FINAL
                 "" -> ReplyPhase.LEGACY
@@ -79,8 +83,11 @@ internal object ProtocolFormatter {
     }
 
     fun userText(item: JSONObject): String {
-        val content = item.arrayAt("content")
-        val replies = AsyncQuestions.repliesIn(content)
+        val content = ReplyButtons.withoutRequest(item.arrayAt("content"))
+        return userText(content, AsyncQuestions.repliesIn(content))
+    }
+
+    private fun userText(content: JSONArray, replies: List<AsyncQuestionReply>): String {
         if (replies.isNotEmpty()) return replies.joinToString("\n\n") { "${it.question}\n${it.answer}" }
         val parts = ArrayList<String>(content.length())
         for (index in 0 until content.length()) {

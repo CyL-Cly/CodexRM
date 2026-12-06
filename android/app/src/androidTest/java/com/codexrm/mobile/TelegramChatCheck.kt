@@ -94,7 +94,8 @@ internal object TelegramChatCheck {
             ThreadSummary(other, "独立 QA 聊天", "/qa", false, 1)), listOf(Workspace("QA", "/qa"))))
         cache.write(agent, id, control("snapshot").put("savedAt", System.currentTimeMillis()).toString())
         await("cache written") { cache.readIndex(agent)?.threads?.map { it.id } == listOf(id, other) && cache.read(agent, id) != null }
-        context.getSharedPreferences("conversation_ui", Context.MODE_PRIVATE).edit().putString("last:$agent", id).commit()
+        context.getSharedPreferences("conversation_ui", Context.MODE_PRIVATE).edit()
+            .putString("last:$agent", id).remove(ReplyButtons.PREF_KEY).commit()
         fun launch(): Activity = test.startActivitySync(Intent().setClassName(context.packageName, MainActivity::class.java.name)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         var activity = launch()
@@ -171,9 +172,17 @@ internal object TelegramChatCheck {
             check(ui { messages().single { it.id == "progress" }.presentation().let { it.rows.isEmpty() && !it.text.contains("codexrm-actions") } })
             check(ui { !visible("modeButton") && visible("sendButton") && !visible("stopButton") })
             capture("telegram-offline")
+            check(node("列出改动") == null)
+            ui { composer().setText("Keep this draft") }
             click("菜单")
             await("command popup") { node("代码审查") != null && node("连接状态") != null }
+            check(node("回复按钮")?.let { it.isCheckable && !it.isChecked } == true)
+            click("回复按钮")
+            await("reply button switch on") { node("回复按钮")?.isChecked == true }
+            check(ui { composer().text.toString() == "Keep this draft" })
+            check(texts().isEmpty())
             capture("telegram-menu")
+            ui { composer().setText("") }
             click("代码审查")
             await("code review draft") { ui { composer().text.toString().startsWith("请审查") } }
             ui { composer().setText("") }
@@ -190,19 +199,32 @@ internal object TelegramChatCheck {
             click("取消发送")
             await("cancel removed locally") { store.pendingSends(agent).isEmpty() }
             send("survive-restart")
+            click("菜单")
+            click("回复按钮")
+            await("reply button switch off") { node("回复按钮")?.isChecked == false }
+            check(test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK))
+            await("switch popup dismissed") { node("回复按钮") == null }
+            check(node("列出改动") == null)
             send("second-in-order")
+            click("菜单")
+            click("回复按钮")
+            await("reply button switch re-enabled") { node("回复按钮")?.isChecked == true }
             await("durable queue") { store.pendingSends(agent).map { it.stage } == listOf(PendingSendStage.QUEUED, PendingSendStage.QUEUED) }
             ui { activity.finish() }
             activity = launch()
             await("offline composer restored without sent draft") {
                 ui { composer().isEnabled && composer().text.isEmpty() } && node("second-in-order") != null
             }
+            check(ui { adapter().showReplyButtons })
             SystemClock.sleep(1800) // Let the earlier cancellation toast clear from the evidence capture.
             capture("telegram-waiting")
             check(texts().isEmpty())
             control("online")
             await("wire submission") { texts() == listOf("survive-restart") }
             check(submission("survive-restart").getJSONObject("mode").getString("mode") == "default")
+            check(submission("survive-restart").getJSONArray("input").let {
+                it.length() == 2 && it.getJSONObject(1).getString("text").contains("codexrm-actions")
+            })
             check(ui { displayed("survive-restart").single().delivery == Delivery.SENDING })
             check(ui { displayed("second-in-order").single().delivery == Delivery.QUEUED })
             control("early-echo")
@@ -319,7 +341,8 @@ internal object TelegramChatCheck {
             check(store.pendingSends(agent).single().stage == PendingSendStage.UNCONFIRMED)
             check(texts() == listOf("survive-restart", "second-in-order", "Plan from A without opening it", "Default from A after the plan", "uncertain-no-auto-retry"))
             check(ui { messages().none { it.body == "uncertain-no-auto-retry" && it.delivery == Delivery.RECEIVED } })
-            return "offline-cache=pass streamed-cache=pass delivered-cache=pass command-menu=pass reply-button-draft=pass cancel=pass restart=pass FIFO=pass acknowledgement=pass single-bubble=pass send-stop-slot=pass running-menu=pass inactive-plan-hidden=pass uncertain-not-resent=pass offscreen=pass background-streamed-cache=pass waiting-guard=pass superseded-navigation=pass native-plan=pass default-switch=pass final-buttons=pass"
+            check(submission("second-in-order").getJSONArray("input").length() == 1)
+            return "reply-switch=pass offline-cache=pass streamed-cache=pass delivered-cache=pass command-menu=pass reply-button-draft=pass cancel=pass restart=pass FIFO=pass acknowledgement=pass single-bubble=pass send-stop-slot=pass running-menu=pass inactive-plan-hidden=pass uncertain-not-resent=pass offscreen=pass background-streamed-cache=pass waiting-guard=pass superseded-navigation=pass native-plan=pass default-switch=pass final-buttons=pass"
         } catch (failure: Throwable) {
             runCatching { capture("telegram-failure") }
             throw failure

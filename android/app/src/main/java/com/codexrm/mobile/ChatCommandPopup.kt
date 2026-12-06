@@ -8,8 +8,15 @@ import android.view.View
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.ScrollView
+import android.widget.Switch
 
-internal data class ChatCommand(val icon: String, val title: String, val detail: String, val action: () -> Unit)
+internal data class ChatCommand(
+    val icon: String,
+    val title: String,
+    val detail: String,
+    val checked: Boolean? = null,
+    val action: () -> Unit,
+)
 
 internal object ChatCommandPopup {
     fun show(anchor: View, commands: List<ChatCommand>, below: Boolean = false) {
@@ -28,9 +35,6 @@ internal object ChatCommandPopup {
                 minimumHeight = Ui.dp(context, 52)
                 setPaddingRelative(Ui.dp(context, 12), 0, Ui.dp(context, 8), 0)
                 background = Ui.ripple(Color.TRANSPARENT, 10 * density)
-                isFocusable = true
-                contentDescription = "${command.title}，${command.detail}"
-                setOnClickListener { popup.dismiss(); command.action() }
             }
             row.addView(IconView(context, command.icon, TelegramChatStyle.incomingMeta),
                 LinearLayout.LayoutParams(Ui.dp(context, 19), Ui.dp(context, 19)))
@@ -44,6 +48,22 @@ internal object ChatCommandPopup {
                 })
             }
             row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+            val description = "${command.title}，${command.detail}"
+            if (command.checked == null) {
+                row.isFocusable = true
+                row.contentDescription = description
+                row.setOnClickListener { popup.dismiss(); command.action() }
+            } else {
+                val toggle = Switch(context).apply {
+                    contentDescription = description
+                    isChecked = command.checked
+                    minimumHeight = Ui.dp(context, 48)
+                    setOnCheckedChangeListener { _, _ -> command.action() }
+                }
+                row.addView(toggle, LinearLayout.LayoutParams(-2, -2).apply { marginStart = Ui.dp(context, 8) })
+                row.setOnClickListener { toggle.performClick() }
+                row.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
             list.addView(row, LinearLayout.LayoutParams(-1, -2))
         }
         val location = IntArray(2)

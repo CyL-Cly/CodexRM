@@ -50,6 +50,12 @@ internal class MessageAdapter(
     private val streamRows = LinkedHashMap<String, StreamRow>()
     private var rendering = false
     var onStreamRendered: (String) -> Unit = {}
+    var showReplyButtons = false
+        set(value) {
+            if (field == value) return
+            field = value
+            notifyDataSetChanged()
+        }
 
     // Keep the most recent request per row while the worker is busy. Showing an
     // already prepared prefix keeps long replies incremental even under load.
@@ -264,6 +270,7 @@ internal class MessageAdapter(
         val previews: MessagePreviews,
         var answerStatus: String? = null,
         var boundBubbleOpacity: Int = -1,
+        var boundShowReplyButtons: Boolean = false,
         var boundMessage: ChatMessage? = null,
         var boundRow: MessageDisplayRow? = null,
     )
@@ -283,10 +290,12 @@ internal class MessageAdapter(
         val groupContent = row.groupContent
         val answerStatus = if (groupHeader || message.questions.isEmpty()) null else answerState(message)
         if (holder.boundRow == row && holder.boundMessage === message && !message.dirty &&
-            holder.answerStatus == answerStatus && holder.boundBubbleOpacity == bubbleOpacity
+            holder.answerStatus == answerStatus && holder.boundBubbleOpacity == bubbleOpacity &&
+            (message.kind != MessageKind.ASSISTANT || holder.boundShowReplyButtons == showReplyButtons)
         ) return holder.root
         holder.answerStatus = answerStatus
         holder.boundBubbleOpacity = bubbleOpacity
+        holder.boundShowReplyButtons = showReplyButtons
         val sameMessage = holder.boundMessage === message && holder.boundRow?.groupHeader == groupHeader
         val prepared = streamRows[message.id]?.displayed
         if (!sameMessage) holder.previews.clear()
@@ -328,6 +337,7 @@ internal class MessageAdapter(
         val user = message.kind == MessageKind.USER
         val assistant = message.kind == MessageKind.ASSISTANT
         val presentation = message.presentation()
+        val replyRows = if (showReplyButtons) presentation.rows else emptyList()
         holder.images.removeAllViews()
         holder.images.visibility = if (groupHeader || message.images.isEmpty()) View.GONE else View.VISIBLE
         val mediaInset = Ui.dp(context, if (collapsible) 14 else 0)
@@ -409,8 +419,8 @@ internal class MessageAdapter(
         holder.body.setTextColor(if (message.kind == MessageKind.ERROR) Ui.DANGER else if (message.kind == MessageKind.TOOL) Ui.MUTED else Ui.TEXT)
         holder.root.gravity = if (user) Gravity.END else Gravity.START
         holder.content.gravity = holder.root.gravity
-        holder.content.layoutParams = LinearLayout.LayoutParams(if (collapsible || presentation.rows.isNotEmpty()) -1 else -2, -2).apply {
-            if (presentation.rows.isNotEmpty()) marginEnd = Ui.dp(context, 20)
+        holder.content.layoutParams = LinearLayout.LayoutParams(if (collapsible || replyRows.isNotEmpty()) -1 else -2, -2).apply {
+            if (replyRows.isNotEmpty()) marginEnd = Ui.dp(context, 20)
         }
         holder.content.background = when {
             collapsible -> Ui.chatCardBackground(context, bubbleOpacity)
@@ -420,7 +430,7 @@ internal class MessageAdapter(
         holder.content.setPadding(0, if (assistant) Ui.dp(context, 7) else 0, 0, 0)
         holder.body.wrapWidthPercent = if (user) 80 else 100
         bindMessageReceipt(holder.receipt, message)
-        bindReplyButtons(holder.replyButtons, presentation.rows)
+        bindReplyButtons(holder.replyButtons, replyRows)
         val rowGutter = Ui.dp(context, Ui.CHAT_GUTTER) -
             if (collapsible) Ui.dp(context, Ui.CHAT_LIST_GUTTER) else 0
         val rowTop = Ui.dp(context, if (collapsible && !groupContent) 0 else 4)
@@ -455,7 +465,7 @@ internal class MessageAdapter(
             else -> null
         }
         (holder.body.layoutParams as LinearLayout.LayoutParams).gravity = holder.root.gravity
-        holder.copy.visibility = if (assistant && presentation.text.isNotEmpty() && presentation.rows.isEmpty()) View.VISIBLE else View.GONE
+        holder.copy.visibility = if (assistant && presentation.text.isNotEmpty() && replyRows.isEmpty()) View.VISIBLE else View.GONE
         holder.read.visibility = if (speak != null && holder.copy.visibility == View.VISIBLE) View.VISIBLE else View.GONE
         holder.read.setOnClickListener { speak?.invoke(message) }
         holder.copy.setOnClickListener {
