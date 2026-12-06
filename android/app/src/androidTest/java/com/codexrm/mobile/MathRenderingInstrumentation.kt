@@ -37,7 +37,7 @@ class MathRenderingInstrumentation : Instrumentation() {
     private val checks = JSONArray()
     private var sidebarOpens = 0
     private var width = 1080
-    private fun body() = row.getChildAt(1) as MathTextView
+    private fun body(view: View = row) = adapter.messageBody(view) as MathTextView
     private fun spans() = (body().text as Spanned).let { it.getSpans(0, it.length, AsyncDrawableSpan::class.java).toList() }
     private fun blocks() = spans().filterIsInstance<ScrollableMathSpan>()
     private fun verify(name: String, condition: Boolean) {
@@ -119,7 +119,7 @@ class MathRenderingInstrumentation : Instrumentation() {
         check(pendingReady.await(5, TimeUnit.SECONDS)) { "Timed out waiting for partial reply" }
         runOnMainSync {
             val pendingRow = adapter.getView(list.count - 1, null, list) as LinearLayout
-            val text = (pendingRow.getChildAt(1) as MathTextView).text
+            val text = body(pendingRow).text
             verify("unfinished math uses one placeholder without covering earlier prose", text.contains("已生成的正文") && text.contains("…") && !text.contains("frac"))
             reply.change(body = closed)
             adapter.prepareReply(reply, streaming = false)
@@ -134,7 +134,7 @@ class MathRenderingInstrumentation : Instrumentation() {
             verify("a closed block already has its real size before binding to a TextView", formula.drawable.hasResult() && formula.drawable.bounds.height() > 1)
             list.setSelection(list.count - 1)
             layout()
-            val liveBody = (list.getChildAt(list.childCount - 1) as LinearLayout).getChildAt(1) as MathTextView
+            val liveBody = body(list.getChildAt(list.childCount - 1))
             verify("returning to the latest reply shows the prepared formula", liveBody.text.contains("已生成的正文") && (liveBody.text as Spanned)
                 .getSpans(0, liveBody.text.length, ScrollableMathSpan::class.java).single().drawable.hasResult())
         }
@@ -572,7 +572,13 @@ class MathRenderingInstrumentation : Instrumentation() {
         return top
     }
 
-    override fun onCreate(arguments: Bundle?) { super.onCreate(arguments); start() }
+    private var formulasOnly = false
+
+    override fun onCreate(arguments: Bundle?) {
+        super.onCreate(arguments)
+        formulasOnly = arguments?.getString("formulasOnly") == "true"
+        start()
+    }
     override fun onStart() {
         var error = ""
         try {
@@ -684,14 +690,18 @@ class MathRenderingInstrumentation : Instrumentation() {
                 val tool = ChatMessage("tool", MessageKind.TOOL, "Command", "# literal\n\$HOME\n\\(source\\)")
                 adapter.replace(listOf(tool)); rebind()
                 verify("collapsed tool releases formulas", old.none { it.isAttached } && body().visibility == View.GONE)
-                row.getChildAt(0).performClick(); rebind()
+                val headers = arrayListOf<View>()
+                row.findViewsWithText(headers, "展开 Command", View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+                check(headers.single().performClick()); rebind()
                 verify("expanded tool output stays literal", body().text.toString() == tool.body && spans().isEmpty())
                 adapter.replace(listOf(message))
                 verify("new adapter data clears colored span cache", message.rendered == null)
             }
             checkStreamingRows()
-            checkHistoryPrepend()
-            checkChatReading()
+            if (!formulasOnly) {
+                checkHistoryPrepend()
+                checkChatReading()
+            }
         } catch (failure: Throwable) { error = failure.stackTraceToString() }
         val result = JSONObject().put("checks", checks).put("error", error)
         File(targetContext.getExternalFilesDir(null), "final-native-results.json").writeText(result.toString(2))

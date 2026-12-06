@@ -20,6 +20,7 @@ import android.widget.ListView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.widget.doOnTextChanged
 import org.json.JSONObject
 import java.io.IOException
 import java.util.UUID
@@ -129,16 +130,12 @@ internal class PhoneTransferUi(
             }
         }
         send.isEnabled = input.text.isNotBlank()
-        input.addTextChangedListener(object : android.text.TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                val value = s.toString()
-                if (value.isEmpty()) drafts.remove(owner.agentId) else drafts[owner.agentId] = value
-                send.isEnabled = value.isNotBlank()
-                send.alpha = if (send.isEnabled) 1f else 0.45f
-            }
-            override fun afterTextChanged(s: android.text.Editable?) = Unit
-        })
+        input.doOnTextChanged { text, _, _, _ ->
+            val value = text.toString()
+            if (value.isEmpty()) drafts.remove(owner.agentId) else drafts[owner.agentId] = value
+            send.isEnabled = value.isNotBlank()
+            send.alpha = if (send.isEnabled) 1f else 0.45f
+        }
         send.alpha = if (send.isEnabled) 1f else 0.45f
         card.addView(send)
         zone.addView(card)

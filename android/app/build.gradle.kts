@@ -47,9 +47,10 @@ abstract class BuildDirectLibraries @Inject constructor(private val exec: ExecOp
 }
 
 val p2pQa = project.hasProperty("codexrm.p2pQa")
+val mathQa = project.hasProperty("codexrm.mathQa")
 val emulatorQa = project.hasProperty("codexrm.emulatorQa")
-require(!emulatorQa || p2pQa && !project.hasProperty("codexrm.releaseQa")) {
-    "codexrm.emulatorQa requires the debug p2pQa variant"
+require(!emulatorQa || (p2pQa || mathQa) && !project.hasProperty("codexrm.releaseQa")) {
+    "codexrm.emulatorQa requires the debug p2pQa or mathQa variant"
 }
 val secureRelayQa = project.hasProperty("codexrm.secureRelayQa")
 val fileTransferQa = project.hasProperty("codexrm.fileTransferQa")
@@ -84,7 +85,6 @@ android {
     testBuildType = if (releaseQa) "release" else "debug"
 
     val imageQa = project.hasProperty("codexrm.imageQa")
-    val mathQa = project.hasProperty("codexrm.mathQa")
     require(listOf(imageQa, mathQa, p2pQa, fileTransferQa, secureRelayQa).count { it } <= 1) { "Choose only one CodexRM QA variant" }
 
     defaultConfig {

@@ -27,8 +27,6 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.Settings
-import android.text.Editable
-import android.text.TextWatcher
 import android.text.method.ScrollingMovementMethod
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -62,6 +60,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.widget.doAfterTextChanged
+import androidx.core.widget.doOnTextChanged
 import okhttp3.Call
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.SmallTitle
@@ -1059,14 +1059,10 @@ internal class MainActivity : ComponentActivity() {
             }
             parts.second
         }
-        composer.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) {
-                if (!applyingComposerText) composerEditVersion++
-                updateSendState()
-            }
-        })
+        composer.doAfterTextChanged {
+            if (!applyingComposerText) composerEditVersion++
+            updateSendState()
+        }
         composer.setOnKeyListener { _, key, event ->
             if (key != KeyEvent.KEYCODE_ENTER || event.isShiftPressed) return@setOnKeyListener false
             val command = PlanCommand.parse(composer.text.toString()) ?: return@setOnKeyListener false
@@ -3058,10 +3054,7 @@ internal class MainActivity : ComponentActivity() {
             if (value.agentId == LocalCodex.AGENT && choice == null) { finish(defer = true); return }
             if (markSending(value) == null) { finish(defer = outbox.get(value.id) == value); return }
             backgroundSent = true
-            val params = JSONObject().put("sandbox", store.sandbox).put("approvalPolicy", store.approvalPolicy)
-            if (path.isNotEmpty()) params.put("cwd", path)
-            choice?.let { params.put("model", it.model).put("codexrmProvider", it.providerId) }
-            transport.request("thread/start", params) { result, error ->
+            transport.request("thread/start", threadStartParams(path, choice)) { result, error ->
                 if (!active()) return@request
                 val thread = result?.optJSONObject("thread")
                 val id = thread?.string("id").orEmpty()
@@ -3144,15 +3137,18 @@ internal class MainActivity : ComponentActivity() {
         toast("已取消发送")
     }
 
+    private fun threadStartParams(cwd: String, choice: ModelOption?): JSONObject = JSONObject().apply {
+        put("sandbox", store.sandbox).put("approvalPolicy", store.approvalPolicy)
+        if (cwd.isNotEmpty()) put("cwd", cwd)
+        choice?.let { put("model", it.model).put("codexrmProvider", it.providerId) }
+    }
+
     private fun dispatchMessage(text: String, steer: Boolean, files: List<JSONObject>, pending: PendingSend) {
         localModelBlockReason()?.let { failSend(pending, null, it); return }
         val sendOpenGeneration = openGeneration
         if (running) sendFollowup(text, steer, sendOpenGeneration, files, pending)
         else if (currentThread == null) {
-            val params = JSONObject().put("sandbox", store.sandbox).put("approvalPolicy", store.approvalPolicy)
-            if (currentCwd.isNotEmpty()) params.put("cwd", currentCwd)
-            selectedModel()?.let { params.put("model", it.model).put("codexrmProvider", it.providerId) }
-            rpc("thread/start", params) { result, error ->
+            rpc("thread/start", threadStartParams(currentCwd, selectedModel())) { result, error ->
                 if (sendOpenGeneration != openGeneration) return@rpc
                 if (error != null || result == null) { failSend(pending, error); return@rpc }
                 val startedThread = result.optJSONObject("thread")
@@ -3242,7 +3238,7 @@ internal class MainActivity : ComponentActivity() {
                 } else failStartTurn(pending, files, error)
                 return@rpc
             }
-            sending = false; activePendingSendId = ""; outbox.confirmed(pending.id); persistOutbox()
+            confirmForegroundSend(pending.id)
             finishSentAttachments(pending.attachmentKey, files)
             params.string("model").takeIf { it.isNotEmpty() }?.let { currentThread?.put("model", it) }
             val turn = result.optJSONObject("turn"); if (turn == null) {
@@ -3271,36 +3267,37 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun sendFollowup(text: String, steer: Boolean, sendOpenGeneration: Int, files: List<JSONObject>, pending: PendingSend) {
-        val threadId = currentThreadId; val optimisticId = pending.id
-        if (steer) {
-            val turnId = pending.expectedTurnId
+        val threadId = currentThreadId
+        val turnId = pending.expectedTurnId
+        val params = if (steer) {
             val input = ProtocolFormatter.input(text, files)
-            userMessages.begin(optimisticId, input, turnId)
-            adapter.add(optimisticUserMessage(optimisticId, input, pending.createdAt))
-            val params = JSONObject().put("threadId", threadId).put("expectedTurnId", turnId).put("input", input)
-            rpc("turn/steer", params) { result, error ->
-                if (sendOpenGeneration != openGeneration) return@rpc
-                if (error != null) {
-                    userMessages.cancel(optimisticId); adapter.remove(optimisticId)
-                    retainSentAttachments(pending.attachmentKey, files); failSend(pending, error)
-                } else {
-                    sending = false; activePendingSendId = ""; outbox.confirmed(pending.id); persistOutbox()
-                    reconcileUserMessage(optimisticId, result?.string("turnId").ifNullOrEmpty(turnId))
-                    finishSentAttachments(pending.attachmentKey, files); toast("补充指令已发送"); updateControls()
-                }
+            userMessages.begin(pending.id, input, turnId)
+            adapter.add(optimisticUserMessage(pending.id, input, pending.createdAt))
+            JSONObject().put("threadId", threadId).put("expectedTurnId", turnId).put("input", input)
+        } else turnParams(threadId, text, files, pending.mode)
+        if (params == null) { failSend(pending, null, "找不到计划模式所需的模型，请选择模型后重试"); return }
+        rpc(if (steer) "turn/steer" else "codexrm/queue/add", params) { result, error ->
+            if (sendOpenGeneration != openGeneration) return@rpc
+            if (error != null) {
+                if (steer) { userMessages.cancel(pending.id); adapter.remove(pending.id) }
+                retainSentAttachments(pending.attachmentKey, files)
+                failSend(pending, error)
+                return@rpc
             }
-        } else {
-            val params = turnParams(threadId, text, files, pending.mode)
-            if (params == null) { failSend(pending, null, "找不到计划模式所需的模型，请选择模型后重试"); return }
-            rpc("codexrm/queue/add", params) { result, error ->
-                if (sendOpenGeneration != openGeneration) return@rpc
-                if (error != null) { retainSentAttachments(pending.attachmentKey, files); failSend(pending, error) }
-                else {
-                    sending = false; activePendingSendId = ""; outbox.confirmed(pending.id); persistOutbox()
-                    finishSentAttachments(pending.attachmentKey, files); result?.let(::acceptMessageQueue); toast("消息已排队"); updateControls()
-                }
-            }
+            confirmForegroundSend(pending.id)
+            if (steer) reconcileUserMessage(pending.id, result?.string("turnId").ifNullOrEmpty(turnId))
+            finishSentAttachments(pending.attachmentKey, files)
+            if (!steer) result?.let(::acceptMessageQueue)
+            toast(if (steer) "补充指令已发送" else "消息已排队")
+            updateControls()
         }
+    }
+
+    private fun confirmForegroundSend(id: String) {
+        sending = false
+        activePendingSendId = ""
+        outbox.confirmed(id)
+        persistOutbox()
     }
 
     private fun failStartTurn(pending: PendingSend, files: List<JSONObject>, error: Exception?) {
@@ -4809,14 +4806,8 @@ internal class MainActivity : ComponentActivity() {
             current.pendingAgentUpdateFrom = versionBeforeUpdate
             store.save(devices)
         }
-        val spinner = MiuixProgressView(this)
-        val column = Ui.column(this).apply {
-            setPadding(Ui.dp(context, 24), Ui.dp(context, 4), Ui.dp(context, 24), Ui.dp(context, 8))
-            gravity = Gravity.CENTER_HORIZONTAL
-            addView(spinner)
-            addView(Ui.text(context, "正在检查并校验电脑 Agent 更新…", 13f, Ui.MUTED), matchWidth(top = 12))
-        }
-        val dialog = styledDialog(MiuixDialog.Builder(this).setTitle("更新电脑 Agent").setView(column))
+        val dialog = styledDialog(MiuixDialog.Builder(this).setTitle("更新电脑 Agent")
+            .setView(updateSpinner("正在检查并校验电脑 Agent 更新…")))
         dialog.setCancelable(false)
         connection.request("codexrm/update", timeoutMs = 600_000) { result, error ->
             dialog.dismiss()
@@ -4871,21 +4862,7 @@ internal class MainActivity : ComponentActivity() {
         if (!UpdateChecker.isAvailable) return
         cancelUpdateOperation()
         val operation = updateOperation
-        val spinner = MiuixProgressView(this)
-        val column = Ui.column(this).apply {
-            setPadding(Ui.dp(context, 24), Ui.dp(context, 4), Ui.dp(context, 24), Ui.dp(context, 8))
-            gravity = Gravity.CENTER_HORIZONTAL
-            addView(spinner)
-            addView(Ui.text(context, "正在检查新版本…", 13f, Ui.MUTED), matchWidth(top = 12))
-        }
-        val dialog = styledDialog(
-            MiuixDialog.Builder(this)
-                .setTitle("检查更新")
-                .setView(column)
-                .setNegativeButton("取消") { _, _ -> cancelUpdateOperation() },
-        )
-        updateDialog = dialog
-        dialog.setOnCancelListener { if (operation == updateOperation) cancelUpdateOperation() }
+        val dialog = showUpdateOperation(operation, "检查更新", updateSpinner("正在检查新版本…"), "取消")
         updateCall = UpdateChecker.fetchLatest { latest, error ->
             if (operation != updateOperation || isDestroyed) return@fetchLatest
             updateCall = null
@@ -4904,6 +4881,22 @@ internal class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    private fun updateSpinner(message: String) = Ui.column(this).apply {
+        setPadding(Ui.dp(context, 24), Ui.dp(context, 4), Ui.dp(context, 24), Ui.dp(context, 8))
+        gravity = Gravity.CENTER_HORIZONTAL
+        addView(MiuixProgressView(context))
+        addView(Ui.text(context, message, 13f, Ui.MUTED), matchWidth(top = 12))
+    }
+
+    private fun showUpdateOperation(operation: Int, title: String, content: View, cancelLabel: String): MiuixDialog =
+        styledDialog(MiuixDialog.Builder(this)
+            .setTitle(title)
+            .setView(content)
+            .setNegativeButton(cancelLabel) { _, _ -> cancelUpdateOperation() }).also { dialog ->
+            updateDialog = dialog
+            dialog.setOnCancelListener { if (operation == updateOperation) cancelUpdateOperation() }
+        }
 
     private fun cancelUpdateOperation() {
         updateOperation++
@@ -4977,14 +4970,7 @@ internal class MainActivity : ComponentActivity() {
             addView(status, matchWidth())
             addView(progress, matchWidth(top = 16))
         }
-        val dialog = styledDialog(
-            MiuixDialog.Builder(this)
-                .setTitle("下载 ${info.component.label} ${info.versionName}")
-                .setView(column)
-                .setNegativeButton("取消下载") { _, _ -> cancelUpdateOperation() },
-        )
-        updateDialog = dialog
-        dialog.setOnCancelListener { if (operation == updateOperation) cancelUpdateOperation() }
+        val dialog = showUpdateOperation(operation, "下载 ${info.component.label} ${info.versionName}", column, "取消下载")
         updateCall = UpdateChecker.download(this, info, { value ->
             if (operation != updateOperation || isDestroyed) return@download
             progress.progress = value
@@ -6296,11 +6282,7 @@ internal class MainActivity : ComponentActivity() {
                 }, index, matchWidth())
             }
         }
-        query.addTextChangedListener(object : android.text.TextWatcher {
-            override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) = matches()
-            override fun afterTextChanged(text: android.text.Editable?) = Unit
-        })
+        query.doOnTextChanged { _, _, _, _ -> matches() }
     }
 
     private fun loadConversationPins() {

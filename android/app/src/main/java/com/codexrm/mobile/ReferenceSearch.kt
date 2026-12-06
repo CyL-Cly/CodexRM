@@ -5,8 +5,6 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Handler
 import android.os.Looper
-import android.text.Editable
-import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.Window
@@ -18,6 +16,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.widget.doAfterTextChanged
 
 internal enum class SearchKind(val title: String, val icon: String) {
     ALL("全部", "search"), CHAT("聊天", "chat"), PROJECT("项目", "folder"), IMAGE("图像", "image"), FILE("文档", "file")
@@ -90,19 +89,15 @@ internal class ReferenceSearch(
         footer.addView(pill, LinearLayout.LayoutParams(0, Ui.dp(activity, 50), 1f))
         footer.addView(ReferenceUi.circle(activity, "close", "关闭搜索", 50, ::dismiss), LinearLayout.LayoutParams(Ui.dp(activity, 50), Ui.dp(activity, 50)).apply { marginStart = Ui.dp(activity, 12) })
         view.addView(footer, LinearLayout.LayoutParams(-1, -2))
-        input.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) {
-                val value = s.toString().trim()
-                if (value == term) return
-                term = value; sequence++; remote.clear(); issue = ""; next = ""; busy = value.isNotBlank()
-                handler.removeCallbacks(search)
-                scroll.scrollTo(0, 0)
-                draw()
-                if (busy) handler.postDelayed(search, 280)
-            }
-        })
+        input.doAfterTextChanged { editable ->
+            val value = editable.toString().trim()
+            if (value == term) return@doAfterTextChanged
+            term = value; sequence++; remote.clear(); issue = ""; next = ""; busy = value.isNotBlank()
+            handler.removeCallbacks(search)
+            scroll.scrollTo(0, 0)
+            draw()
+            if (busy) handler.postDelayed(search, 280)
+        }
         input.setOnEditorActionListener { _, action, _ ->
             if (action != EditorInfo.IME_ACTION_SEARCH) false
             else { handler.removeCallbacks(search); if (busy) runSearch(); true }
