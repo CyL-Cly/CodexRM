@@ -70,6 +70,7 @@ internal class CodexClient(
         var agent: JSONObject? = null
     }
     private var pendingNAT: PendingNAT? = null
+    private var queuedNAT: ((NatDiagnosticResult) -> Unit)? = null
     private var natRetryAtMs = 0L
     private val main = Handler(Looper.getMainLooper())
     private val pending = HashMap<Int, Pending>()
@@ -90,7 +91,10 @@ internal class CodexClient(
     private var lanAttempt: DirectTransport? = null
     private var independentLAN = false
     private var directId = ""
-    private var directActive = false
+    private var directLifetime: DirectRelayLifetime? = null
+    private val directActive get() = directLifetime != null
+    private var persistentDirect = false
+    private val directSurvivesRelayLoss get() = directLifetime?.survivesRelayLoss == true
     private var directLan = false
     private var directNetworkHandle = 0L
     private val localContext = context.takeIf { isLocal }
@@ -125,7 +129,12 @@ internal class CodexClient(
     private var startTimeout: Runnable? = null
     // An available signal may arrive before agent_status. Keep it for this RM socket.
     private var directAvailable = false
-    private var directLease = 0L
+    private var legacyDirectLease = 0L
+    private val parkRelay = Runnable {
+        if (active && directLifetime?.parkDelay(SystemClock.elapsedRealtime()) == 0L && pendingNAT == null && queuedNAT == null) {
+            detachRelay("LAN direct", graceful = true)
+        }
+    }
     private val directRetry = DirectRetry()
     private val retryDirect = Runnable { tryDirect() }
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -136,14 +145,14 @@ internal class CodexClient(
                 if (!active || connectivity?.activeNetwork != network || network == defaultNetwork) return@post
                 val changed = defaultNetwork != null || socket != null || reconnect != null
                 defaultNetwork = network
-                if (changed) scheduleReconnect(networkRestored = true)
+                if (changed && !directSurvivesRelayLoss) scheduleReconnect(networkRestored = true)
             }
         }
         override fun onLost(network: AndroidNetwork) {
             main.post {
                 if (active && network == defaultNetwork && connectivity?.activeNetwork != network) {
                     defaultNetwork = null
-                    scheduleReconnect()
+                    if (!directSurvivesRelayLoss) scheduleReconnect()
                 }
             }
         }
@@ -174,14 +183,13 @@ internal class CodexClient(
         override fun onLinkPropertiesChanged(network: AndroidNetwork, linkProperties: LinkProperties) = changed()
         override fun onCapabilitiesChanged(network: AndroidNetwork, networkCapabilities: NetworkCapabilities) = changed()
     }
-    private val renewDirectLease = object : Runnable {
+    // Compatibility with peers that did not negotiate RM-independent P2P.
+    private val renewLegacyDirectLease = object : Runnable {
         override fun run() {
-            if (!active) return
-            if (relayOnline && directActive && !independentLAN) {
-                if (SystemClock.elapsedRealtime() >= directLease) dropDirect("直连授权续期超时。")
-                else if (!sendSignal("renew", directId)) dropDirect("无法通过 RM 续期直连授权。")
-            }
-            main.postDelayed(this, 4_000)
+            if (!active || !relayOnline || !directActive || directSurvivesRelayLoss) return
+            if (SystemClock.elapsedRealtime() >= legacyDirectLease) dropDirect("旧版直连授权续期超时。")
+            else if (!sendSignal("renew", directId)) dropDirect("无法通过 RM 续期旧版直连授权。")
+            else main.postDelayed(this, 4_000)
         }
     }
 
@@ -204,23 +212,22 @@ internal class CodexClient(
             val networks = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
             runCatching { connectivity?.registerNetworkCallback(networks, directNetworksCallback) }
         }
-        main.postDelayed(renewDirectLease, 4_000)
         listener.onState(ConnectionState.CONNECTING, null)
         startLAN()
         open()
     }
 
     private fun open() {
-        if (!active) return
+        reconnect = null
+        if (!active || socket != null || (directSurvivesRelayLoss && queuedNAT == null)) return
         if (device.secureKey.isEmpty() && device.serverUrl.startsWith("http://", ignoreCase = true)) {
             stop()
             listener.onAuthorizationExpired()
             return
         }
-        reconnect = null
         directAvailable = false
         directRetry.reset()
-        if (!independentLAN && lanAttempt == null) resetDirectStatus()
+        if (!directActive && lanAttempt == null) resetDirectStatus()
         val currentGeneration = ++generation
         closeSecureRelay()
         if (device.secureKey.isNotEmpty()) {
@@ -241,7 +248,7 @@ internal class CodexClient(
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 main.post {
                     if (!active || currentGeneration != generation) return@post
-                    if (response?.code == 401) {
+                    if (response?.code == 401 && !directSurvivesRelayLoss) {
                         stop()
                         listener.onState(ConnectionState.OFFLINE, null)
                         listener.onAuthorizationExpired()
@@ -281,17 +288,23 @@ internal class CodexClient(
                 reconnectAttempt = 0
                 val wasRelayOnline = relayOnline
                 relayOnline = envelope.string("status") == "connected"
-                online = relayOnline || independentLAN
+                online = relayOnline || directSurvivesRelayLoss
                 listener.onState(if (online) ConnectionState.ONLINE else ConnectionState.OFFLINE, envelope.optJSONObject("agent"))
                 if (!relayOnline && wasRelayOnline) {
-                    if (!independentLAN) {
+                    if (!directSurvivesRelayLoss) {
                         dropDirect(signalPeer = false)
                         if (lanAttempt == null) resetDirectStatus()
                     }
                     rejectPending("远程设备已离线", onDirect = false)
                     finishNAT("远程设备已离线。")
                 }
-                if (relayOnline && !isLocal) tryDirect()
+                if (relayOnline && !isLocal) {
+                    queuedNAT?.let { callback ->
+                        queuedNAT = null
+                        diagnoseNAT(callback)
+                    }
+                    tryDirect()
+                }
             }
             "p2p" -> envelope.optJSONObject("p2p")?.let {
                 if (it.string("kind").startsWith("diagnose_")) handleNAT(it) else directSignal(it)
@@ -352,6 +365,7 @@ internal class CodexClient(
             signal.put("dualNatPunch", true)
             signal.put("clientInitiated", true)
             signal.put("ipv6", true)
+            if (device.secureKey.isNotEmpty()) signal.put("persistent", true)
             if (collectDirectSources().any { it.lan }) signal.put("lan", true)
         }
         return socket?.send(JSONObject().put("type", "p2p").put("p2p", signal).toString()) == true
@@ -359,14 +373,24 @@ internal class CodexClient(
 
     fun diagnoseNAT(callback: (NatDiagnosticResult) -> Unit) {
         val unavailable = when {
-            !active || !relayOnline -> "RM 尚未连接，无法进行 NAT 诊断。"
+            !active || (!relayOnline && !directSurvivesRelayLoss) -> "RM 尚未连接，无法进行 NAT 诊断。"
             !NativeP2P.available -> "手机无法加载 P2P 原生库。"
-            pendingNAT != null -> "诊断已在进行，请稍后再试。"
+            pendingNAT != null || queuedNAT != null -> "诊断已在进行，请稍后再试。"
             SystemClock.elapsedRealtime() < natRetryAtMs -> "诊断刚刚发起过，请稍后重试。"
             else -> null
         }
         if (unavailable != null) {
             callback(NatDiagnosticResult(null, null, unavailable, retryAtMs = natRetryAtMs))
+            return
+        }
+        if (!relayOnline) {
+            if (socket != null) {
+                callback(NatDiagnosticResult(null, null, "RM 尚未连接，无法进行 NAT 诊断。"))
+            } else {
+                queuedNAT = callback
+                main.removeCallbacks(parkRelay)
+                open()
+            }
             return
         }
         val id = java.util.UUID.randomUUID().toString()
@@ -429,10 +453,35 @@ internal class CodexClient(
     }
 
     private fun finishNAT(reason: String? = null) {
-        val request = pendingNAT ?: return
+        val queued = queuedNAT
+        val request = pendingNAT
+        queuedNAT = null
         pendingNAT = null
-        main.removeCallbacks(request.timeout)
-        request.callback(NatDiagnosticResult(request.phone, request.agent, reason, request.usesP2PStun, natRetryAtMs))
+        queued?.invoke(NatDiagnosticResult(null, null, reason, retryAtMs = natRetryAtMs))
+        if (request != null) {
+            main.removeCallbacks(request.timeout)
+            request.callback(NatDiagnosticResult(request.phone, request.agent, reason, request.usesP2PStun, natRetryAtMs))
+        }
+        scheduleRelayParking()
+    }
+
+    private fun directBecameActive() {
+        val lifetime = DirectRelayLifetime(independentLAN, persistentDirect, directLan, SystemClock.elapsedRealtime())
+        directLifetime = lifetime
+        if (!lifetime.survivesRelayLoss) {
+            main.postDelayed(renewLegacyDirectLease, 4_000)
+            return
+        }
+        reconnect?.let(main::removeCallbacks)
+        reconnect = null
+        scheduleRelayParking()
+    }
+
+    private fun scheduleRelayParking() {
+        main.removeCallbacks(parkRelay)
+        if (active && socket != null && pendingNAT == null && queuedNAT == null) {
+            directLifetime?.parkDelay(SystemClock.elapsedRealtime())?.let { main.postDelayed(parkRelay, it) }
+        }
     }
 
     private data class DirectSource(val handle: Long, val prefix: String, val lan: Boolean)
@@ -503,13 +552,13 @@ internal class CodexClient(
                     lanAttempt = null
                     direct = transport
                     independentLAN = true
-                    directActive = true
                     directLan = true
                     directNetworkHandle = frame.string("network").toLongOrNull() ?: 0L
                     acquireDirectWifiLock()
                     hints.edit().putString(hintKey, frame.string("host")).apply()
                     val wasOnline = online
                     online = true
+                    directBecameActive()
                     reportDirectStatus(DirectStatus.Connected(lan = true))
                     if (!wasOnline) listener.onState(ConnectionState.ONLINE, null)
                 }
@@ -641,6 +690,7 @@ internal class CodexClient(
                     return
                 }
                 direct = transport
+                persistentDirect = device.secureKey.isNotEmpty() && signal.optBoolean("persistent")
                 directId = id
                 reportDirectStatus(DirectStatus.Negotiating)
                 transport.read(main, { text ->
@@ -675,18 +725,18 @@ internal class CodexClient(
             }
             "ready" -> if (id == directId) direct?.signal(signal) ?: Unit
             "active" -> if (id == directId && direct != null && !directActive) {
-                directLease = SystemClock.elapsedRealtime() + 12_000
-                directActive = true
+                if (!persistentDirect) legacyDirectLease = SystemClock.elapsedRealtime() + 12_000
+                directBecameActive()
                 directRetry.connected()
                 direct?.signal(signal)
                 acquireDirectWifiLock()
                 reportDirectStatus(DirectStatus.Connected(directLan))
                 Log.i("CodexRM-P2P", "Direct transport active (lan=$directLan)")
             }
-            "lease" -> if (id == directId && directActive && SystemClock.elapsedRealtime() < directLease) {
-                directLease = SystemClock.elapsedRealtime() + 12_000
+            "lease" -> if (id == directId && directActive && !persistentDirect && SystemClock.elapsedRealtime() < legacyDirectLease) {
+                legacyDirectLease = SystemClock.elapsedRealtime() + 12_000
             }
-            "stop" -> if (direct != null && id == directId) {
+            "stop" -> if (direct != null && id == directId && !directSurvivesRelayLoss) {
                 val code = signal.string("reason")
                 if (!directActive && code == DUAL_UNPREDICTABLE_NAT) {
                     suspendDirectForMapping(signalPeer = false)
@@ -722,10 +772,14 @@ internal class CodexClient(
         val previous = direct ?: return
         val wasActive = directActive
         val wasIndependent = independentLAN
+        val survivedRelayLoss = directSurvivesRelayLoss
         if (signalPeer && !wasIndependent) sendSignal("stop", directId)
         independentLAN = false
-        if (wasIndependent) online = active && relayOnline
-        directActive = false
+        persistentDirect = false
+        directLifetime = null
+        if (survivedRelayLoss) online = active && relayOnline
+        main.removeCallbacks(renewLegacyDirectLease)
+        main.removeCallbacks(parkRelay)
         directId = ""
         direct = null
         directWifiLock?.let { lock ->
@@ -737,13 +791,14 @@ internal class CodexClient(
         if (wasIndependent && active && failure != null) {
             if (relayOnline) {
                 reportDirectStatus(DirectStatus.Relay("${failure}当前通过 RM 中继。"))
-            } else {
+            } else if (socket != null) {
                 listener.onState(ConnectionState.RECONNECTING, null)
                 resetDirectStatus()
             }
             main.postDelayed(retryLAN, 1_000)
         } else if (failure != null) retryAfterDirectFailure(failure, wasActive)
         if (wasActive && failure != null && online) listener.onDirectFallback()
+        if (survivedRelayLoss && failure != null && active && socket == null) scheduleReconnect()
     }
 
     private fun sendBusiness(text: String, onDirect: Boolean): Boolean {
@@ -857,23 +912,29 @@ internal class CodexClient(
         secureRelay = null
     }
 
-    private fun scheduleReconnect(networkRestored: Boolean = false) {
-        if (!active) return
+    private fun detachRelay(reason: String, graceful: Boolean = false) {
         main.removeCallbacks(welcomeTimeout)
+        main.removeCallbacks(parkRelay)
+        reconnect?.let(main::removeCallbacks)
+        reconnect = null
         relayOnline = false
-        online = independentLAN
-        if (!independentLAN) {
-            dropDirect(signalPeer = false)
-            if (lanAttempt == null) resetDirectStatus()
-        }
         generation++
         closeSecureRelay()
-        socket?.cancel()
+        val previous = socket
         socket = null
+        if (graceful) previous?.close(1000, reason) else previous?.cancel()
         rejectPending("服务器连接中断", onDirect = false)
         finishNAT("服务器连接中断。")
-        if (!online) listener.onState(ConnectionState.RECONNECTING, null)
-        reconnect?.let(main::removeCallbacks)
+    }
+
+    private fun scheduleReconnect(networkRestored: Boolean = false) {
+        if (!active) return
+        online = directSurvivesRelayLoss
+        detachRelay("RM disconnected")
+        if (directSurvivesRelayLoss) return
+        dropDirect(signalPeer = false)
+        if (lanAttempt == null) resetDirectStatus()
+        listener.onState(ConnectionState.RECONNECTING, null)
         val delay = if (networkRestored) {
             reconnectAttempt = 0
             0L
@@ -911,7 +972,8 @@ internal class CodexClient(
         runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
         runCatching { connectivity?.unregisterNetworkCallback(directNetworksCallback) }
         main.removeCallbacks(refreshDirectSources)
-        main.removeCallbacks(renewDirectLease)
+        main.removeCallbacks(renewLegacyDirectLease)
+        main.removeCallbacks(parkRelay)
         main.removeCallbacks(welcomeTimeout)
         dropDirect()
         cancelDirectTimers()
