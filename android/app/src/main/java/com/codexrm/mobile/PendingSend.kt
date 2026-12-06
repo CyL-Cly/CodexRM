@@ -3,7 +3,7 @@ package com.codexrm.mobile
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal enum class PendingSendStage { WAITING, UNCONFIRMED }
+internal enum class PendingSendStage { QUEUED, WAITING, UNCONFIRMED, REJECTED }
 
 /** A durable copy of a submission. It is removed only by an explicit RPC acknowledgement. */
 internal data class PendingSend(
@@ -19,6 +19,8 @@ internal data class PendingSend(
     val createdAt: Long,
     val stage: PendingSendStage = PendingSendStage.WAITING,
     val continuation: Boolean = false,
+    val queuedSubmission: Boolean = false,
+    val mode: ComposerMode? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -33,6 +35,8 @@ internal data class PendingSend(
         .put("createdAt", createdAt)
         .put("stage", stage.name)
         .put("continuation", continuation)
+        .put("queuedSubmission", queuedSubmission)
+        .put("mode", mode?.wire)
 
     companion object {
         fun fromJson(value: JSONObject): PendingSend? {
@@ -52,6 +56,8 @@ internal data class PendingSend(
                 expectedTurnId = value.string("expectedTurnId"),
                 createdAt = value.optLong("createdAt"),
                 continuation = value.optBoolean("continuation"),
+                queuedSubmission = value.optBoolean("queuedSubmission", value.string("stage") == "QUEUED"),
+                mode = ComposerMode.fromWire(value.string("mode")),
                 stage = runCatching { PendingSendStage.valueOf(value.string("stage")) }
                     .getOrDefault(PendingSendStage.UNCONFIRMED),
             )
@@ -63,7 +69,9 @@ internal class OutboxState(initial: List<PendingSend> = emptyList()) {
     private val entries = LinkedHashMap<String, PendingSend>()
 
     init {
-        initial.forEach { entries[it.id] = it.copy(stage = PendingSendStage.UNCONFIRMED) }
+        initial.forEach {
+            entries[it.id] = if (it.stage == PendingSendStage.WAITING) it.copy(stage = PendingSendStage.UNCONFIRMED) else it
+        }
     }
 
     fun values(): List<PendingSend> = entries.values.toList()
@@ -77,6 +85,52 @@ internal class OutboxState(initial: List<PendingSend> = emptyList()) {
 
     fun begin(value: PendingSend) {
         entries[value.id] = value.copy(stage = PendingSendStage.WAITING)
+    }
+
+    fun enqueue(value: PendingSend) {
+        require(value.files.isEmpty() && !value.steer && !value.continuation)
+        entries[value.id] = value.copy(stage = PendingSendStage.QUEUED, queuedSubmission = true)
+    }
+
+    fun next(binding: ComposerBinding, pathKey: (String) -> String): PendingSend? {
+        val matching = matching(binding, pathKey)
+        if (matching.any { it.stage != PendingSendStage.QUEUED }) return null
+        return matching.firstOrNull()
+    }
+
+    /** A failure/unknown outcome blocks only that destination, not unrelated conversations. */
+    fun nextOther(binding: ComposerBinding, pathKey: (String) -> String, eligible: (PendingSend) -> Boolean): PendingSend? =
+        entries.values.firstOrNull { value ->
+            value.agentId == binding.agentId && value.stage == PendingSendStage.QUEUED && eligible(value) &&
+                !sameTarget(value, binding, pathKey) && next(ComposerBinding(value.agentId, value.threadId, value.cwd), pathKey) == value
+        }
+
+    private fun sameTarget(value: PendingSend, binding: ComposerBinding, pathKey: (String) -> String) =
+        value.agentId == binding.agentId && value.threadId == binding.threadId &&
+            (binding.threadId.isNotEmpty() || pathKey(value.cwd) == pathKey(binding.cwd))
+
+    /** Dialog callbacks must still refer to the same record and never mutate an in-flight send. */
+    fun canActOn(expected: PendingSend, vararg stages: PendingSendStage): Boolean =
+        expected.stage != PendingSendStage.WAITING && expected.stage in stages && entries[expected.id] === expected
+
+    fun requeue(expected: PendingSend): Boolean {
+        if (!expected.queuedSubmission || !canActOn(expected, PendingSendStage.REJECTED, PendingSendStage.UNCONFIRMED)) return false
+        enqueue(expected)
+        return true
+    }
+
+    fun cancelQueued(id: String): Boolean {
+        val state = entries[id]?.stage
+        if (state != PendingSendStage.QUEUED && state != PendingSendStage.REJECTED) return false
+        entries.remove(id)
+        return true
+    }
+
+    fun moveQueued(from: ComposerBinding, to: ComposerBinding, pathKey: (String) -> String) {
+        require(from.agentId == to.agentId)
+        matching(from, pathKey).filter { it.stage == PendingSendStage.QUEUED }.forEach {
+            update(it.copy(threadId = to.threadId, cwd = to.cwd, attachmentKey = to.attachmentKey(pathKey)))
+        }
     }
 
     fun update(value: PendingSend) {
@@ -99,6 +153,7 @@ internal class OutboxState(initial: List<PendingSend> = emptyList()) {
     fun failed(id: String, outcomeUnknown: Boolean) {
         val current = entries[id] ?: return
         if (outcomeUnknown) entries[id] = current.copy(stage = PendingSendStage.UNCONFIRMED)
+        else if (current.queuedSubmission) entries[id] = current.copy(stage = PendingSendStage.REJECTED)
         else entries.remove(id)
     }
 
@@ -107,16 +162,13 @@ internal class OutboxState(initial: List<PendingSend> = emptyList()) {
     }
 
     fun matching(binding: ComposerBinding, pathKey: (String) -> String): List<PendingSend> =
-        entries.values.filter {
-            it.agentId == binding.agentId && it.threadId == binding.threadId &&
-                (binding.threadId.isNotEmpty() || pathKey(it.cwd) == pathKey(binding.cwd))
-        }
+        entries.values.filter { sameTarget(it, binding, pathKey) }
 }
 
 internal object OutboxRecovery {
     /** Restore the submission without duplicating it when edits were already saved together. */
     fun draft(savedDraft: String, pending: List<PendingSend>): String =
-        pending.filterNot { it.continuation }.sortedBy { it.createdAt }.fold(savedDraft) { current, value ->
+        pending.filter { !it.continuation && !it.queuedSubmission && it.stage != PendingSendStage.QUEUED }.sortedBy { it.createdAt }.fold(savedDraft) { current, value ->
             ComposerText.afterFailedSend(current, value.submittedText)
         }
 }

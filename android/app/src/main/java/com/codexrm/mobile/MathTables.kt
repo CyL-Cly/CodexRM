@@ -86,9 +86,7 @@ internal class MathTableLayout(
         for (row in rows) for ((index, cell) in row.withIndex()) {
             val preferred = ceil(Layout.getDesiredWidth(cell.text, textPaint)).toInt().coerceIn(1, preferredProseWidth)
             val math = (cell.text as? android.text.Spanned)?.let { text ->
-                val inline = text.getSpans(0, text.length, InlineMathSpan::class.java).maxOfOrNull { it.drawable.bounds.width() } ?: 0
-                val block = text.getSpans(0, text.length, ScrollableMathSpan::class.java).maxOfOrNull { it.drawable.bounds.width() } ?: 0
-                maxOf(inline, block)
+                text.getSpans(0, text.length, MathSpan::class.java).maxOfOrNull { it.drawable.bounds.width() }
             } ?: 0
             widths[index] = maxOf(widths[index], maxOf(preferred, math) + padding * 2)
         }

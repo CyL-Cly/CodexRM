@@ -1,0 +1,97 @@
+package com.codexrm.mobile
+
+import android.app.Activity
+import android.app.Instrumentation
+import android.content.Intent
+import android.os.Bundle
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.TextView
+import java.util.concurrent.atomic.AtomicReference
+
+internal object AgyQuotaCheck {
+    fun run(test: Instrumentation, args: Bundle): String {
+        check(test.targetContext.packageName.endsWith(".securerelayqa"))
+        val device = SecureRelayCheck.pair(args)
+        check(device.serverName == "Antigravity")
+        val context = test.targetContext
+        DeviceStore(context).apply { save(listOf(device)); selectedId = device.agentId; legacySystemWarningShown = true }
+        val prefs = context.getSharedPreferences("agy-quota", 0)
+        val key = "${device.serverUrl}|${device.agentId}|${device.clientId}"
+        check(prefs.edit().remove(key).commit())
+        fun launch(): Activity = test.startActivitySync(Intent().setClassName(context.packageName, "com.codexrm.mobile.MainActivity")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        fun <T> ui(block: () -> T): T {
+            val output = AtomicReference<Result<T>>()
+            test.runOnMainSync { output.set(runCatching(block)) }
+            return output.get().getOrThrow()
+        }
+        fun await(label: String, condition: () -> Boolean) {
+            val limit = SystemClock.uptimeMillis() + 18_000
+            while (SystemClock.uptimeMillis() < limit && !condition()) SystemClock.sleep(40)
+            check(condition()) { "Timed out waiting for $label" }
+        }
+        fun root(activity: Activity): SidebarSwipeLayout = activity.findViewById<ViewGroup>(android.R.id.content)
+            .getChildAt(0) as SidebarSwipeLayout
+        fun overlay(root: ViewGroup): AgyQuotaOverlay? = (0 until root.childCount).map(root::getChildAt)
+            .filterIsInstance<AgyQuotaOverlay>().firstOrNull()
+        fun text(view: View?): String = when (view) {
+            is TextView -> view.text.toString()
+            is ViewGroup -> (0 until view.childCount).joinToString("\n") { text(view.getChildAt(it)) }
+            else -> ""
+        }
+        fun touch(root: View, x: Float, y: Float, swipe: Boolean = false) {
+            val down = SystemClock.uptimeMillis()
+            fun event(action: Int, px: Float) = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, px, y, 0).let {
+                root.dispatchTouchEvent(it)
+                it.recycle()
+            }
+            event(MotionEvent.ACTION_DOWN, x)
+            if (swipe) event(MotionEvent.ACTION_MOVE, x - root.width * 0.25f)
+            event(MotionEvent.ACTION_UP, if (swipe) x - root.width * 0.45f else x)
+        }
+        var activity = launch()
+        try {
+            await("main viewport") { ui { root(activity).width > 0 } }
+            ui {
+                val root = root(activity)
+                touch(root, root.width * 0.8f, root.height * 0.26f, swipe = true)
+                check(text(overlay(root)).contains("AGY 额度")) { "Left swipe did not show the card immediately" }
+            }
+            await("first quota") { ui { text(overlay(root(activity))).contains("55%") } }
+            val top = ui { checkNotNull(overlay(root(activity))).getChildAt(1).top }
+            ui {
+                val root = root(activity)
+                val overlay = checkNotNull(overlay(root))
+                val card = overlay.getChildAt(1)
+                touch(root, overlay.x + card.x + card.width / 2, overlay.y + card.y + card.height / 2)
+            }
+            test.waitForIdleSync()
+            ui {
+                val root = root(activity)
+                val overlay = checkNotNull(overlay(root)) { "Inside touch closed card" }
+                touch(root, overlay.x + 2f, overlay.y + 2f)
+            }
+            await("outside touch to dismiss the card") { ui { overlay(root(activity)) == null } }
+            ui {
+                val root = root(activity)
+                touch(root, root.width * 0.8f, root.height * 0.68f, swipe = true)
+                val visible = text(overlay(root))
+                check("55%" in visible && "正在刷新" in visible) { "Swipe did not show cached data while refreshing: $visible" }
+            }
+            await("second quota and new anchor") { ui {
+                val card = overlay(root(activity))
+                text(card).contains("60%") && checkNotNull(card).getChildAt(1).top > top
+            } }
+            ui { activity.finish() }
+            await("activity destroyed") { ui { activity.isDestroyed } }
+            activity = launch()
+            await("quota refreshed on reconnect without opening card") {
+                prefs.getString(key, null)?.contains("0.65") == true
+            }
+            return "AGY quota: immediate card, swipe anchor, outside dismissal, cache-first refresh, connection refresh OK"
+        } finally { ui { activity.finish() } }
+    }
+}

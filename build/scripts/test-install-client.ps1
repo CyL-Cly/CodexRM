@@ -49,7 +49,7 @@ try {
         [void][IO.Directory]::CreateDirectory((Join-Path $packageRoot $directory))
     }
     foreach ($file in @('install.cmd', 'scripts\install-client.ps1', 'scripts\client-install.ps1',
-            'scripts\connect.ps1', 'scripts\package-client.ps1')) {
+            'scripts\connect.ps1', 'scripts\package-client.ps1', 'scripts\release-update-flags.ps1')) {
         $sourceFile = Join-Path $repoRoot $file
         Copy-Item -LiteralPath $sourceFile -Destination (Join-Path $packageRoot $file)
     }
@@ -351,7 +351,10 @@ if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) '
     $packageInstallerPath = Join-Path $packageRoot 'scripts\install-client.ps1'
     [IO.File]::WriteAllText($packageInstallerPath, [IO.File]::ReadAllText($packageInstallerPath), (New-Object Text.UTF8Encoding $false))
     $zipPath = Join-Path $testRoot 'public client.zip'
-    & (Join-Path $packageRoot 'scripts\package-client.ps1') -OutputPath $zipPath 6>$null
+    $packager = Join-Path $packageRoot 'scripts\package-client.ps1'
+    Assert-InstallerRejects { & $packager -OutputPath $zipPath -UpdateOrigin 'https://updates.example' -UpdateOnly } 'An update ZIP refuses an Agent that was not compiled with the configured origin'
+    [IO.File]::AppendAllText((Join-Path $packageRoot 'bin\codexrm-agent.exe'), "`nhttps://updates.example/`n")
+    & $packager -OutputPath $zipPath -UpdateOrigin 'https://updates.example' 6>$null
     $expanded = Join-Path $testRoot 'expanded'
     Expand-Archive -LiteralPath $zipPath -DestinationPath $expanded
     Assert-InstallCheck ((Test-Path -LiteralPath (Join-Path $expanded 'CodexRM\CodexRM-Setup.exe') -PathType Leaf) -and

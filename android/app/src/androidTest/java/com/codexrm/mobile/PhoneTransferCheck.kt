@@ -59,7 +59,10 @@ internal object PhoneTransferCheck {
                 check(storage.entries(owner).single().state == "pending")
                 check(storage.entries(other).isEmpty())
                 onUi {
-                    check((field(activity, "topbarTitle") as TextView).text == "文件传输助手")
+                    val titles = arrayListOf<View>()
+                    val surface = field(activity, "transferSurface") as View
+                    surface.findViewsWithText(titles, "文件传输助手", View.FIND_VIEWS_WITH_TEXT)
+                    check(titles.any { it is TextView && it.text == "文件传输助手" && it.isShown })
                     check((field(activity, "transferPage") as View).isShown)
                     check(!(field(activity, "chatBody") as View).isShown)
                 }

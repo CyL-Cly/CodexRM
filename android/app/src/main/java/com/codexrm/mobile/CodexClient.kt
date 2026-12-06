@@ -326,6 +326,10 @@ internal class CodexClient(
         }
     }
 
+    fun keepLocalPhoneInBackground(): Boolean = local?.keepPhoneInBackground() == true
+
+    fun localPhoneReturnedToForeground() { local?.phoneReturnedToForeground() }
+
     private fun updateLocalWork() {
         local?.setBusy(pending.isNotEmpty() || localRunningThreads.isNotEmpty())
     }

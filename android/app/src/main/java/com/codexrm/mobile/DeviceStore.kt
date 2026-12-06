@@ -49,9 +49,12 @@ internal class DeviceStore(context: Context) {
         get() = uiPrefs.getBoolean("share_to_new_draft", false)
         set(value) = uiPrefs.edit().putBoolean("share_to_new_draft", value).apply()
 
-    var darkTheme: Boolean
-        get() = uiPrefs.getBoolean("dark_theme", true)
-        set(value) = uiPrefs.edit().putBoolean("dark_theme", value).apply()
+    var darkThemeMode: DarkThemeMode
+        get() = DarkThemeMode.fromPreference(
+            uiPrefs.getString("dark_theme_mode", null),
+            uiPrefs.getBoolean("dark_theme", true).takeIf { uiPrefs.contains("dark_theme") },
+        )
+        set(value) = uiPrefs.edit().putString("dark_theme_mode", value.key).remove("dark_theme").apply()
 
     var legacySystemWarningShown: Boolean
         get() = uiPrefs.getBoolean("legacy_system_warning_shown", false)
@@ -152,15 +155,31 @@ internal class DeviceStore(context: Context) {
 
     fun saveDraft(agentId: String, threadId: String, text: String, workspaceKey: String? = null) {
         if (agentId.isEmpty()) return
-        val editor = uiPrefs.edit()
+        uiPrefs.edit().writeDraft(agentId, threadId, text, workspaceKey).apply()
+    }
+
+    private fun android.content.SharedPreferences.Editor.writeDraft(
+        agentId: String, threadId: String, text: String, workspaceKey: String?,
+    ): android.content.SharedPreferences.Editor {
         val legacyKey = "draft.$agentId.$threadId"
         val key = if (threadId.isEmpty() && workspaceKey != null) {
             "draft.$agentId..workspace.$workspaceKey"
         } else legacyKey
-        if (text.isEmpty()) editor.remove(key) else editor.putString(key, text)
-        if (key != legacyKey) editor.remove(legacyKey)
-        editor.apply()
+        if (text.isEmpty()) remove(key) else putString(key, text)
+        if (key != legacyKey) remove(legacyKey)
+        return this
     }
+
+    fun composerMode(binding: ComposerBinding, workspace: String): ComposerMode? =
+        ComposerMode.fromWire(uiPrefs.getString(modeKey(binding, workspace), "").orEmpty())
+
+    fun saveComposerMode(binding: ComposerBinding, workspace: String, mode: ComposerMode?) {
+        val key = modeKey(binding, workspace)
+        uiPrefs.edit().apply { if (mode == null) remove(key) else putString(key, mode.wire) }.apply()
+    }
+
+    private fun modeKey(binding: ComposerBinding, workspace: String) =
+        "mode.${binding.agentId}.${binding.threadId.ifEmpty { "workspace.$workspace" }}"
 
     fun pendingSends(agentId: String): List<PendingSend> {
         if (agentId.isEmpty()) return emptyList()
@@ -175,12 +194,19 @@ internal class DeviceStore(context: Context) {
         }
     }
 
-    fun savePendingSends(agentId: String, values: List<PendingSend>): Boolean {
+    fun savePendingSends(
+        agentId: String, values: List<PendingSend>,
+        draft: ComposerBinding? = null, text: String = "", workspaceKey: String? = null,
+    ): Boolean {
         if (agentId.isEmpty()) return true
         val editor = uiPrefs.edit()
         if (values.isEmpty()) editor.remove("outbox.$agentId")
         else editor.putString("outbox.$agentId", JSONArray(values.map(PendingSend::toJson)).toString())
-        // The outbox is the durability boundary before the visible draft is cleared.
+        // Queue and composer change together; a restart cannot turn a queued message back into a draft.
+        if (draft != null) {
+            require(draft.agentId == agentId)
+            editor.writeDraft(draft.agentId, draft.threadId, text, workspaceKey)
+        }
         return editor.commit()
     }
 

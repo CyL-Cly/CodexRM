@@ -32,8 +32,23 @@ class DirectInstrumentation : Instrumentation() {
         try {
             check(targetContext.packageName.endsWith(".p2pqa") || targetContext.packageName.endsWith(".filetransferqa") ||
                 targetContext.packageName.endsWith(".securerelayqa"))
+            if (args.getString("chatAppearance") == "true") {
+                result.putString("stream", "\n" + ChatAppearanceStateCheck.run(this) + "\n")
+                finish(Activity.RESULT_OK, result)
+                return
+            }
+            if (args.getString("agyQuota") == "true") {
+                result.putString("stream", "\n" + AgyQuotaCheck.run(this, args) + "\n")
+                finish(Activity.RESULT_OK, result)
+                return
+            }
             if (args.getString("secureRelay") == "true") {
                 result.putString("stream", "\n" + SecureRelayCheck.run(this, args) + "\n")
+                finish(Activity.RESULT_OK, result)
+                return
+            }
+            if (args.getString("telegramChat") == "true") {
+                result.putString("stream", "\n" + TelegramChatCheck.run(this, args) + "\n")
                 finish(Activity.RESULT_OK, result)
                 return
             }

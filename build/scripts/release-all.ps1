@@ -15,11 +15,13 @@ if ($Help) {
     return
 }
 . (Join-Path $PSScriptRoot 'component-sources.ps1')
+. (Join-Path $PSScriptRoot 'release-update-flags.ps1')
 $buildRoot = Split-Path -Parent $PSScriptRoot
 $projectRoot = Split-Path -Parent $buildRoot
 if (-not $Config) { $Config = Join-Path $buildRoot 'publish.config.json' }
 $Config = [IO.Path]::GetFullPath($Config)
 $cfg = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json
+$updateOrigin = ConvertTo-ReleaseUpdateOrigin ([string]$cfg.rm.server)
 if (-not $cfg.cloudreve.base -or -not $cfg.cloudreve.email -or (-not $cfg.cloudreve.password -and -not $env:CLOUDREVE_PASSWORD)) {
     throw 'Configure Cloudreve base/email/password (or CLOUDREVE_PASSWORD) first.'
 }
@@ -39,7 +41,7 @@ function Publish-LinuxAgent {
     $manifest = Join-Path $dist 'linux-agent-download.json'
     [void][IO.Directory]::CreateDirectory($dist)
 
-    & (Join-Path $PSScriptRoot 'build.ps1') -Linux -Target Agent -WxBotImageLock $WxBotImageLock
+    & (Join-Path $PSScriptRoot 'build.ps1') -Linux -Target Agent -WxBotImageLock $WxBotImageLock -UpdateOrigin $updateOrigin
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $staged = $archive + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'

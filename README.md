@@ -28,7 +28,10 @@ Android 和网页端可通过 RM 中继发送和查看对话中上传的 PNG、J
 首次安装请从 GitHub Release 的附件中下载已签名的 ARM64 APK；未附带 APK 的版本可向部署方获取。已安装的用户可在 CodexRM「设置 → 检查更新」内从主站更新。
 
 - 扫描 Agent 的配对二维码，或输入一次性配对码；可在多台已配对电脑之间切换。
+- 配对的 Windows 电脑在线且 Agent 支持时，可从 Android 或网页端的设备设置选择「关闭桌面 Codex」。会话被占用、以只读方式打开时也有快捷入口。确认后尝试正常退出桌面版，不会强制结束进程或自动重发草稿。
 - 支持后台任务通知、深色模式、自定义聊天背景和系统分享。下载位置可在设置中调整。
+- **聊天菜单、回执和离线待发**：输入栏「菜单」提供新会话、代码审查草稿、目标与计划草稿等快捷入口。最近会话列表和打开过的对话保存在本机，离线可查看；断线仍可输入并把纯文字放入待发队列。点击待发气泡的状态可取消。连接恢复且打开的会话可发送后，按顺序发送；设备确认接收后，气泡出现 `✓`，不表示已读或任务已完成。已经提交但结果不明的消息不会自动重发。附件继续使用在线发送。
+- **回复按钮**：从「菜单 → 回复按钮」可填入格式提示，也可把约定写入工作区的 `AGENTS.md`。Codex 在最终回复末尾给出 `codexrm-actions` 代码围栏，内容为 JSON 二维数组，例如 `[[{"label":"列出改动","prompt":"请列出改动。"}]]`。最多三行，每行最多两个按钮；`prompt` 只填入草稿，`url` 仅接受 HTTPS 并在打开前询问。
 - **首次会话同步**：已配对的手机同时尝试局域网发现（优先尝试上次可用地址）和 RM。谁先通过身份验证就先同步，RM 不再等待直连。局域网随后连上时，仅新请求切过去。局域网需要新版 Agent；Agent 使用近期从 RM 刷新的设备授权，授权过期后不接受离线连接。
 - **文件传输助手** 通过 P2P 直连在手机与电脑之间发送文件或文字，不需要创建 Codex 会话。在 Windows 上可从 Agent 托盘打开对应的文件传输页。
 
@@ -48,9 +51,19 @@ adb shell am instrument -w -r -e visualizationCheck true com.codexrm.mobile.imag
 
 在 Android 11 或更新的 ARM64 设备上，从设备列表选择「本机 Codex」。首次使用时从 Cloudreve 下载并安装独立 APK「Codex 本地运行扩展」，随后按系统提示给**扩展**开启「所有文件访问权限」。主 APK 不包含 Codex；扩展可单独卸载。该授权覆盖共享存储，不包含其他应用的私有目录。 已安装的扩展有新版本时，可进入「设置 → 本机 Codex 设置 → 更新本机运行扩展」。扩展与主应用复用校验和安装流程；首次安装或从其他安装渠道迁移仍可能需要 Android 确认。同一安装来源后续更新在系统允许时免确认。
 
-默认工作区是共享存储下的 `CodexRM` 文件夹，也可以选择其他可访问的文件夹。在「设置 → 本机 Codex 设置 → 模型供应商」添加兼容 `/v1/responses` 的服务地址、API Key 和模型 ID，再为新会话选择该供应商。不需要电脑、中继或 ChatGPT 登录；模型推理仍由选定的在线供应商处理。本机任务目前随客户端退出前台而停止；远程文件传输不适用于本机设备。
+默认工作区是共享存储下的 `CodexRM` 文件夹，也可以选择其他可访问的文件夹。在「设置 → 本机 Codex 设置 → 模型供应商」添加兼容 `/v1/responses` 的服务地址、API Key 和模型 ID，再为新会话选择该供应商。不需要电脑、中继或 ChatGPT 登录；模型推理仍由选定的在线供应商处理。默认本机任务随客户端退出前台而停止；开启手机操作后，运行中的本机任务可在后台保活。远程文件传输不适用于本机设备。
+
+**操作手机（实验功能）**：使用支持此功能的主 APK 和本机运行扩展 1.0.6 或更新版本。在 Android 的主用户中选择「本机 Codex → 设置 → 本机 Codex 设置 → 手机操作 → 本机虚拟屏」，并在 KernelSU 中只给 **CodexRM 主应用**（`com.codexrm.mobile`）授权，不要给 **运行扩展**（`com.codexrm.runtime`）授权。可以对本机 Codex 说：「在虚拟屏打开 `com.android.settings`，读一下当前页面；不要更改设置。」
+
+本机工具 `codexrm_phone/screen` 返回独立虚拟屏的窗口和节点（文本、控件状态、可用操作），用节点 ID 点击、长按、输入和滚动，也支持打开应用和返回。操作后返回新的节点树；上次节点 ID 会失效。没有截图、坐标点击或物理屏幕回退。游戏、Canvas、自绘页面等如果没有暴露无障碍节点，就无法可靠点击。部分 ROM 或应用可能拒绝在副屏运行。无法确认能创建独立任务时（例如入口使用 `singleTask` 或 `singleInstance`），工具不会启动应用，以免移动手机上已打开的任务。节点内容可能进入会话记录并发送给所选模型服务，请勿处理敏感页面。
+
+启用时会有前台通知。运行中的本机任务在锁屏或退后台时最多保活 30 分钟；后台任务结束、切换设备、关闭开关或从通知停止时释放虚拟屏。在前台可继续复用同一虚拟屏。此功能不修改系统电池白名单，也不会保持物理屏幕常亮；实际锁屏行为和后台存活受 ROM 限制。
 
 维护者用 `build/scripts/release-android-codex-runtime.ps1` 单独构建、签名和发布扩展。扩展与主 APK 必须使用相同签名；更新扩展时递增它自己的版本号，经 Cloudreve 匿名下载校验后再更新 `android/app/src/main/assets/android-codex-runtime.json`。主包只包含这份含 SHA-256 的下载清单。
+
+## 产品官网
+
+静态官网位于 `site/`，不替换中继的 Web 工作区。参见[本地预览、部署和下载链接维护](docs/website.md)。
 
 ## 界面预览
 
@@ -70,7 +83,9 @@ adb shell am instrument -w -r -e visualizationCheck true com.codexrm.mobile.imag
 
 <img src="docs/screenshots/agent-settings.png" alt="Windows 连接器设置仪表盘：中继连接与已授权设备" width="900">
 
-**Linux**：除基本设置外，侧栏还有 QQ OneBot 11 和微信机器人管理入口。详情见 [Linux Agent 专有功能](#linux-agent-专有功能)。
+**Windows / Linux**：可在 Agent 设置连接 [QQ 官方机器人](#qq-官方机器人windows--linux)。
+
+**Linux**：此外，侧栏还有 QQ OneBot 11 和微信机器人管理入口。详情见 [Linux Agent 专有功能](#linux-agent-专有功能)。
 
 <img src="docs/screenshots/agent-settings-linux.png" alt="Linux 连接器设置仪表盘：中继连接、已授权设备、微信机器人与 OneBot 11" width="900">
 
@@ -131,9 +146,30 @@ Linux 主机运行 `uname -m`，`x86_64` 对应 `amd64`，`aarch64` 对应 `arm6
 
 在 Windows 系统托盘右键点击 **文件传输助手**，可以直接进入 Agent 设置里的文件传输页；也可从设置左侧进入。这里会列出当前服务器的待发送文件与最近接收记录。取消发送只清除传输缓存，不删除电脑原文件，也不能撤回已完整送达的文件。点击已接收的文件名会打开下载文件夹中的原文件。此页仅可在 Windows Agent 本机打开。电脑和 Android 端均支持新版文件流时，下载使用独立的 P2P 二进制流；与旧版本搭配时仍可按原方式下载。
 
+### 命令行管理 Agent
+
+先启动新版 Agent，再以同一系统用户运行以下命令。使用自定义连接配置时，在子命令后加 `--config PATH`，指定相同的 `connection.json`。
+
+```text
+codexrm-agent config set-endpoint https://relay.example.com
+codexrm-agent config set-settings-password --stdin
+codexrm-agent pair
+codexrm-agent pair --json
+```
+
+`set-endpoint` 保存中继地址并让 Agent 重连，支持 `--enrollment-key-stdin`；`set-settings-password` 从标准输入读取新密码并立即生效，不会开启 LAN 监听；`pair` 使用正在运行的 Agent 生成配对码、链接和终端二维码，`--json` 供脚本使用。Windows 托盘版请在 PowerShell 中接 `| Out-Host` 或 `| ConvertFrom-Json` 来等待命令结果。完整示例见 [Agent 仓库文档](https://github.com/CyL-Cly/CodexRM-Agent)。
+
+## QQ 官方机器人（Windows / Linux）
+
+1. 打开 Agent 设置 → **QQ 机器人 → QQ 官方机器人**，点击 **生成绑定二维码**。
+2. 用手机 QQ 扫码，在腾讯官方页面创建新机器人或选择已有机器人，再确认绑定。也可以先在 [QQ 开放平台](https://q.qq.com/) 创建。
+3. Agent 显示 **已连接** 后，在手机 QQ 中私聊机器人，发 `/help` 查看命令；直接发文字即可开启 Codex 对话。
+
+目前仅允许扫码账号进行文字私聊，使用 Codex 仅文本模式，不开放工作区工具。机器人凭据仅保存在该 Agent 上；解除本机绑定不删除腾讯平台上的机器人。此功能不需要 NapCat 或 OneBot，不替换 Linux 原有 OneBot 11 集成。
+
 ## Linux Agent 专有功能
 
-以下是 **Linux 电脑端 Agent** 的功能，不是 Android 端功能，也不是手机配对的前提。Windows 和 Linux Agent 都支持用 Android 操作本机 Codex；Windows Agent 不提供下列两种机器人集成。
+以下是 **Linux 电脑端 Agent** 的功能，不是 Android 端功能，也不是手机配对的前提。Windows 和 Linux Agent 都支持用 Android 操作本机 Codex；下列 OneBot 11 和微信集成仅 Linux 提供。
 
 | 功能 | 适用范围 |
 | --- | --- |
@@ -224,7 +260,7 @@ Agent 从供应商的 `/models` 接口获取模型。可以手动添加模型，
 | 仓库 | 职责 |
 | --- | --- |
 | **CodexRM（本仓库）** | Android App、本机运行时扩展、Android Go/JNI 桥接、集成打包；**唯一的 GitHub Releases 仓库** |
-| [CodexRM-Agent](https://github.com/CyL-Cly/CodexRM-Agent) | Windows/Linux Agent、本机设置、安装、Linux 机器人及 Agent/Server 互操作测试 |
+| [CodexRM-Agent](https://github.com/CyL-Cly/CodexRM-Agent) | Windows/Linux Agent、本机设置、安装、QQ / 微信机器人及 Agent/Server 互操作测试 |
 | [CodexRM-Server](https://github.com/CyL-Cly/CodexRM-Server) | Relay Server、Web/PWA、Server 更新器、STUN、部署文件和共用 Go 协议/传输库 |
 
 旧提交、GitHub Releases 和下载地址都保留。两个组件仓库只跑测试，不发布 Release；Android APK 仍走已有的更新源，不上传到 GitHub Releases。
@@ -373,7 +409,7 @@ CODEXRM_SERVER_UPDATE_TZ=Asia/Singapore
 - 官方安装包使用构建时配置的更新源。管理员可在 `/etc/codexrm/server-update.env` 设置 `CODEXRM_SERVER_UPDATE_URL` 覆盖它，或设为空值停用。未配置任何来源时，定时器不访问网络。清单和下载都要求 HTTPS，安装前核对大小与 SHA-256。只信任管理员控制的更新源；不要把 Server 清单交给中继账户或其他非发布人员写入。
 - 更新会一起替换 Server 程序和 Web 前端并重启中继，现有 WebSocket 会短暂断开。新版本启动失败或健康接口版本不匹配时，会尝试恢复旧程序和页面。更新器不替换 `server.env`、`data/` 或 systemd 中继配置；升级前仍建议备份。查看更新日志：`sudo journalctl -u codexrm-server-update.service -n 50 --no-pager`。
 
-**构建时配置默认更新源**：正式打包前设置 `CODEXRM_RELEASE_UPDATE_BASE`，值为 HTTPS 站点 origin，不带路径、查询参数或凭据。GitHub Actions 从同名 Secret 获取该地址，不把它写入源码。包内的地址可以被下载者提取，不要在 URL 中放入凭据。
+**构建时配置默认更新源**：Windows/Linux Agent 和 Android APK 必须注入更新源。本机可在不提交的 `build/publish.config.json` 中配置 `rm.server`；桌面端普通编译也支持 `CODEXRM_RELEASE_UPDATE_BASE`（优先于本地配置），Android 直接运行 Gradle 打包时须设置该变量。正式发布脚本以本次发布配置的 `rm.server` 为准。GitHub Actions（包括仅构建安装包）从同名 Secret 读取地址。地址须为 HTTPS origin，不带路径、查询参数或凭据；不写入源码，但可从生成的安装包中提取。Server 更新器也支持通过该变量注入默认更新源。
 
 **发布 Server 更新（Windows 构建机）**：首次用 `build\release-server.cmd nopause` 构建。后续发布前在 Server 仓库修改 `release/server.go` 的 `ServerVersionName` 并递增 `ServerVersionCode`，推送后更新主仓库的 Server 依赖。不要重复使用已发布的版本号。输出在 `build/dist/`，其中 `.tar.gz` 是手动安装包，`.zip` 是自动更新包，`server-update.json` 是清单。使用 `build\release-server.cmd nopause -Publish` 构建并通过现有的 Cloudreve/RM 配置发布，失败可用 `-PublishOnly` 重试原包。首发前须先手动安装支持该接口的 Server。发布更新清单不会立即重启中继。
 

@@ -18,8 +18,10 @@ internal class SidebarSwipeLayout(
     private val startSidebarDrag: () -> Float,
     private val moveSidebar: (Float) -> Unit,
     private val finishSidebarDrag: (Boolean) -> Unit,
+    private val canOpenQuota: () -> Boolean = { false },
+    private val openQuota: (Float, Float) -> Unit = { _, _ -> },
 ) : FrameLayout(context) {
-    private enum class Swipe { IDLE, TRACKING, DRAGGING, PANNING, CONSUMING }
+    private enum class Swipe { IDLE, TRACKING, DRAGGING, QUOTA, PANNING, CONSUMING }
 
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private val openDistance = max(Ui.dp(context, 64), touchSlop * 4)
@@ -34,7 +36,7 @@ internal class SidebarSwipeLayout(
     fun stopSidebarSwipe() {
         when (swipe) {
             Swipe.TRACKING -> swipe = Swipe.IDLE
-            Swipe.DRAGGING -> swipe = Swipe.CONSUMING
+            Swipe.DRAGGING, Swipe.QUOTA -> swipe = Swipe.CONSUMING
             else -> Unit
         }
     }
@@ -49,7 +51,7 @@ internal class SidebarSwipeLayout(
             val blocker = swipeBlocker(this, startX, startY)
             overflow = blocker?.span
             overflowView = if (overflow != null) blocker?.view as? MathTextView else null
-            swipe = if (canOpenSidebar() && blocker == null) Swipe.TRACKING else Swipe.IDLE
+            swipe = if ((canOpenSidebar() || canOpenQuota()) && blocker == null) Swipe.TRACKING else Swipe.IDLE
         }
 
         val dx = event.x - startX
@@ -74,11 +76,16 @@ internal class SidebarSwipeLayout(
             when (action) {
                 MotionEvent.ACTION_POINTER_DOWN -> swipe = Swipe.IDLE
                 MotionEvent.ACTION_MOVE -> {
-                    if (event.pointerCount != 1 || !canOpenSidebar() ||
+                    if (event.pointerCount != 1 ||
                         event.eventTime - event.downTime >= ViewConfiguration.getLongPressTimeout() ||
-                        dx < -touchSlop || (dy > touchSlop && dy >= abs(dx))) {
+                        (dy > touchSlop && dy >= abs(dx))) {
                         swipe = Swipe.IDLE
-                    } else if (dx > touchSlop && dx >= dy * 1.5f) {
+                    } else if (dx < -touchSlop && -dx >= dy * 1.5f) {
+                        if (canOpenQuota()) {
+                            cancelChildTouch(event)
+                            swipe = Swipe.QUOTA
+                        } else swipe = Swipe.IDLE
+                    } else if (dx > touchSlop && dx >= dy * 1.5f && canOpenSidebar()) {
                         // Cancel the original target so the drag cannot also click a link or button.
                         cancelChildTouch(event)
                         startTranslationX = startSidebarDrag()
@@ -119,6 +126,17 @@ internal class SidebarSwipeLayout(
                         swipe = if (action == MotionEvent.ACTION_CANCEL) Swipe.IDLE else Swipe.CONSUMING
                         finishSidebarDrag(false)
                     }
+                }
+                return true
+            }
+            Swipe.QUOTA -> {
+                when (action) {
+                    MotionEvent.ACTION_UP -> {
+                        swipe = Swipe.IDLE
+                        if (canOpenQuota() && -dx >= openDistance && -dx >= dy * 1.5f) openQuota(startX, startY)
+                    }
+                    MotionEvent.ACTION_CANCEL -> swipe = Swipe.IDLE
+                    MotionEvent.ACTION_POINTER_DOWN -> swipe = Swipe.CONSUMING
                 }
                 return true
             }

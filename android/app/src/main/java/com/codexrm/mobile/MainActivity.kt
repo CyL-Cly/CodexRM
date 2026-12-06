@@ -16,6 +16,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.drawable.ColorDrawable
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -26,8 +27,6 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.Settings
-import android.text.Editable
-import android.text.TextWatcher
 import android.text.method.ScrollingMovementMethod
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -37,6 +36,7 @@ import android.view.KeyboardShortcutInfo
 import android.view.Menu
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.Window
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
@@ -60,6 +60,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.widget.doAfterTextChanged
+import androidx.core.widget.doOnTextChanged
 import okhttp3.Call
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.SmallTitle
@@ -104,8 +106,7 @@ internal class MainActivity : ComponentActivity() {
     private var cancelPairVerification: (() -> Unit)? = null
     private var pairOperation = 0
     private var outboxOwnerAgentId = ""
-    private data class DeferredOpen(val agentId: String, val threadId: String, val silent: Boolean, val archived: Boolean)
-    private var pendingOpenThread: DeferredOpen? = null
+    private var pendingOpenThread: DeferredThreadOpen? = null
     private val processPendingOpen = Runnable { drainPendingOpen() }
     private val pendingShares = ArrayDeque<Intent>()
     private var bootstrapListVersion = 0
@@ -138,12 +139,23 @@ internal class MainActivity : ComponentActivity() {
 
     private lateinit var chatBody: View
     private var transferPage: View? = null
+    private var transferSurface: ChatHeaderSurface? = null
     private lateinit var mainRoot: SidebarSwipeLayout
+    private val quotaPrefs by lazy { getSharedPreferences("agy-quota", MODE_PRIVATE) }
+    private var quotaOverlay: AgyQuotaOverlay? = null
+    private var quotaRequest: Any? = null
+    private var quotaError = false
     private lateinit var contentRoot: LinearLayout
+    private lateinit var chatSurface: ChatHeaderSurface
     private lateinit var topbar: LinearLayout
+    private lateinit var topbarIdentity: LinearLayout
+    private lateinit var topbarAvatar: IconView
+    private lateinit var topbarMenu: FrameLayout
     private lateinit var composerZone: LinearLayout
     private var readingMode = false
+    private var mainThemeDark = true
     private lateinit var sidebar: LinearLayout
+    private lateinit var sidebarHeader: ChatHeaderSurface
     private lateinit var sidebarShade: View
     private lateinit var deviceRows: LinearLayout
     private lateinit var deviceListScroll: ScrollView
@@ -159,13 +171,10 @@ internal class MainActivity : ComponentActivity() {
     private var configSheet: PredictiveBackDialog? = null
     private var configModelValue: TextView? = null
     private var configEffortValue: TextView? = null
-    private lateinit var deviceButton: LinearLayout
-    private lateinit var connectionButton: FrameLayout
     private var sidebarConnectionButton: FrameLayout? = null
-    private lateinit var deviceLabel: TextView
-    private lateinit var connectionDot: View
     private lateinit var connectionNotice: TextView
     private lateinit var topbarTitle: TextView
+    private lateinit var topbarStatus: TextView
     private lateinit var messageList: ChatListView
     private lateinit var latestButton: View
     private lateinit var diffButton: TextView
@@ -204,12 +213,16 @@ internal class MainActivity : ComponentActivity() {
     private lateinit var attachmentRows: LinearLayout
     private lateinit var attachmentStatus: TextView
     private lateinit var sendHint: TextView
+    private lateinit var closeCodexDesktopButton: View
+    private var closingCodexDesktop = false
     private lateinit var stopButton: FrameLayout
     private lateinit var workspaceButton: LinearLayout
     private lateinit var workspaceFilesButton: View
     private lateinit var modelButton: TextView
+    private lateinit var modeButton: TextView
     private lateinit var cwdLabel: TextView
-    private lateinit var steerButton: MiuixButtonView
+    private var queueSendLabel: String? = null
+    private var steerFromMenu = false
     private lateinit var bootstrapArea: LinearLayout
     private lateinit var outboxArea: LinearLayout
     private lateinit var queueArea: LinearLayout
@@ -228,12 +241,20 @@ internal class MainActivity : ComponentActivity() {
     private var connectionState = ConnectionState.CONNECTING
     private var loaded = false
     private var bootstrapping = false
+    private var bootstrapAfterSend = false
     private var bootstrapError = ""
     private var approvalRecoveryMessage = ""
     private var loading = false
     private var sending = false
     private var activePendingSendId = ""
     private var outbox = OutboxState()
+    private val sendWaiting = Runnable { drainWaitingMessages() }
+    private data class OutboxTarget(val thread: String, val workspace: String)
+    private val outboxWaitUntil = mutableMapOf<OutboxTarget, Long>()
+    private var backgroundDelivery: PendingSend? = null
+    private var backgroundSent = false
+    private val backgroundTurns = BackgroundTurnStreams()
+    private val flushBackgroundTurns = Runnable { flushBackgroundTranscript() }
     private var running = false
     private var readOnly = false
     private val providerUnavailable get() = currentThread?.optBoolean("codexrmProviderUnavailable") == true
@@ -276,7 +297,7 @@ internal class MainActivity : ComponentActivity() {
     private var generation = 0
     private var openGeneration = 0
     private var sidebarOpen = false
-    private enum class BackTarget { DEVICES, SIDEBAR, TRANSFERS, PAIR }
+    private enum class BackTarget { QUOTA, DEVICES, SIDEBAR, TRANSFERS, PAIR }
 
     private class BackPreview(val draw: (Float) -> Unit, val restore: (committing: Boolean) -> Unit)
 
@@ -284,6 +305,7 @@ internal class MainActivity : ComponentActivity() {
         var progress = 0f
         var invalidated = false
         var completion: ValueAnimator? = null
+        var completingBack = false
     }
 
     private var backGesture: BackGesture? = null
@@ -291,7 +313,7 @@ internal class MainActivity : ComponentActivity() {
     private val backCallback: Any? = SystemBackCompat.createCallback(
         onStarted = ::startBackGesture,
         onProgressed = ::progressBackGesture,
-        onCancelled = { finishBackGesture(commit = false) },
+        onCancelled = ::cancelSystemBack,
         onBack = ::invokeSystemBack,
     )
     private var collapsedPaths = mutableSetOf<String>()
@@ -324,6 +346,15 @@ internal class MainActivity : ComponentActivity() {
     private var snapshotRequestVersion = 0
     private val detachedThreads = DetachedThreadState()
     private val handler = Handler(Looper.getMainLooper())
+    private var phoneBackgroundUntil = 0L
+    private val checkPhoneBackground = object : Runnable {
+        override fun run() {
+            if (started) return
+            if (android.os.SystemClock.elapsedRealtime() < phoneBackgroundUntil && client?.keepLocalPhoneInBackground() == true) {
+                handler.postDelayed(this, 5_000)
+            } else disconnect()
+        }
+    }
     private val elapsedTicker = object : Runnable {
         override fun run() {
             if (running && startedAt > 0) {
@@ -358,7 +389,7 @@ internal class MainActivity : ComponentActivity() {
         }
         attachmentPickerKey = savedInstanceState?.getString("attachmentPickerKey").orEmpty()
         attachmentCameraFile = savedInstanceState?.getString("attachmentCameraFile").orEmpty()
-        Ui.configure(this, store.darkTheme)
+        Ui.configure(this, store.darkThemeMode.isDark(systemDark(resources.configuration)))
         devices = store.load()
         restoreThreadId = savedInstanceState?.getString("threadId").orEmpty()
         device = if (store.selectedId == LocalCodex.AGENT && LocalCodex.supported) localCodexDevice
@@ -387,6 +418,8 @@ internal class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        handler.removeCallbacks(checkPhoneBackground)
+        client?.localPhoneReturnedToForeground()
         TaskMonitor.stop(this)
         started = true
         appearance.start()
@@ -401,6 +434,7 @@ internal class MainActivity : ComponentActivity() {
     }
     override fun onResume() {
         super.onResume()
+        applyTheme(resources.configuration)
         TaskMonitor.stop(this)
         resumed = true
         transfers.resume()
@@ -415,6 +449,7 @@ internal class MainActivity : ComponentActivity() {
         }
         showStartupUpdateIfReady()
         reviewSharedDraft()
+        if (mainVisible) updateControls()
     }
     override fun onPause() {
         resumed = false
@@ -446,7 +481,10 @@ internal class MainActivity : ComponentActivity() {
         saveDraft()
         devicePopup?.dismiss()
         handler.removeCallbacks(snapshotTicker)
-        disconnect()
+        if (!isFinishing && !isChangingConfigurations && client?.keepLocalPhoneInBackground() == true) {
+            phoneBackgroundUntil = android.os.SystemClock.elapsedRealtime() + 30 * 60_000L
+            handler.postDelayed(checkPhoneBackground, 5_000)
+        } else disconnect()
         super.onStop()
     }
     override fun onDestroy() {
@@ -513,7 +551,6 @@ internal class MainActivity : ComponentActivity() {
             sidebarShade.animate().cancel()
             drawSidebar(-sidebar.layoutParams.width.toFloat())
         }
-        Ui.configure(this, store.darkTheme)
         renderPairPage()
     }
 
@@ -647,6 +684,7 @@ internal class MainActivity : ComponentActivity() {
                 val paired = routed.copy(secureKey = key)
                 expiredAgentIds.remove(paired.agentId)
                 val old = devices.firstOrNull { it.agentId == paired.agentId }
+                if (old != null && quotaKey(old) != quotaKey(paired)) quotaPrefs.edit().remove(quotaKey(old)).apply()
                 devices.removeAll { it.agentId == paired.agentId }; devices.add(0, paired)
                 store.save(devices); store.selectedId = paired.agentId; store.lastServer = paired.serverUrl
                 disconnect()
@@ -697,6 +735,7 @@ internal class MainActivity : ComponentActivity() {
         invalidateBackPreview()
         if (reset) { closeTransfers(); disconnect() }
         if (!mainBuilt) buildMain()
+        else if (mainThemeDark != Ui.dark) rebuildMainForTheme()
         mainVisible = true
         pairPage = null
         setContentView(mainRoot)
@@ -716,20 +755,25 @@ internal class MainActivity : ComponentActivity() {
         if (started) connect()
     }
 
-    private fun buildMain() {
+    private fun buildMain() = buildMain(null)
+
+    private fun buildMain(existingAdapter: MessageAdapter?) {
+        closeQuota()
         mainBuilt = true
+        mainThemeDark = Ui.dark
         sidebarOpen = false
         devicesExpanded = false
         devicePopup?.dismiss()
-        adapter = MessageAdapter(this, imageLoader, { file, done ->
+        adapter = existingAdapter ?: MessageAdapter(this, imageLoader, { file, done ->
             workspaceFiles.size(RemoteFile(currentCwd, currentThreadId, file.path), done)
         }, ::openMessageFile, { file ->
             workspaceFiles.isDownloaded(RemoteFile(currentCwd, currentThreadId, file.path))
-        }, ::showAsyncQuestions, ::asyncQuestionStatus, { message -> replySpeech.toggle(message.id, message.body) }, ::loadVisualization)
+        }, ::showAsyncQuestions, ::asyncQuestionStatus, { message -> replySpeech.toggle(message.id, message.presentation().text) },
+            ::loadVisualization, ::acceptReplyButton, ::showPendingSend)
         updateDirectFiles()
         mainRoot = SidebarSwipeLayout(
             this,
-            canOpenSidebar = { mainVisible && !sidebarOpen && !readingMode },
+            canOpenSidebar = { mainVisible && quotaOverlay == null && !sidebarOpen && !readingMode && transferPage == null },
             startSidebarDrag = {
                 sidebar.animate().cancel()
                 sidebarShade.animate().cancel()
@@ -737,13 +781,16 @@ internal class MainActivity : ComponentActivity() {
             },
             moveSidebar = ::drawSidebar,
             finishSidebarDrag = { open -> if (open) openSidebar() else closeSidebar() },
+            canOpenQuota = { mainVisible && !sidebarOpen && quotaOverlay == null && transferPage == null && device?.let(::isAgyDevice) == true },
+            openQuota = ::showQuota,
         ).apply {
             setBackgroundColor(Ui.BACKGROUND)
         }
         Ui.applyWindowInsets(mainRoot)
         contentRoot = Ui.column(this)
-        mainRoot.addView(contentRoot, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        buildTopbar()
+        chatSurface = ChatHeaderSurface(this, contentRoot)
+        mainRoot.addView(chatSurface, FrameLayout.LayoutParams(-1, -1))
+        chatSurface.addHeader(buildTopbar())
         val body = Ui.column(this)
         chatBody = body
         contentRoot.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -785,7 +832,9 @@ internal class MainActivity : ComponentActivity() {
             adapter = this@MainActivity.adapter
             setPadding(Ui.dp(context, Ui.CHAT_LIST_GUTTER), Ui.dp(context, 8), Ui.dp(context, Ui.CHAT_LIST_GUTTER), 0)
             setOnItemLongClickListener { _, _, position, _ ->
-                showMessageActions(this@MainActivity.adapter.getItem(position))
+                val message = this@MainActivity.adapter.getItem(position)
+                if (outbox.get(message.id) != null) showPendingSend(message.id)
+                else showMessageActions(message)
                 true
             }
         }
@@ -815,6 +864,7 @@ internal class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        applyTheme(newConfig)
         if (mainBuilt) applyReadingMode(newConfig)
     }
 
@@ -824,7 +874,7 @@ internal class MainActivity : ComponentActivity() {
         val enabled = compactLandscape
         val changed = enabled != readingMode
         readingMode = enabled
-        topbar.visibility = if (enabled && transferPage == null) View.GONE else View.VISIBLE
+        updateTopbarLayout()
         composerZone.visibility = if (enabled) View.GONE else View.VISIBLE
         if (changed && enabled) {
             composer.clearFocus()
@@ -833,53 +883,99 @@ internal class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun buildTopbar() {
-        val compact = resources.configuration.screenWidthDp < 400
-        val actionSize = if (compact) 38 else 48
-        fun iconWidth() = LinearLayout.LayoutParams(Ui.dp(this, actionSize), Ui.dp(this, 48))
-        topbar = Ui.column(this, false).apply {
+    private fun buildTopbar(forTransfers: Boolean = false): LinearLayout {
+        val pill = Ui.dp(this, ChatHeaderSurface.PILL_DP)
+        val gap = Ui.dp(this, 6)
+        val bar = Ui.column(this, false).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(Ui.dp(context, 8), 0, Ui.dp(context, 8), 0)
+            val inset = Ui.dp(context, 8)
+            setPaddingRelative(inset, 0, inset, 0)
+            // Prevent a tap in the gaps from activating a message under the header.
+            setOnTouchListener { _, _ -> true }
         }
-        topbar.addView(ReferenceUi.circle(this, "menu-minimal", "打开侧栏", 44) { toggleSidebar() }, LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 44)))
-        topbarTitle = Ui.text(this, "CodexRM", 15f, bold = true).apply {
-            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        val navigation = Ui.iconButton(this,
+            if (forTransfers) "back" else "menu-minimal",
+            if (forTransfers) "返回聊天" else "打开侧栏",
+        ) {
+            if (forTransfers) closeTransfers() else toggleSidebar()
+        }.apply {
+            background = ChatHeaderSurface.pillBackground(context)
+            (getChildAt(0) as IconView).setColor(Ui.TEXT)
+        }
+        bar.addView(navigation, LinearLayout.LayoutParams(pill, pill))
+        val title = Ui.text(this, if (forTransfers) "文件传输助手" else "CodexRM", 16f, bold = true).apply {
             isSingleLine = true
+            includeFontPadding = false
             ellipsize = android.text.TextUtils.TruncateAt.END
-            setPaddingRelative(Ui.dp(context, 4), 0, Ui.dp(context, 4), 0)
-            background = Ui.ripple(Color.TRANSPARENT, Ui.dp(context, 8).toFloat())
-            setOnClickListener { renameCurrentThread() }
         }
-        topbar.addView(topbarTitle, LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1f))
-        connectionButton = Ui.iconButton(this, "relay", "RM 中继", 36) { showConnectionDetails() }.apply {
-            visibility = View.GONE
-            layoutParams = iconWidth()
+        val status = Ui.text(this, "", 12f, Ui.MUTED).apply {
+            if (forTransfers) visibility = View.GONE
+            isSingleLine = true
+            includeFontPadding = false
+            ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        topbar.addView(connectionButton)
-        deviceButton = Ui.column(this, false).apply {
+        val avatar = IconView(this, if (forTransfers) "transfer" else "terminal", if (Ui.dark) 0xffbadcff.toInt() else 0xff254d72.toInt()).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val identity = Ui.column(this, false).apply {
             gravity = Gravity.CENTER_VERTICAL
-            background = Ui.ripple(Color.TRANSPARENT, Ui.dp(context, 20).toFloat(), Ui.BORDER)
-            setPadding(Ui.dp(context, 10), 0, Ui.dp(context, 8), 0)
-            setOnClickListener { showDevices(this) }
+            val avatarPad = Ui.dp(context, 7)
+            setPaddingRelative(avatarPad, 0, Ui.dp(context, 12), 0)
+            background = ChatHeaderSurface.pillBackground(context)
+            if (!forTransfers) setOnClickListener { renameCurrentThread() }
+            addView(FrameLayout(context).apply {
+                addView(avatar, FrameLayout.LayoutParams(Ui.dp(context, 19), Ui.dp(context, 19), Gravity.CENTER))
+                background = Ui.rounded(if (Ui.dark) 0xff304d68.toInt() else 0xffdcebf9.toInt(), Ui.dp(context, 17).toFloat())
+            }, LinearLayout.LayoutParams(Ui.dp(context, 34), Ui.dp(context, 34)))
+            addView(Ui.column(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(title, LinearLayout.LayoutParams(-1, -2))
+                addView(status, LinearLayout.LayoutParams(-1, -2))
+            }, LinearLayout.LayoutParams(0, -1, 1f).apply { marginStart = Ui.dp(context, 8) })
         }
-        connectionDot = Ui.dot(this, Ui.DIM)
-        deviceButton.addView(connectionDot, LinearLayout.LayoutParams(Ui.dp(this, 6), Ui.dp(this, 6)))
-        deviceLabel = Ui.text(this, "连接设备", 12f, Ui.MUTED).apply {
-            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(Ui.dp(context, 7), 0, Ui.dp(context, 5), 0)
+        bar.addView(identity, LinearLayout.LayoutParams(0, pill, 1f).apply { marginStart = gap; marginEnd = gap })
+        val menu = Ui.iconButton(this, "more-vertical", "顶栏更多操作", onClick = ::showTopbarMenu).apply {
+            background = ChatHeaderSurface.pillBackground(context)
+            (getChildAt(0) as IconView).setColor(Ui.TEXT)
         }
-        deviceButton.addView(deviceLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        deviceButton.addView(IconView(this, "chevron", Ui.MUTED), LinearLayout.LayoutParams(Ui.dp(this, 12), Ui.dp(this, 12)))
-        topbar.addView(deviceButton, LinearLayout.LayoutParams(Ui.dp(this, if (compact) 84 else 132), Ui.dp(this, 48)).apply { leftMargin = Ui.dp(this@MainActivity, 4) })
-        topbar.addView(Ui.iconButton(this, "transfer", "文件传输助手", 40) { openTransfers() }, iconWidth())
-        topbar.addView(Ui.iconButton(this, "chat-plus", "新会话", 42) { newChat(showKeyboard = true) }.apply {
-            (getChildAt(0) as IconView).apply {
-                setColor(Ui.TEXT)
-                val iconSize = Ui.dp(context, 24)
-                layoutParams = FrameLayout.LayoutParams(iconSize, iconSize, Gravity.CENTER)
+        bar.addView(menu, LinearLayout.LayoutParams(pill, pill))
+        if (!forTransfers) {
+            topbar = bar
+            topbarIdentity = identity
+            topbarAvatar = avatar
+            topbarTitle = title
+            topbarStatus = status
+            topbarMenu = menu
+        }
+        return bar
+    }
+
+    private fun showTopbarMenu(anchor: View) {
+        ChatCommandPopup.show(anchor, buildList {
+            add(ChatCommand("chat-plus", "新会话", "开始一段独立的对话") { newChat(showKeyboard = true) })
+            if (transferPage == null) {
+                add(ChatCommand("transfer", "文件传输助手", "与当前设备互传文件") { openTransfers() })
             }
-        }, iconWidth())
-        contentRoot.addView(topbar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 60)))
+            add(ChatCommand("monitor", "选择设备", device?.serverName?.ifBlank { "切换已配对设备" } ?: "切换已配对设备") {
+                showDevices(anchor)
+            })
+            add(ChatCommand("info", "连接状态", "查看当前设备的连接详情") {
+                if (activeConnectionStatus() == null) showConnectionActions() else showConnectionDetails()
+            })
+        }, below = true)
+    }
+
+    private fun updateTopbarLayout() {
+        val visible = !readingMode
+        topbar.visibility = if (visible) View.VISIBLE else View.GONE
+        val headerHeight = if (visible) Ui.dp(this, ChatHeaderSurface.HEIGHT_DP) else 0
+        val hasDiffBanner = diffButton.visibility == View.VISIBLE
+        chatBody.setPadding(0, if (hasDiffBanner) headerHeight else 0, 0, 0)
+        welcome.setPadding(0, if (hasDiffBanner) 0 else headerHeight, 0, 0)
+        val listTop = Ui.dp(this, 8) + if (hasDiffBanner) 0 else headerHeight
+        if (messageList.paddingTop != listTop) {
+            messageList.setPadding(messageList.paddingLeft, listTop, messageList.paddingRight, messageList.paddingBottom)
+        }
     }
 
     private fun buildComposer(body: LinearLayout) {
@@ -926,8 +1022,8 @@ internal class MainActivity : ComponentActivity() {
         }
         zone.addView(activityRow, matchWidth())
         val composerCard = Ui.column(this).apply {
-            setPadding(Ui.dp(context, 9), Ui.dp(context, 12), Ui.dp(context, 9), Ui.dp(context, 8))
-            background = Ui.rounded(ReferenceUi.card, Ui.dp(context, 26).toFloat(), ReferenceUi.border)
+            setPadding(Ui.dp(context, 5), Ui.dp(context, 4), Ui.dp(context, 5), Ui.dp(context, 4))
+            background = Ui.rounded(TelegramChatStyle.composer, Ui.dp(context, 26).toFloat(), Ui.BORDER)
         }
         attachmentStatus = Ui.text(this, "", 12f, Ui.MUTED).apply {
             visibility = View.GONE
@@ -941,7 +1037,7 @@ internal class MainActivity : ComponentActivity() {
             addView(attachmentRows)
         }
         composerCard.addView(attachmentScroll, matchWidth(bottom = 4))
-        composer = Ui.input(this, "给 Codex 发消息…", multiLine = true).apply {
+        composer = Ui.input(this, "输入消息", multiLine = true).apply {
             setHintTextColor(Ui.MUTED); minHeight = Ui.dp(context, 46); maxHeight = Ui.dp(context, 200)
             background = null; textSize = 16f; setPadding(Ui.dp(context, 10), Ui.dp(context, 7), Ui.dp(context, 10), Ui.dp(context, 4))
             filters = arrayOf(android.text.InputFilter.LengthFilter(200000))
@@ -963,21 +1059,39 @@ internal class MainActivity : ComponentActivity() {
             }
             parts.second
         }
-        composer.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) {
-                if (!applyingComposerText) composerEditVersion++
-                updateSendState()
-            }
-        })
-        composerCard.addView(composer, matchWidth())
-        val toolbar = Ui.column(this, false).apply { gravity = Gravity.CENTER_VERTICAL }
-        attachButton = Ui.iconButton(this, "plus", "添加文件或图片") { showAttachmentSheet() }.apply {
-            background = Ui.ripple(Color.TRANSPARENT, Ui.dp(context, 24).toFloat(), Ui.BORDER)
-            (getChildAt(0) as IconView).setColor(Ui.TEXT)
+        composer.doAfterTextChanged {
+            if (!applyingComposerText) composerEditVersion++
+            updateSendState()
         }
-        toolbar.addView(attachButton)
+        composer.setOnKeyListener { _, key, event ->
+            if (key != KeyEvent.KEYCODE_ENTER || event.isShiftPressed) return@setOnKeyListener false
+            val command = PlanCommand.parse(composer.text.toString()) ?: return@setOnKeyListener false
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+                (sendButton.isEnabled || command.prompt.isEmpty() && modeButton.isEnabled)) sendMessage(false)
+            true
+        }
+        val primary = Ui.column(this, false).apply { gravity = Gravity.BOTTOM }
+        val menu = Ui.text(this, "☰ 菜单", 13f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            contentDescription = "菜单"
+            minimumHeight = Ui.dp(context, 48)
+            setPaddingRelative(Ui.dp(context, 12), 0, Ui.dp(context, 12), 0)
+            isFocusable = true
+            background = Ui.ripple(TelegramChatStyle.accent, Ui.dp(context, 24).toFloat())
+            setOnClickListener { showChatMenu(this) }
+        }
+        primary.addView(menu, LinearLayout.LayoutParams(-2, -2))
+        primary.addView(composer, LinearLayout.LayoutParams(0, -2, 1f))
+        attachButton = Ui.iconButton(this, "paperclip", "添加文件或图片") { showAttachmentSheet() }
+        primary.addView(attachButton, LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)))
+        sendButton = circleButton("send", "发送消息") { sendMessage(false) }
+        stopButton = circleButton("stop", "停止任务") { stopTurn() }.apply { visibility = View.GONE }
+        val sendSlot = FrameLayout(this).apply {
+            addView(sendButton, FrameLayout.LayoutParams(-1, -1))
+            addView(stopButton, FrameLayout.LayoutParams(-1, -1))
+        }
+        primary.addView(sendSlot, LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)))
+        val toolbar = Ui.column(this, false).apply { gravity = Gravity.CENTER_VERTICAL }
         modelButton = Ui.text(this, InteractionCopy.composerModelLabel(null), 16f).apply {
             isSingleLine = true
             gravity = Gravity.CENTER_VERTICAL or Gravity.END
@@ -987,28 +1101,33 @@ internal class MainActivity : ComponentActivity() {
             background = Ui.ripple(Color.TRANSPARENT, Ui.dp(context, 23).toFloat())
             setOnClickListener { showConfiguration() }
         }
-        // Only the model slot flexes; the action buttons are measured first.
+        modeButton = Ui.text(this, "计划模式 ×", 13f, TelegramChatStyle.accent, true).apply {
+            visibility = View.GONE
+            contentDescription = "退出计划模式"
+            gravity = Gravity.CENTER
+            setPaddingRelative(Ui.dp(context, 12), 0, Ui.dp(context, 12), 0)
+            background = Ui.ripple(TelegramChatStyle.composer, Ui.dp(context, 16).toFloat())
+            isFocusable = true
+            setOnClickListener {
+                val slash = PlanCommand.isMenuPrefix(composer.text.toString())
+                if (setComposerMode(ComposerMode.DEFAULT) && slash) {
+                    setComposerText("")
+                    saveDraft()
+                }
+            }
+        }
+        toolbar.addView(modeButton, LinearLayout.LayoutParams(-2, Ui.dp(this, 48)))
+        // The model slot flexes around the active-mode chip and resume action.
         val modelSlot = FrameLayout(this).apply {
             addView(modelButton, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END,
             ))
         }
         toolbar.addView(modelSlot, LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1f))
-        steerButton = MiuixButtonView(this, "立即发送", compact = true).apply {
-            visibility = View.GONE
-            tooltipText = "将消息交给当前任务，不排队"
-            setOnClickListener { sendMessage(steer = true) }
-        }
-        toolbar.addView(steerButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 48)).apply {
-            marginStart = Ui.dp(this@MainActivity, 4)
-        })
-        stopButton = circleButton("stop", "停止任务") { stopTurn() }.apply { visibility = View.GONE }
-        toolbar.addView(stopButton, LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)).apply { leftMargin = Ui.dp(this@MainActivity, 4) })
-        sendButton = circleButton("arrow", "发送消息") { sendMessage(false) }
-        toolbar.addView(sendButton, LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)).apply { marginStart = Ui.dp(this@MainActivity, 4) })
         continueButton = circleButton("play", "继续中断的任务") { continueTurn() }.apply { visibility = View.GONE }
         toolbar.addView(continueButton, LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)).apply { marginStart = Ui.dp(this@MainActivity, 4) })
-        composerCard.addView(toolbar, matchWidth())
+        zone.addView(toolbar, matchWidth())
+        composerCard.addView(primary, matchWidth())
         sendHint = Ui.text(this, "", 12f, Ui.MUTED).apply {
             visibility = View.GONE
             maxLines = 2
@@ -1016,6 +1135,10 @@ internal class MainActivity : ComponentActivity() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         composerCard.addView(sendHint, matchWidth())
+        closeCodexDesktopButton = Ui.button(this, "关闭桌面 Codex") { confirmCodexDesktopClose() }.apply {
+            visibility = View.GONE
+        }
+        composerCard.addView(closeCodexDesktopButton, matchWidth(top = 4))
         zone.addView(composerCard, matchWidth())
         val meta = Ui.column(this, false).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(Ui.dp(context, 4), Ui.dp(context, 2), Ui.dp(context, 4), 0) }
         cwdLabel = Ui.text(this, "点击设置工作目录", 12f, Ui.MUTED).apply {
@@ -1048,14 +1171,135 @@ internal class MainActivity : ComponentActivity() {
 
     private fun circleButton(icon: String, description: String, click: () -> Unit): FrameLayout = FrameLayout(this).apply {
         contentDescription = description; isClickable = true; isFocusable = true
-        background = Ui.ripple(if (icon == "arrow") ReferenceUi.blue else Ui.TEXT, Ui.dp(context, 24).toFloat())
-        addView(IconView(context, icon, if (icon == "arrow") Color.WHITE else Ui.BACKGROUND), FrameLayout.LayoutParams(Ui.dp(context, 20), Ui.dp(context, 20), Gravity.CENTER))
+        background = Ui.ripple(if (icon == "send") TelegramChatStyle.accent else Ui.TEXT, Ui.dp(context, 24).toFloat())
+        addView(IconView(context, icon, if (icon == "send") Color.WHITE else Ui.BACKGROUND), FrameLayout.LayoutParams(Ui.dp(context, 20), Ui.dp(context, 20), Gravity.CENTER))
         setOnClickListener { click() }
+    }
+
+    private fun showChatMenu(anchor: View) {
+        val commands = mutableListOf<ChatCommand>()
+        queueSendLabel?.let { label ->
+            commands += ChatCommand("send", label, "将输入内容加入待发队列") { sendMessage(steer = false) }
+        }
+        if (steerFromMenu) commands += ChatCommand("send", "立即发送", "将消息交给当前任务，不排队") { sendMessage(steer = true) }
+        val sendActions = commands.size
+        commands += listOf(
+            ChatCommand("chat-plus", "新会话", "开始一段独立的对话") { newChat(showKeyboard = true) },
+            ChatCommand("terminal", "代码审查", "把代码审查请求填入输入框") {
+                insertSuggestedPrompt("请审查当前未提交的改动，按严重程度列出问题、证据和修复建议；暂不修改文件。")
+            },
+            ChatCommand("terminal", if (composerMode() == ComposerMode.PLAN) "退出计划模式" else "计划模式 · /plan",
+                "切换 Codex 模式，不改动草稿、不发送消息") {
+                setComposerMode((composerMode() ?: ComposerMode.DEFAULT).toggle())
+            },
+            ChatCommand("folder", "电脑文件", "打开当前工作区的文件") {
+                if (!openWorkspaceFiles(currentCwd, currentThreadId)) toast("当前离线或设备不支持文件管理")
+            },
+            ChatCommand("info", "连接状态", "查看设备与连接详情") { showConnectionDetails() },
+            ChatCommand("menu", "回复按钮", "让 Codex 在回复下方给出可点击选项") { insertSuggestedPrompt(ReplyButtons.instructions) },
+            ChatCommand("settings", "应用设置", "主题、模型和其他设置") { showAppSettings() },
+        )
+        val pending = outbox.values().filter { it.stage != PendingSendStage.WAITING }
+        if (pending.isNotEmpty()) commands.add(sendActions + 1, ChatCommand("info", "待发消息", "查看或取消 ${pending.size} 条待处理消息") {
+            styledDialog(MiuixDialog.Builder(this).setTitle("待发消息")
+                .setItems(pending.map {
+                    val target = threads.firstOrNull { thread -> thread.id == it.threadId }?.title
+                        ?: it.cwd.takeIf(String::isNotBlank)?.let(::folderName) ?: "新会话"
+                    "${pendingLabel(it.stage)} · $target\n${it.submittedText.trim().take(65)}"
+                }.toTypedArray()) { _, i ->
+                    showPendingSend(pending[i].id)
+                })
+        })
+        ChatCommandPopup.show(anchor, commands)
+    }
+
+    private fun composerMode(): ComposerMode? = store.composerMode(composerBinding, pathKey(composerBinding.cwd))
+        ?: ComposerMode.fromWire(currentThread?.string("codexrmCollaborationMode").orEmpty())
+
+    private fun setComposerMode(value: ComposerMode): Boolean {
+        if (!composer.isEnabled || loading || sending) { toast("当前无法切换模式，请稍后重试"); return false }
+        store.saveComposerMode(composerBinding, pathKey(composerBinding.cwd), value)
+        updateSendState()
+        return true
+    }
+
+    private fun insertSuggestedPrompt(prompt: String) {
+        if (!composer.isEnabled) { toast("此会话当前不能输入，请先新建会话"); return }
+        val before = composer.text.toString()
+        val binding = composerBinding
+        fun fill(text: String) {
+            if (binding != composerBinding || composer.text.toString() != before) return
+            if (text.length > 200_000) { toast("输入内容过长"); return }
+            composer.setText(text)
+            composer.setSelection(composer.text.length)
+            saveDraft()
+            val input = composer
+            if (input.requestFocus()) input.post {
+                if (input === composer && binding == composerBinding && input.isFocused) {
+                    WindowCompat.getInsetsController(window, input).show(WindowInsetsCompat.Type.ime())
+                }
+            }
+        }
+        if (before.isBlank()) fill(prompt)
+        else if (before != prompt) styledDialog(MiuixDialog.Builder(this).setTitle("添加到消息草稿？")
+            .setMessage(prompt.take(1500))
+            .setPositiveButton("追加到草稿") { _, _ -> fill("$before\n\n$prompt") }
+            .setNegativeButton("取消", null))
+    }
+
+    private fun acceptReplyButton(button: ReplyButton) {
+        if (button.prompt.isNotEmpty()) { insertSuggestedPrompt(button.prompt); return }
+        styledDialog(MiuixDialog.Builder(this).setTitle("打开外部链接？").setMessage(button.url)
+            .setPositiveButton("在浏览器打开") { _, _ ->
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(button.url)).addCategory(Intent.CATEGORY_BROWSABLE)
+                if (runCatching { startActivity(intent) }.isFailure) toast("无法打开链接")
+            }.setNegativeButton("取消", null))
+    }
+
+    private fun sidebarPill(radiusDp: Int = ChatHeaderSurface.PILL_DP / 2, selected: Boolean = false) =
+        ChatHeaderSurface.pillBackground(this, radiusDp = radiusDp, blurred = false, selected = selected)
+
+    private fun sidebarPillButton(icon: String, label: String, blurred: Boolean = false, click: (View) -> Unit) =
+        Ui.iconButton(this, icon, label, onClick = click).apply {
+            background = ChatHeaderSurface.pillBackground(context, blurred = blurred)
+            (getChildAt(0) as IconView).setColor(Ui.TEXT)
+        }
+
+    private fun buildSidebarHeader(): ChatHeaderSurface {
+        val size = Ui.dp(this, ChatHeaderSurface.PILL_DP)
+        val gap = Ui.dp(this, 6)
+        val header = Ui.column(this, false).apply {
+            isBaselineAligned = false
+            gravity = Gravity.CENTER_VERTICAL
+            addView(sidebarPillButton("menu-minimal", "关闭侧栏", blurred = true) { closeSidebar() }, LinearLayout.LayoutParams(size, size))
+            val search = Ui.column(context, false).apply {
+                gravity = Gravity.CENTER
+                setPaddingRelative(Ui.dp(context, 8), 0, Ui.dp(context, 8), 0)
+                background = ChatHeaderSurface.pillBackground(context)
+                contentDescription = "搜索对话"
+                isFocusable = true
+                setOnClickListener { openSearchEntry() }
+                addView(IconView(context, "search", Ui.TEXT).apply {
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, LinearLayout.LayoutParams(Ui.dp(context, 18), Ui.dp(context, 18)))
+                addView(Ui.text(context, "搜索对话", 14f, bold = true).apply {
+                    isSingleLine = true
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = gap })
+            }
+            addView(search, LinearLayout.LayoutParams(0, size, 1f).apply { marginStart = gap })
+            addView(sidebarPillButton("transfer", "文件传输助手", blurred = true) { openTransfers() },
+                LinearLayout.LayoutParams(size, size).apply { marginStart = gap })
+            addView(sidebarPillButton("chat-plus", "新建会话", blurred = true) { newChat(showKeyboard = true) },
+                LinearLayout.LayoutParams(size, size).apply { marginStart = gap })
+        }
+        return ChatHeaderSurface(this).apply { addHeader(header) }
     }
 
     private fun buildSidebar() {
         sidebarShade = View(this).apply {
-            setBackgroundColor(0x99000000.toInt()); alpha = 0f; visibility = View.GONE
+            setBackgroundColor(if (Ui.dark) 0x8008101a.toInt() else 0x4d263a4f); alpha = 0f; visibility = View.GONE
             contentDescription = "关闭侧栏"
             isClickable = true
             isFocusable = true
@@ -1063,24 +1307,25 @@ internal class MainActivity : ComponentActivity() {
         }
         mainRoot.addView(sidebarShade, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         sidebar = Ui.column(this).apply {
-            setPadding(Ui.dp(context, 14), Ui.dp(context, 8), Ui.dp(context, 14), Ui.dp(context, 8))
-            setBackgroundColor(Ui.SIDEBAR)
-            elevation = Ui.dp(context, 16).toFloat()
+            setPaddingRelative(Ui.dp(context, 8), 0, Ui.dp(context, 8), Ui.dp(context, 8))
+            val radius = Ui.dp(context, 20)
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    // The drawer meets the left edge; curve only the corners facing the chat.
+                    outline.setRoundRect(-radius, 0, view.width, view.height, radius.toFloat())
+                }
+            }
+            clipToOutline = true
+            elevation = Ui.dp(context, 12).toFloat()
             isFocusableInTouchMode = true
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
-        val brand = Ui.column(this, false).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(Ui.iconButton(context, "menu", "关闭侧栏", 38) { closeSidebar() })
-            addView(Ui.text(context, "CodexRM", 20f, bold = true))
-            addView(ReferenceUi.circle(this@MainActivity, "search", "搜索对话", 44) { openSearchEntry() },
-                LinearLayout.LayoutParams(Ui.dp(context, 44), Ui.dp(context, 44)).apply { marginStart = Ui.dp(context, 9) })
-            addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
-            addView(Ui.iconButton(context, "transfer", "文件传输助手", 40) { openTransfers() })
-            addView(Ui.iconButton(context, "chat-plus", "新建会话", 40) { newChat(showKeyboard = true) })
+        sidebarHeader = buildSidebarHeader()
+        sidebar.addView(sidebarHeader, LinearLayout.LayoutParams(-1, Ui.dp(this, ChatHeaderSurface.HEIGHT_DP)))
+        val tabs = Ui.column(this, false).apply {
+            isBaselineAligned = false
+            background = Ui.rounded(appearanceOpacity(TelegramChatStyle.composer, 90), Ui.dp(context, 24).toFloat(), Ui.BORDER)
         }
-        sidebar.addView(brand, matchWidth(bottom = 12))
-        val tabs = Ui.column(this, false).apply { isBaselineAligned = false }
         recentTab = sidebarTab("最近", false)
         workspacesTab = sidebarTab("工作区", true)
         tabs.addView(recentTab, LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1f))
@@ -1108,13 +1353,13 @@ internal class MainActivity : ComponentActivity() {
         sidebar.addView(sidebarScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         sidebarDeviceButton = Ui.column(this, false).apply {
             gravity = Gravity.CENTER_VERTICAL
-            background = Ui.ripple(Color.TRANSPARENT, Ui.dp(context, 10).toFloat())
-            setPadding(Ui.dp(context, 10), 0, Ui.dp(context, 10), 0)
+            background = sidebarPill()
+            setPaddingRelative(Ui.dp(context, 8), 0, Ui.dp(context, 12), 0)
             isClickable = true; isFocusable = true
             setOnClickListener { toggleDevices() }
             val icon = FrameLayout(context).apply {
-                background = Ui.rounded(Ui.SURFACE_ALT, Ui.dp(context, 8).toFloat())
-                addView(IconView(context, "monitor", Ui.MUTED), FrameLayout.LayoutParams(Ui.dp(context, 18), Ui.dp(context, 18), Gravity.CENTER))
+                background = Ui.rounded(TelegramChatStyle.inline, Ui.dp(context, 17).toFloat())
+                addView(IconView(context, "monitor", Ui.TEXT), FrameLayout.LayoutParams(Ui.dp(context, 18), Ui.dp(context, 18), Gravity.CENTER))
             }
             addView(icon, LinearLayout.LayoutParams(Ui.dp(context, 34), Ui.dp(context, 34)))
             val labels = Ui.column(context).apply { setPadding(Ui.dp(context, 10), 0, 0, 0) }
@@ -1132,7 +1377,7 @@ internal class MainActivity : ComponentActivity() {
         }
         deviceDropdown = Ui.column(this).apply {
             visibility = View.GONE
-            background = Ui.rounded(Ui.SURFACE, Ui.dp(context, 12).toFloat(), Ui.BORDER)
+            background = sidebarPill(radiusDp = 18)
             setPadding(Ui.dp(context, 4), Ui.dp(context, 4), Ui.dp(context, 4), Ui.dp(context, 4))
         }
         deviceListScroll = ScrollView(this).apply {
@@ -1149,9 +1394,13 @@ internal class MainActivity : ComponentActivity() {
         sidebar.addView(deviceDropdown, matchWidth(top = 4))
         val profile = Ui.column(this, false).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(sidebarDeviceButton, LinearLayout.LayoutParams(0, Ui.dp(context, 56), 1f))
-            addView(Ui.iconButton(context, "wrench", "工具") { showTools() })
-            addView(Ui.iconButton(context, "settings", "设置") { showAppSettings() })
+            val pill = Ui.dp(context, ChatHeaderSurface.PILL_DP)
+            val gap = Ui.dp(context, 6)
+            addView(sidebarDeviceButton, LinearLayout.LayoutParams(0, pill, 1f))
+            addView(sidebarPillButton("wrench", "工具") { showTools() },
+                LinearLayout.LayoutParams(pill, pill).apply { marginStart = gap })
+            addView(sidebarPillButton("settings", "设置") { showAppSettings() },
+                LinearLayout.LayoutParams(pill, pill).apply { marginStart = gap })
         }
         sidebar.addView(profile, matchWidth(top = 6))
         val width = min(Ui.dp(this, 336), (resources.displayMetrics.widthPixels * 0.88).toInt())
@@ -1195,7 +1444,7 @@ internal class MainActivity : ComponentActivity() {
 
     private fun updateSidebarAccessibility() {
         sidebar.importantForAccessibility = if (sidebarOpen) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        contentRoot.importantForAccessibility = if (sidebarOpen) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        chatSurface.importantForAccessibility = if (sidebarOpen) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
     }
 
     private fun drawSidebar(translationX: Float) {
@@ -1245,11 +1494,23 @@ internal class MainActivity : ComponentActivity() {
                     }
                 }
                 renderDevices()
+                if (!online && wasOnline) {
+                    quotaRequest = null
+                    quotaError = false
+                    renderQuota()
+                }
                 // A fast restart can replace the peer without an intervening offline status.
                 if (online && (!wasOnline || (versionChanged && current.pendingAgentUpdateFrom.isNotBlank()))) {
                     conversationPrefs.edit().putLong("seen:${current.agentId}", System.currentTimeMillis()).apply()
                     bootstrap()
-                } else updateControls()
+                    refreshQuota()
+                } else {
+                    if (!online && wasOnline) {
+                        flushBackgroundTranscript()
+                        abandonBackgroundDelivery()
+                    }
+                    updateControls()
+                }
             }
             override fun onRpcEvent(message: JSONObject) { if (device?.agentId == current.agentId) handleRpcEvent(message) }
             override fun onFailure(message: String) { if (mainVisible) toast(message) }
@@ -1293,7 +1554,15 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun disconnect() {
+        quotaRequest = null
+        quotaError = false
+        closeQuota()
+        handler.removeCallbacks(checkPhoneBackground)
         generation++
+        flushBackgroundTranscript()
+        abandonBackgroundDelivery()
+        outboxWaitUntil.clear()
+        backgroundTurns.clear()
         activePendingSendId.takeIf { it.isNotEmpty() }?.let {
             outbox.failed(it, outcomeUnknown = true)
             activePendingSendId = ""
@@ -1311,7 +1580,7 @@ internal class MainActivity : ComponentActivity() {
         devicesExpanded = false
         updateBackHandling()
         devices.forEach { it.online = false }
-        online = false; loaded = false; bootstrapping = false; sending = false; loading = false
+        online = false; loaded = false; bootstrapping = false; bootstrapAfterSend = false; sending = false; loading = false
         connectionState = ConnectionState.CONNECTING
         if (requests.isNotEmpty()) approvalRecoveryMessage = "连接中断，原审批仅作保留展示；重连并同步前不可操作。"
         responding.clear(); messageQueues.clear()
@@ -1323,6 +1592,8 @@ internal class MainActivity : ComponentActivity() {
     private fun bootstrap() {
         val current = device ?: return
         if (bootstrapping || !online) return
+        if (sending) { bootstrapAfterSend = true; return }
+        bootstrapAfterSend = false
         bootstrapping = true
         bootstrapError = ""
         val currentGeneration = ++generation
@@ -1379,6 +1650,7 @@ internal class MainActivity : ComponentActivity() {
                 workspaces = (0 until array.length()).mapNotNull { index ->
                     array.optJSONObject(index)?.let { Workspace(it.string("name"), it.string("path")) }
                 }
+                if (loaded) saveConversationIndex()
                 val saved = store.selectedWorkspace(currentAgent())
                 val inThread = currentThreadId.isNotEmpty() || openingThreadId.isNotEmpty()
                 if (!inThread && (currentCwd.isEmpty() || workspaces.none { pathKey(it.path) == pathKey(currentCwd) })) {
@@ -1447,6 +1719,7 @@ internal class MainActivity : ComponentActivity() {
                 return@rpc
             }
             threadList.commit(staged)
+            saveConversationIndex()
             threadListError = ""
             threadCursor = null
             threadListLoading = false; loaded = true
@@ -1463,6 +1736,55 @@ internal class MainActivity : ComponentActivity() {
         return listVersion
     }
 
+    private fun isAgyDevice(item: Device): Boolean = item.agentId != LocalCodex.AGENT &&
+        item.serverName.equals("Antigravity", ignoreCase = true)
+
+    private fun quotaKey(item: Device): String = "${item.serverUrl}|${item.agentId}|${item.clientId}"
+
+    private fun showQuota(x: Float, y: Float) {
+        if (quotaOverlay != null) return
+        quotaOverlay = AgyQuotaOverlay(this, x - mainRoot.paddingLeft, y - mainRoot.paddingTop, ::closeQuota)
+            .also { mainRoot.addView(it, backPageParams()) }
+        chatSurface.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        renderQuota()
+        updateBackHandling()
+        refreshQuota()
+    }
+
+    private fun closeQuota() {
+        val overlay = quotaOverlay ?: return
+        quotaOverlay = null
+        mainRoot.removeView(overlay)
+        chatSurface.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        updateBackHandling()
+    }
+
+    private fun renderQuota() {
+        val overlay = quotaOverlay ?: return
+        val item = device ?: return
+        val cached = quotaPrefs.getString(quotaKey(item), null)
+            ?.let { runCatching { JSONObject(it) }.getOrNull() }?.let(AgyQuotaSnapshot::from)
+        overlay.render(cached, online, quotaRequest != null, quotaError)
+    }
+
+    private fun refreshQuota() {
+        val item = device?.takeIf(::isAgyDevice) ?: return
+        val connection = client ?: return
+        if (!online || quotaRequest != null) return
+        val token = Any()
+        quotaRequest = token
+        quotaError = false
+        renderQuota()
+        connection.request("agy/quota/read", timeoutMs = 50_000) { result, _ ->
+            if (device !== item || client !== connection || quotaRequest !== token) return@request
+            quotaRequest = null
+            val snapshot = result?.let(AgyQuotaSnapshot::from)
+            quotaError = snapshot == null
+            if (snapshot != null) quotaPrefs.edit().putString(quotaKey(item), result.toString()).apply()
+            renderQuota()
+        }
+    }
+
     private fun loadModels(refresh: Boolean = false) {
         if (!online) return
         val requestGeneration = generation
@@ -1470,7 +1792,12 @@ internal class MainActivity : ComponentActivity() {
         if (info.optBoolean("providerModels")) {
             rpc("codexrm/model/list") { result, error ->
                 if (requestGeneration != generation || sequence != modelLoadSequence) return@rpc
-                if (result != null) parseProviderModels(result, showWarnings = refresh || !modelCatalogLoaded)
+                if (result != null) {
+                    if (device?.let(::isAgyDevice) == true) {
+                        result.arrayAt("providers").optJSONObject(0)?.put("name", "Antigravity")
+                    }
+                    parseProviderModels(result, showWarnings = refresh || !modelCatalogLoaded)
+                }
                 if (refresh) toast(if (error == null) "模型列表已刷新" else error.message)
             }
         } else rpc("model/list", JSONObject().put("limit", 100)) { result, _ ->
@@ -1485,6 +1812,7 @@ internal class MainActivity : ComponentActivity() {
         modelCatalog = ModelCatalog(result, localOnly = currentAgent() == LocalCodex.AGENT)
         refreshModelChoices()
         updateSendState()
+        scheduleOutboxDrain()
         val warnings = result.arrayAt("warnings")
         if (showWarnings && warnings.length() > 0) toast((0 until warnings.length()).joinToString("；") { warnings.optString(it) })
     }
@@ -1645,6 +1973,7 @@ internal class MainActivity : ComponentActivity() {
         rememberExplicitChoice()
         saveModelPreference()
         updateSendState()
+        scheduleOutboxDrain()
     }
 
     private fun updateEfforts(preferred: String = "") {
@@ -1704,23 +2033,24 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun showWorkspaceChoices() {
-        if (!online || sending || loading) return
+        if (sending || loading) return
         val currentKey = pathKey(currentCwd)
         val paths = (sequenceOf(currentCwd) + workspaces.asSequence().map { it.path } +
             threads.asSequence().sortedByDescending { it.lastActivityAt }.map { it.cwd })
             .filter { it.isNotBlank() }.distinctBy(::pathKey).toList()
         val pickerGeneration = generation
-        styledDialog(MiuixDialog.Builder(this)
+        val picker = MiuixDialog.Builder(this)
             .setTitle("选择工作目录")
             .setSingleChoiceItems(paths.toTypedArray(), paths.indexOfFirst { pathKey(it) == currentKey }) { dialog, index ->
                 dialog.dismiss()
                 val path = paths[index]
-                if (active(pickerGeneration) && pathKey(path) != pathKey(currentCwd)) selectWorkspace(path)
+                if (generation == pickerGeneration && pathKey(path) != pathKey(currentCwd)) selectWorkspace(path)
             }
-            .setNeutralButton("浏览其他目录") { _, _ ->
-                if (active(pickerGeneration)) openWorkspacePicker()
-            }
-            .setNegativeButton("取消", null))
+            .setNegativeButton("取消", null)
+        if (online) picker.setNeutralButton("浏览其他目录") { _, _ ->
+            if (active(pickerGeneration) && online) openWorkspacePicker()
+        }
+        styledDialog(picker)
     }
 
     private fun selectedModel(): ModelOption? = selectedModelOption
@@ -1728,7 +2058,8 @@ internal class MainActivity : ComponentActivity() {
 
     private fun resetConversation() {
         generation++; openGeneration++; invalidateSnapshots()
-        currentThread = null; currentThreadId = ""; openingThreadId = ""; currentCwd = ""; info = JSONObject()
+        currentThread = null; currentThreadId = ""; openingThreadId = ""
+        currentCwd = store.selectedWorkspace(currentAgent()); info = JSONObject()
         modelCatalog = ModelCatalog(); selectedModelOption = null
         explicitModelChoice = null
         modelCatalogLoaded = false
@@ -1740,21 +2071,29 @@ internal class MainActivity : ComponentActivity() {
         archivedThreadId = ""
         pendingBranchDraft = null
         threadListError = ""
-        workspaces = emptyList(); models = emptyList(); messageQueues.clear(); requests.clear(); requestScopes.clear()
+        val cachedIndex = conversationCache.readIndex(currentAgent())
+        if (cachedIndex != null) threadList.commit(cachedIndex.threads)
+        workspaces = cachedIndex?.workspaces.orEmpty()
+        models = emptyList(); messageQueues.clear(); requests.clear(); requestScopes.clear()
         outboxOwnerAgentId = currentAgent()
         outbox = OutboxState(store.pendingSends(outboxOwnerAgentId)); activePendingSendId = ""
         persistOutbox()
         bootstrapping = false; bootstrapError = ""; approvalRecoveryMessage = ""
         running = false; readOnly = false; loading = false; historyCursor = null
         collapsedPaths = store.collapsed(currentAgent())
-        rebindComposer(ComposerBinding(currentAgent(), "", ""))
+        rebindComposer(ComposerBinding(currentAgent(), "", currentCwd))
         clearTranscript()
+        restoreDraft(composerRestoreToken)
         if (mainBuilt) { refreshModelChoices(); renderApproval(); renderQueue(); updateControls() }
     }
 
     private fun newChat(showKeyboard: Boolean = false) {
         if (sending || loading) { toast("请等待当前请求完成"); return }
-        if (showKeyboard) { closeTransfers(); restoreThreadId = "" }
+        pendingOpenThread = null
+        handler.removeCallbacks(processPendingOpen)
+        if (showKeyboard) closeTransfers()
+        restoreThreadId = ""
+        conversationPrefs.edit().remove("last:${currentAgent()}").apply()
         saveDraft(); openGeneration++; invalidateSnapshots()
         currentThread = null; currentThreadId = ""; openingThreadId = ""; running = false; readOnly = false
         archivedThreadId = ""; conversationJump = null; pendingBranchDraft = null
@@ -1800,15 +2139,15 @@ internal class MainActivity : ComponentActivity() {
         onOpened: ((readOnly: Boolean) -> Unit)? = null,
     ) {
         if (id.isEmpty() || id in deletingThreads) return
-        if (loading || sending || bootstrapping) {
-            pendingOpenThread = DeferredOpen(currentAgent(), id, silent, archived)
+        if (loading || sending || bootstrapping || backgroundTargets(id) && backgroundSent) {
+            pendingOpenThread = DeferredThreadOpen(currentAgent(), id, silent, archived, openGeneration)
             return
         }
         pendingOpenThread = null
         if (!silent) closeTransfers()
         if (!online) {
             saveDraft()
-            if (!openCachedThread(id)) toast("电脑离线，此会话还没有本机记录")
+            if (!openCachedThread(id, archived)) toast("电脑离线，此会话还没有本机记录")
             else if (!silent) closeSidebar()
             return
         }
@@ -1851,9 +2190,10 @@ internal class MainActivity : ComponentActivity() {
 
     private fun drainPendingOpen() {
         val pending = pendingOpenThread ?: return
-        if (loading || sending || bootstrapping) return
+        if (!pending.stillRequested(currentAgent(), openGeneration)) { pendingOpenThread = null; return }
+        if (loading || sending || bootstrapping || backgroundTargets(pending.threadId) && backgroundSent) return
         pendingOpenThread = null
-        if (pending.agentId == currentAgent()) openThread(pending.threadId, pending.silent, pending.archived)
+        openThread(pending.threadId, pending.silent, pending.archived)
     }
 
     private fun finishOpenThread(
@@ -1865,6 +2205,7 @@ internal class MainActivity : ComponentActivity() {
     ) {
         if (!openActive(id, currentOpen)) return
         val thread = result.optJSONObject("thread"); if (thread == null) { failOpenThread(currentOpen, "会话响应无效"); return }
+        ComposerMode.fromResponse(result)?.let { thread.put("codexrmCollaborationMode", it.wire) }
         fun render() {
             renderOpenThread(id, result, thread, isReadOnly)
             onOpened?.invoke(readOnly)
@@ -1945,9 +2286,13 @@ internal class MainActivity : ComponentActivity() {
         userMessages.observeTurn(turn.string("id"))
         if (!readOnly && turn.string("status") == "inProgress") { running = true; activeTurnId = turn.string("id"); startedAt = System.currentTimeMillis() }
         val turnItems = turn.arrayAt("items")
+        val lastAnswer = TurnRenderer.lastAssistantIndex(turn)
         for (itemIndex in 0 until turnItems.length()) turnItems.optJSONObject(itemIndex)?.let {
             if (it.string("type") == "diff") latestDiff = it.string("diff")
-            upsertItem(turn.string("id"), it, immediate = true)
+            it.put("codexrmTurnTime", turn.optLong(if (it.string("type") == "userMessage") "startedAt" else "completedAt"))
+            upsertItem(turn.string("id"), it, immediate = true,
+                streaming = it.string("type") == "agentMessage" && turn.string("status") == "inProgress")
+            if (itemIndex == lastAnswer) adapter.message(it.string("id"))?.legacyFinalReply = true
         }
         TurnRenderer.terminalMessages(turn, readOnly).forEach(adapter::add)
     }
@@ -1963,14 +2308,15 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun selectThreadModel(result: JSONObject, thread: JSONObject) {
-        val model = result.string("model").ifEmpty { thread.string("model") }
+        val (model, effort) = TurnModel.from(result, thread)
         if (model.isEmpty()) return
+        if (effort.isNotEmpty()) thread.put("codexrmReasoningEffort", effort)
         val runtimeId = result.string("modelProvider").ifEmpty { thread.string("modelProvider") }
         thread.put("model", model)
         if (runtimeId.isNotEmpty()) thread.put("modelProvider", runtimeId)
         val provider = modelCatalog.threadProviderId(thread)
         if (applyExplicitChoice(provider)) return
-        showModelOptions(provider, model, result.string("reasoningEffort"))
+        showModelOptions(provider, model, effort)
     }
 
     private fun loadOlderTurns(onLoaded: (() -> Unit)? = null) {
@@ -2449,7 +2795,7 @@ internal class MainActivity : ComponentActivity() {
         val text = "请从中断处继续完成上一项任务。先核对已完成的工作和当前状态，再处理剩余步骤。"
         val pending = PendingSend(
             UUID.randomUUID().toString(), currentAgent(), currentThreadId, currentCwd, text,
-            emptyList(), attachmentDraftKey(), false, "", System.currentTimeMillis(), continuation = true,
+            emptyList(), attachmentDraftKey(), false, "", System.currentTimeMillis(), continuation = true, mode = composerMode(),
         )
         outbox.begin(pending); activePendingSendId = pending.id; persistOutbox()
         sending = true; updateControls()
@@ -2473,15 +2819,28 @@ internal class MainActivity : ComponentActivity() {
     private fun sendMessage(steer: Boolean) = submitMessage(steer)
 
     private fun submitMessage(steer: Boolean) {
-        if (providerUnavailable) { toast(providerSwitchHint); return }
         if (currentThreadId in deletingThreads) { toast("正在归档此对话"); return }
         if (editingQueueDraft == composerBinding) return
         val unresolved = outbox.matching(composerBinding, ::pathKey)
-        if (unresolved.isNotEmpty()) { showPendingSend(unresolved.last().id); return }
-        val submittedText = composer.text.toString()
+        val originalText = composer.text.toString()
+        val command = PlanCommand.parse(originalText)
+        if (command != null) {
+            if (steer) return // A turn being steered cannot change its collaboration mode.
+            if (!setComposerMode(if (command.prompt.isEmpty()) (composerMode() ?: ComposerMode.DEFAULT).toggle() else ComposerMode.PLAN)) return
+            setComposerText(command.prompt)
+            saveDraft()
+        }
+        val submittedText = command?.prompt ?: originalText
         val text = submittedText.trim()
         val files = attachmentFiles.toList()
-        if ((text.isEmpty() && files.isEmpty()) || sending || loading || preparingAttachments) return
+        if (command?.prompt?.isEmpty() == true || (text.isEmpty() && files.isEmpty()) || loading || preparingAttachments) return
+        if (!steer && files.isEmpty() && text.isNotEmpty() && canQueueText(unresolved)) {
+            enqueueText(submittedText)
+            return
+        }
+        unresolved.firstOrNull()?.let { showPendingSend(it.id); return }
+        if (sending || backgroundTargets(currentThreadId) && backgroundSent) return
+        if (providerUnavailable) { toast(providerSwitchHint); return }
         if (!online || !loaded) { toast("设备尚未连接或正在同步"); return }
         if (readOnly) {
             toast("此会话为只读，请新建会话")
@@ -2494,7 +2853,7 @@ internal class MainActivity : ComponentActivity() {
         val key = attachmentDraftKey()
         val pending = PendingSend(
             UUID.randomUUID().toString(), currentAgent(), currentThreadId, currentCwd,
-            submittedText, files, key, steer, activeTurnId, System.currentTimeMillis(),
+            submittedText, files, key, steer, activeTurnId, System.currentTimeMillis(), mode = composerMode(),
         )
         outbox.begin(pending); activePendingSendId = pending.id; persistOutbox()
         val currentGeneration = generation
@@ -2532,15 +2891,264 @@ internal class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun canQueueText(pending: List<PendingSend> = outbox.matching(composerBinding, ::pathKey)): Boolean {
+        val offlineOrSyncing = !online || !loaded || cachedAt != 0L
+        return device != null && archivedThreadId.isEmpty() && (!readOnly || offlineOrSyncing) &&
+            (offlineOrSyncing || sending || pending.any { it.stage == PendingSendStage.QUEUED })
+    }
+
+    private fun enqueueText(text: String) {
+        val binding = composerBinding
+        val before = outbox.values()
+        val pending = PendingSend(UUID.randomUUID().toString(), binding.agentId, binding.threadId, binding.cwd,
+            text, emptyList(), attachmentDraftKey(), false, "", System.currentTimeMillis(), mode = composerMode() ?: ComposerMode.DEFAULT)
+        outbox.enqueue(pending)
+        val workspace = if (binding.threadId.isEmpty()) pathKey(binding.cwd) else null
+        if (!store.savePendingSends(binding.agentId, outbox.values(), binding, "", workspace)) {
+            outbox.restore(before)
+            toast("无法保存待发消息，输入内容已保留")
+            return
+        }
+        setComposerText("")
+        updateControls()
+        jumpToLatest()
+    }
+
+    private fun drainWaitingMessages() {
+        if (!canDrainOutbox() || backgroundDelivery != null) return
+        val value = nextVisibleSend()
+        if (value == null) {
+            val other = outbox.nextOther(composerBinding, ::pathKey, ::canTryOtherSend) ?: return
+            deliverInBackground(other)
+            return
+        }
+        val inFlight = markSending(value) ?: return
+        activePendingSendId = value.id
+        sending = true
+        dispatchMessage(value.submittedText.trim(), false, emptyList(), inFlight)
+        updateControls()
+    }
+
+    private fun nextVisibleSend(): PendingSend? = if (!running && !readOnly && cachedAt == 0L && currentThreadId !in deletingThreads &&
+        !providerUnavailable && localModelBlockReason() == null && !agentQueueBusy(currentThreadId)) {
+        outbox.next(composerBinding, ::pathKey)
+    } else null
+
+    private fun canDrainOutbox() = started && mainVisible && online && loaded && !bootstrapping && !sending &&
+        !loading && pendingOpenThread == null && client != null
+
+    private fun agentQueueBusy(id: String): Boolean = messageQueues[id]?.let {
+        it.optBoolean("dispatching") || it.arrayAt("entries").length() > 0
+    } == true
+
+    private fun target(value: PendingSend) = OutboxTarget(value.threadId,
+        if (value.threadId.isEmpty()) pathKey(value.cwd) else "")
+
+    private fun backgroundTargets(id: String) = id.isNotEmpty() && backgroundDelivery?.let { outbox.get(it.id)?.threadId == id || it.threadId == id } == true
+
+    private fun canTryOtherTarget(value: PendingSend) = value.threadId !in deletingThreads &&
+        (value.threadId.isEmpty() || threads.any { it.id == value.threadId })
+
+    private fun canTryOtherSend(value: PendingSend): Boolean = canTryOtherTarget(value) &&
+        (outboxWaitUntil[target(value)] ?: 0L) <= android.os.SystemClock.elapsedRealtime()
+
+    private fun markSending(value: PendingSend): PendingSend? {
+        if (outbox.get(value.id) != value) return null // Still cancellable during read-only prerequisites.
+        val inFlight = value.copy(stage = PendingSendStage.WAITING)
+        outbox.update(inFlight)
+        if (store.savePendingSends(value.agentId, outbox.values())) return inFlight
+        outbox.update(value)
+        toast("无法保存发送状态，消息仍在等待")
+        return null
+    }
+
+    private fun abandonBackgroundDelivery() {
+        backgroundTurns.abandonAttempt().forEach { cacheBackgroundTurn(it) }
+        val value = backgroundDelivery ?: return
+        if (backgroundSent) {
+            outbox.failed(value.id, outcomeUnknown = true)
+            persistOutbox()
+        }
+        backgroundDelivery = null
+        backgroundSent = false
+    }
+
+    private fun deliverInBackground(value: PendingSend) {
+        val transport = client ?: return
+        backgroundDelivery = value
+        backgroundSent = false
+        // All async steps use the immutable destination, never the current UI's thread/model/draft.
+        fun active() = backgroundDelivery === value && transport === client && online && currentAgent() == value.agentId
+        fun finish(defer: Boolean = false) {
+            backgroundTurns.finishAttempt()
+            if (defer) outboxWaitUntil[target(value)] = android.os.SystemClock.elapsedRealtime() + 4_000L
+            else outboxWaitUntil.remove(target(value))
+            backgroundSent = false
+            backgroundDelivery = null
+            updateControls()
+        }
+        fun fail(error: Exception?) {
+            val outcomeUnknown = error is RpcOutcomeUnknown
+            if (outcomeUnknown) backgroundTurns.abandonAttempt().forEach { cacheBackgroundTurn(it) }
+            outbox.failed(value.id, outcomeUnknown)
+            persistOutbox()
+            finish()
+        }
+        fun reject(message: String) {
+            outbox.update(value.copy(stage = PendingSendStage.REJECTED))
+            persistOutbox()
+            toast(message)
+            finish()
+        }
+        fun start(destination: PendingSend, thread: JSONObject, result: JSONObject, creating: Boolean = false) {
+            if (!active()) return
+            val id = destination.threadId
+            if (!creating && (id == currentThreadId || id == openingThreadId || id == pendingOpenThread?.threadId)) { finish(); return }
+            if (id in deletingThreads || thread.optBoolean("codexrmArchived")) { finish(defer = true); return }
+            val (model, effort) = TurnModel.from(result, thread)
+            val params = turnParams(id, destination.submittedText.trim(), emptyList(), destination.mode, model, effort)
+            if (params == null) {
+                if (creating) fail(IllegalStateException("找不到计划模式所需的模型")) else reject("找不到计划模式所需的模型")
+                return
+            }
+            if (!creating && markSending(destination) == null) { finish(defer = outbox.get(value.id) == value); return }
+            backgroundSent = true
+            backgroundTurns.awaitAcknowledgement(id)
+            transport.request("turn/start", params) { accepted, error ->
+                if (!active()) return@request
+                if (accepted == null || error != null) {
+                    if (desktopWriterConflict(error)) {
+                        // The writer rejected the turn before starting it. Keep the original
+                        // destination and retry only after the writer can be acquired again.
+                        val waiting = outbox.get(value.id)?.copy(stage = PendingSendStage.QUEUED)
+                        if (waiting != null) {
+                            outbox.update(waiting)
+                            persistOutbox()
+                        }
+                        finish(defer = true)
+                    } else fail(error)
+                    return@request
+                }
+                outbox.confirmed(value.id)
+                persistOutbox()
+                val turn = accepted.optJSONObject("turn")
+                if (turn != null) {
+                    val receipt = backgroundTurns.acknowledge(id, turn)
+                    cacheBackgroundTurn(receipt, thread, destination.submittedText.trim(), destination.mode)
+                    if (receipt.turn.string("status") == "inProgress") {
+                        threadList.updateActivity(id, active = true, updatedAt = System.currentTimeMillis() / 1000)
+                    }
+                }
+                if (creating) transport.request("thread/name/set", JSONObject().put("threadId", id)
+                    .put("name", destination.submittedText.lineSequence().first().take(40))) { _, _ -> }
+                saveConversationIndex()
+                renderWorkspaces()
+                finish()
+            }
+        }
+        if (value.threadId.isEmpty()) {
+            val path = value.cwd.ifEmpty { info.string("cwd") }
+            val (provider, model, preferredEffort) = store.modelPreference(value.agentId, pathKey(path))
+            if (value.agentId == LocalCodex.AGENT && !modelCatalogLoaded) { finish(defer = true); return }
+            val choice = modelCatalog.selectedOption(modelCatalog.options(provider), provider, model)
+            if (value.agentId == LocalCodex.AGENT && choice == null) { finish(defer = true); return }
+            if (markSending(value) == null) { finish(defer = outbox.get(value.id) == value); return }
+            backgroundSent = true
+            transport.request("thread/start", threadStartParams(path, choice)) { result, error ->
+                if (!active()) return@request
+                val thread = result?.optJSONObject("thread")
+                val id = thread?.string("id").orEmpty()
+                if (result == null || thread == null || id.isEmpty()) { fail(error); return@request }
+                val realPath = thread.string("cwd").ifEmpty { path }
+                val binding = ComposerBinding(value.agentId, id, realPath)
+                val updated = outbox.threadStarted(value.id, id, realPath, binding.attachmentKey(::pathKey))
+                    ?: run { finish(); return@request }
+                outbox.moveQueued(ComposerBinding(value.agentId, "", value.cwd), binding, ::pathKey)
+                threadList.addCreated(ProtocolFormatter.thread(thread).copy(cwd = realPath, updatedAt = System.currentTimeMillis() / 1000))
+                persistOutbox()
+                if (preferredEffort.isNotEmpty() && choice?.efforts?.contains(preferredEffort) == true) {
+                    result.put("reasoningEffort", preferredEffort)
+                }
+                start(updated, thread, result, creating = true)
+            }
+            return
+        }
+        val id = value.threadId
+        fun resume() {
+            if (!active()) return
+            if (outbox.get(value.id) != value || !canTryOtherTarget(value) || id == currentThreadId || id == openingThreadId) { finish(); return }
+            transport.request("thread/resume", JSONObject().put("threadId", id).put("excludeTurns", true), timeoutMs = 20_000) { result, error ->
+                if (!active()) return@request
+                if (outbox.get(value.id) != value) { finish(); return@request }
+                val thread = result?.optJSONObject("thread")
+                when {
+                    // This prerequisite has not submitted the user's message; keep it cancellable.
+                    desktopWriterConflict(error) || error is RpcOutcomeUnknown -> finish(defer = true)
+                    thread == null || thread.string("id") != id -> reject(error?.message.ifNullOrEmpty("无法恢复待发消息的会话"))
+                    thread.optBoolean("codexrmProviderUnavailable") || result.optBoolean("codexrmArchived") ||
+                        value.agentId == LocalCodex.AGENT && modelCatalog.threadProviderId(thread).isEmpty() ||
+                        thread.objectAt("status").string("type") == "active" || agentQueueBusy(id) -> finish(defer = true)
+                    else -> start(value, thread, result)
+                }
+            }
+        }
+        if (info.optBoolean("messageQueue")) {
+            transport.request("codexrm/queue/list", JSONObject().put("threadId", id), timeoutMs = 15_000) { queue, _ ->
+                if (!active()) return@request
+                if (queue != null) acceptMessageQueue(queue)
+                if (queue == null || agentQueueBusy(id)) finish(defer = true) else resume()
+            }
+        } else resume()
+    }
+
+    private fun cacheBackgroundTurn(
+        update: BackgroundTurnUpdate, thread: JSONObject? = null, acknowledgedText: String = "", mode: ComposerMode? = null,
+    ) {
+        val agent = currentAgent()
+        if (agent.isEmpty() || update.turn.string("id").isEmpty()) return
+        val source = thread?.let { JSONObject(it.toString()) }
+        conversationCache.update(agent, update.threadId) { existing ->
+            val cached = existing?.optJSONObject("thread") ?: source ?: JSONObject().put("id", update.threadId)
+            if (source != null) for (key in source.keys()) if (!cached.has(key) && key != "turns") cached.put(key, source.opt(key))
+            val updated = update.mergeInto(cached, acknowledgedText)
+            mode?.let { updated.put("codexrmCollaborationMode", it.wire) }
+            (existing ?: JSONObject()).put("thread", cachedThreadTail(updated)).put("savedAt", System.currentTimeMillis())
+        }
+    }
+
+    private fun flushBackgroundTranscript() {
+        handler.removeCallbacks(flushBackgroundTurns)
+        backgroundTurns.drainUpdates().forEach { cacheBackgroundTurn(it) }
+    }
+
+    private fun cancelQueuedMessage(value: PendingSend) {
+        if (!outbox.canActOn(value, PendingSendStage.QUEUED, PendingSendStage.REJECTED)) {
+            toast("消息状态已变化，请重新打开")
+            return
+        }
+        val before = outbox.values()
+        if (!outbox.cancelQueued(value.id)) return
+        if (!store.savePendingSends(outboxOwnerAgentId, outbox.values())) {
+            outbox.restore(before)
+            toast("无法保存取消结果，消息仍在等待")
+            return
+        }
+        updateControls()
+        toast("已取消发送")
+    }
+
+    private fun threadStartParams(cwd: String, choice: ModelOption?): JSONObject = JSONObject().apply {
+        put("sandbox", store.sandbox).put("approvalPolicy", store.approvalPolicy)
+        if (cwd.isNotEmpty()) put("cwd", cwd)
+        choice?.let { put("model", it.model).put("codexrmProvider", it.providerId) }
+    }
+
     private fun dispatchMessage(text: String, steer: Boolean, files: List<JSONObject>, pending: PendingSend) {
         localModelBlockReason()?.let { failSend(pending, null, it); return }
         val sendOpenGeneration = openGeneration
         if (running) sendFollowup(text, steer, sendOpenGeneration, files, pending)
         else if (currentThread == null) {
-            val params = JSONObject().put("sandbox", store.sandbox).put("approvalPolicy", store.approvalPolicy)
-            if (currentCwd.isNotEmpty()) params.put("cwd", currentCwd)
-            selectedModel()?.let { params.put("model", it.model).put("codexrmProvider", it.providerId) }
-            rpc("thread/start", params) { result, error ->
+            rpc("thread/start", threadStartParams(currentCwd, selectedModel())) { result, error ->
                 if (sendOpenGeneration != openGeneration) return@rpc
                 if (error != null || result == null) { failSend(pending, error); return@rpc }
                 val startedThread = result.optJSONObject("thread")
@@ -2551,7 +3159,9 @@ internal class MainActivity : ComponentActivity() {
                 }
                 currentThread = startedThread
                 currentThreadId = threadId
-                result.string("model").takeIf { it.isNotEmpty() }?.let { startedThread.put("model", it) }
+                val (model, effort) = TurnModel.from(result, startedThread)
+                if (model.isNotEmpty()) startedThread.put("model", model)
+                if (effort.isNotEmpty()) startedThread.put("codexrmReasoningEffort", effort)
                 val summary = ProtocolFormatter.thread(startedThread)
                 currentCwd = summary.cwd.ifEmpty { currentCwd }
                 threadList.addCreated(summary.copy(
@@ -2559,10 +3169,12 @@ internal class MainActivity : ComponentActivity() {
                     updatedAt = summary.lastActivityAt.takeIf { it != 0L } ?: System.currentTimeMillis() / 1000,
                 ))
                 val previousBinding = composerBinding
+                val previousMode = composerMode()
                 val pendingText = composer.text.toString()
                 val newBinding = ComposerBinding(currentAgent(), currentThreadId, currentCwd)
                 rebindComposer(newBinding)
                 val newAttachmentKey = newBinding.attachmentKey(::pathKey)
+                outbox.moveQueued(previousBinding, newBinding, ::pathKey)
                 if (pending.attachmentKey != newAttachmentKey) {
                     val merged = LinkedHashMap<String, JSONObject>()
                     (attachmentStore.load(newAttachmentKey) + attachmentStore.load(pending.attachmentKey)).forEach {
@@ -2571,12 +3183,18 @@ internal class MainActivity : ComponentActivity() {
                     attachmentStore.save(newAttachmentKey, merged.values.toList())
                     attachmentStore.save(pending.attachmentKey, emptyList())
                 }
+                if (previousMode != null) {
+                    store.saveComposerMode(composerBinding, pathKey(currentCwd), previousMode)
+                    store.saveComposerMode(previousBinding, pathKey(previousBinding.cwd), null)
+                }
                 val threadPending = outbox.threadStarted(pending.id, currentThreadId, currentCwd, newAttachmentKey)
                     ?: pending.copy(threadId = currentThreadId, cwd = currentCwd, attachmentKey = newAttachmentKey)
                 persistOutbox()
                 setComposerText(pendingText); renderAttachments(); saveDraft()
                 val previousWorkspace = if (previousBinding.threadId.isEmpty()) pathKey(previousBinding.cwd) else null
                 store.saveDraft(previousBinding.agentId, previousBinding.threadId, "", previousWorkspace)
+                conversationPrefs.edit().putString("last:${currentAgent()}", currentThreadId).apply()
+                saveConversationIndex()
                 renderWorkspaces()
                 updateControls()
                 startTurn(text, creating = true, sendOpenGeneration, files, threadPending)
@@ -2592,13 +3210,14 @@ internal class MainActivity : ComponentActivity() {
         pending: PendingSend,
         resumeIfUnloaded: Boolean = !creating,
     ) {
-        val optimisticId = "optimistic-${System.nanoTime()}"
+        val threadId = currentThreadId
+        val params = turnParams(threadId, text, files, pending.mode)
+        if (params == null) { failStartTurn(pending, files, IllegalStateException("找不到计划模式所需的模型，请选择模型后重试")); return }
+        val optimisticId = pending.id
         val input = ProtocolFormatter.input(text, files)
         userMessages.begin(optimisticId, input)
-        adapter.add(ProtocolFormatter.fromItem(JSONObject().put("id", optimisticId).put("type", "userMessage").put("content", input)))
-        val threadId = currentThreadId
+        adapter.add(optimisticUserMessage(optimisticId, input, pending.createdAt))
         val previousTurn = latestTurn
-        val params = turnParams(threadId, text, files)
         rpc("turn/start", params) { result, error ->
             if (sendOpenGeneration != openGeneration || currentThreadId != threadId || activePendingSendId != pending.id) return@rpc
             if (error != null || result == null) {
@@ -2619,10 +3238,13 @@ internal class MainActivity : ComponentActivity() {
                 } else failStartTurn(pending, files, error)
                 return@rpc
             }
-            sending = false; activePendingSendId = ""; outbox.confirmed(pending.id); persistOutbox()
+            confirmForegroundSend(pending.id)
             finishSentAttachments(pending.attachmentKey, files)
             params.string("model").takeIf { it.isNotEmpty() }?.let { currentThread?.put("model", it) }
-            val turn = result.optJSONObject("turn"); if (turn == null) { updateControls(); return@rpc }
+            val turn = result.optJSONObject("turn"); if (turn == null) {
+                reconcileUserMessage(optimisticId, "")
+                updateControls(); return@rpc
+            }
             val started = TurnProgress.from(turn)
             if (latestTurn == previousTurn) {
                 latestTurn = started
@@ -2636,52 +3258,63 @@ internal class MainActivity : ComponentActivity() {
                 val item = turnItems.optJSONObject(index) ?: continue
                 upsertItem(started.id, item, immediate = true)
             }
+            if (started.status != "inProgress") finalizeReplyButtons(started)
+            pending.mode?.let { currentThread?.put("codexrmCollaborationMode", it.wire) }
+            cacheTurn(turn, text)
             if (creating) rpc("thread/name/set", JSONObject().put("threadId", threadId).put("name", text.ifEmpty { files.firstOrNull()?.string("name").orEmpty() }.lineSequence().first().take(40))) { _, _ -> }
             updateControls()
         }
     }
 
     private fun sendFollowup(text: String, steer: Boolean, sendOpenGeneration: Int, files: List<JSONObject>, pending: PendingSend) {
-        val threadId = currentThreadId; val optimisticId = "steer-${System.nanoTime()}"
-        if (steer) {
-            val turnId = pending.expectedTurnId
+        val threadId = currentThreadId
+        val turnId = pending.expectedTurnId
+        val params = if (steer) {
             val input = ProtocolFormatter.input(text, files)
-            userMessages.begin(optimisticId, input, turnId)
-            adapter.add(ProtocolFormatter.fromItem(JSONObject().put("id", optimisticId).put("type", "userMessage").put("content", input)))
-            val params = JSONObject().put("threadId", threadId).put("expectedTurnId", turnId).put("input", input)
-            rpc("turn/steer", params) { result, error ->
-                if (sendOpenGeneration != openGeneration) return@rpc
-                if (error != null) {
-                    userMessages.cancel(optimisticId); adapter.remove(optimisticId)
-                    retainSentAttachments(pending.attachmentKey, files); failSend(pending, error)
-                } else {
-                    sending = false; activePendingSendId = ""; outbox.confirmed(pending.id); persistOutbox()
-                    reconcileUserMessage(optimisticId, result?.string("turnId").ifNullOrEmpty(turnId))
-                    finishSentAttachments(pending.attachmentKey, files); toast("补充指令已发送"); updateControls()
-                }
-            }
-        } else rpc("codexrm/queue/add", turnParams(threadId, text, files)) { result, error ->
+            userMessages.begin(pending.id, input, turnId)
+            adapter.add(optimisticUserMessage(pending.id, input, pending.createdAt))
+            JSONObject().put("threadId", threadId).put("expectedTurnId", turnId).put("input", input)
+        } else turnParams(threadId, text, files, pending.mode)
+        if (params == null) { failSend(pending, null, "找不到计划模式所需的模型，请选择模型后重试"); return }
+        rpc(if (steer) "turn/steer" else "codexrm/queue/add", params) { result, error ->
             if (sendOpenGeneration != openGeneration) return@rpc
-            if (error != null) { retainSentAttachments(pending.attachmentKey, files); failSend(pending, error) }
-            else {
-                sending = false; activePendingSendId = ""; outbox.confirmed(pending.id); persistOutbox()
-                finishSentAttachments(pending.attachmentKey, files); result?.let(::acceptMessageQueue); toast("消息已排队"); updateControls()
+            if (error != null) {
+                if (steer) { userMessages.cancel(pending.id); adapter.remove(pending.id) }
+                retainSentAttachments(pending.attachmentKey, files)
+                failSend(pending, error)
+                return@rpc
             }
+            confirmForegroundSend(pending.id)
+            if (steer) reconcileUserMessage(pending.id, result?.string("turnId").ifNullOrEmpty(turnId))
+            finishSentAttachments(pending.attachmentKey, files)
+            if (!steer) result?.let(::acceptMessageQueue)
+            toast(if (steer) "补充指令已发送" else "消息已排队")
+            updateControls()
         }
+    }
+
+    private fun confirmForegroundSend(id: String) {
+        sending = false
+        activePendingSendId = ""
+        outbox.confirmed(id)
+        persistOutbox()
     }
 
     private fun failStartTurn(pending: PendingSend, files: List<JSONObject>, error: Exception?) {
         val conflict = desktopWriterConflict(error)
         retainSentAttachments(pending.attachmentKey, files)
         failSend(pending, error, showToast = !conflict)
-        if (conflict) toast("会话仍被占用，请关闭桌面 Codex 后重试")
+        if (conflict) {
+            if (canCloseCodexDesktop()) confirmCodexDesktopClose(writerConflict = true)
+            else toast("会话仍被占用，请关闭桌面 Codex 后重试")
+        }
     }
 
     private fun failSend(pending: PendingSend, error: Exception?, fallback: String = "消息发送失败", showToast: Boolean = true) {
         val unknown = error is RpcOutcomeUnknown
         sending = false; activePendingSendId = ""
         outbox.failed(pending.id, unknown); persistOutbox()
-        if (!unknown && !pending.continuation) {
+        if (!unknown && !pending.continuation && !pending.queuedSubmission) {
             val restored = ComposerText.afterFailedSend(composer.text.toString(), pending.submittedText)
             if (restored != composer.text.toString()) setComposerText(restored)
             saveDraft()
@@ -2690,11 +3323,22 @@ internal class MainActivity : ComponentActivity() {
         if (showToast) toast(if (unknown) "发送状态未确认，内容已保留。请先核对会话历史；不会自动重发。" else error?.message ?: fallback)
     }
 
-    private fun turnParams(threadId: String, text: String, files: List<JSONObject> = emptyList()): JSONObject {
+    private fun turnParams(
+        threadId: String, text: String, files: List<JSONObject> = emptyList(), mode: ComposerMode? = null,
+        model: String = selectedModel()?.model.orEmpty().ifEmpty {
+            currentThread?.string("model").orEmpty().ifEmpty { modelCatalog.defaultModel() }
+        },
+        effort: String = selectedEffort().ifEmpty {
+            selectedModel()?.defaultEffort.orEmpty().ifEmpty { currentThread?.string("codexrmReasoningEffort").orEmpty() }
+        },
+    ): JSONObject? {
         val params = JSONObject().put("threadId", threadId).put("approvalPolicy", store.approvalPolicy)
             .put("sandboxPolicy", ProtocolFormatter.sandboxPolicy(store.sandbox)).put("input", ProtocolFormatter.input(text, files))
-        selectedModel()?.let {
-            params.put("model", it.model); val effort = selectedEffort().ifEmpty { it.defaultEffort }
+        if (mode != null) {
+            if (model.isEmpty()) return null
+            mode.applyTo(params, model, effort)
+        } else if (threadId == currentThreadId && selectedModel() != null) {
+            params.put("model", selectedModel()?.model)
             if (effort.isNotEmpty()) params.put("effort", effort)
         }
         return params
@@ -2767,9 +3411,18 @@ internal class MainActivity : ComponentActivity() {
         }
         val turn = params.optJSONObject("turn")
         val threadId = params.string("threadId").ifEmpty { turn?.string("threadId").orEmpty() }
+        // Keep listening if the user opens a tracked chat while its background turn is still running.
+        val wasDirty = backgroundTurns.hasPendingUpdates
+        backgroundTurns.record(threadId, method, params)?.let { cacheBackgroundTurn(it) }
+        if (!wasDirty && backgroundTurns.hasPendingUpdates) handler.postDelayed(flushBackgroundTurns, 500)
         if (method == "turn/started" || method == "turn/completed") {
             val updatedAt = System.currentTimeMillis() / 1000
             threadList.updateActivity(threadId, active = method == "turn/started", updatedAt = updatedAt)
+            if (method == "turn/completed") {
+                saveConversationIndex()
+                outboxWaitUntil.remove(OutboxTarget(threadId, ""))
+                if (threadId.isNotEmpty() && threadId != currentThreadId) scheduleOutboxDrain()
+            }
             renderWorkspaces()
         }
         if (method == "turn/completed" && turn != null) {
@@ -2804,11 +3457,7 @@ internal class MainActivity : ComponentActivity() {
                 val turnItems = turn.arrayAt("items"); for (index in 0 until turnItems.length()) turnItems.optJSONObject(index)?.let { upsertItem(turn.string("id"), it) }
                 // Some terminal events omit items that have already been streamed.
                 flushDeltas()
-                val finishedReplies = deltaBuffers.values.filter { it.turnId == finished.id && it.type == "agentMessage" }
-                for (reply in finishedReplies) {
-                    deltaBuffers.remove("${reply.id}:text")
-                    adapter.message(reply.id)?.let { adapter.prepareReply(it, streaming = false) }
-                }
+                finalizeReplyButtons(finished)
                 val retryId = TurnRenderer.retryErrorId(finished.id)
                 val error = turn.optJSONObject("error")
                 if (error != null) {
@@ -2823,12 +3472,19 @@ internal class MainActivity : ComponentActivity() {
                         dirtyMessageIds += message.id
                     }
                 }
+                cacheTurn(turn)
+                deltaBuffers.values.filter { it.turnId == finished.id && it.type in listOf("agentMessage", "plan") }
+                    .forEach { deltaBuffers.remove("${it.id}:text") }
                 val completedThread = currentThreadId
                 val completedGeneration = generation
                 if (completedThread.isNotEmpty() && info.optBoolean("threadSnapshots")) {
                     rpc("codexrm/thread/snapshot", JSONObject().put("threadId", completedThread)) { snapshot, _ ->
                         if (completedGeneration == generation && completedThread == currentThreadId) {
-                            snapshot?.optJSONObject("thread")?.let(::cacheConversation)
+                            val thread = snapshot?.optJSONObject("thread") ?: return@rpc
+                            // A snapshot may race the rollout write; do not replace the local result
+                            // with a transcript that has not caught up to this completion.
+                            if (findCachedTurn(thread.arrayAt("turns"), finished.id) == null) return@rpc
+                            cacheConversation(thread)
                         }
                     }
                 }
@@ -2846,6 +3502,7 @@ internal class MainActivity : ComponentActivity() {
                 upsertItem(params.string("turnId"), it, streaming = method == "item/started")
             }
             "item/agentMessage/delta" -> appendDelta(params, "agentMessage", "text")
+            "item/plan/delta" -> appendDelta(params, "plan", "text")
             "item/commandExecution/outputDelta" -> appendDelta(params, "commandExecution", "aggregatedOutput")
             "item/reasoning/textDelta", "item/reasoning/summaryTextDelta" -> appendDelta(params, "reasoning", "reasoningText")
             "turn/plan/updated" -> upsertItem(params.string("turnId"), JSONObject().put("id", "plan-${params.string("turnId")}").put("type", "plan").put("text", params.string("explanation")).put("plan", params.arrayAt("plan")))
@@ -2877,20 +3534,32 @@ internal class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun upsertItem(turnId: String, item: JSONObject, immediate: Boolean = false, streaming: Boolean = false) {
+    private fun upsertItem(turnId: String, incoming: JSONObject, immediate: Boolean = false, streaming: Boolean = false) {
+        // Sparse item updates must not clear text already received in deltas for this turn.
+        val pendingText = deltaBuffers["${incoming.string("id")}:text"]?.takeIf { it.turnId == turnId }
+        val item = if (incoming.string("text").isEmpty() && pendingText != null) {
+            cachedReplyItem(incoming, pendingText.id, pendingText.type, pendingText.text.toString()) ?: incoming
+        } else incoming
         val id = item.string("id").ifEmpty { "$turnId-${item.string("type")}" }; if (!item.has("id")) item.put("id", id)
         if (item.string("type") == "commandExecution") item.put("aggregatedOutput", item.string("aggregatedOutput").bounded())
+        if (item.string("type") == "agentMessage" && item.string("phase").isEmpty()) {
+            items[id]?.string("phase")?.takeIf(String::isNotBlank)?.let { item.put("phase", it) }
+        }
         items[id] = item
         deltaBuffers.remove("$id:text"); deltaBuffers.remove("$id:reasoningText"); deltaBuffers.remove("$id:aggregatedOutput")
         dirtyDeltaIds.remove(id)
         val localId = if (item.string("type") == "userMessage") userMessages.accept(turnId, id, item.arrayAt("content")) else null
         val existing = adapter.message(id)
         if (localId != null) {
-            adapter.replaceMessage(localId, ProtocolFormatter.fromItem(item))
+            adapter.replaceMessage(localId, confirmedUserMessage(localId, turnId, item))
             return
         }
         val message = existing ?: ProtocolFormatter.fromItem(item)
         message.turnId = turnId
+        if (message.sentAt == 0L) {
+            message.sentAt = if (immediate) messageEpochMillis(item.optLong("codexrmTurnTime")) else System.currentTimeMillis()
+        }
+        if (message.kind == MessageKind.ASSISTANT) message.replyStreaming = streaming
         val previous = message.rendered
         if (existing != null) ProtocolFormatter.update(message, item)
         if (item.string("type") == "reasoning") {
@@ -2910,9 +3579,38 @@ internal class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun finalizeReplyButtons(turn: TurnProgress) {
+        val replies = adapter.snapshot().filter { it.turnId == turn.id && it.kind == MessageKind.ASSISTANT }
+        val final = replies.lastOrNull { it.replyPhase != ReplyPhase.NOT_ANSWER }
+        replies.forEach { reply ->
+            reply.legacyFinalReply = reply === final && turn.status == "completed"
+            adapter.prepareReply(reply, streaming = false)
+        }
+    }
+
+    private fun optimisticUserMessage(id: String, input: JSONArray, at: Long): ChatMessage =
+        ProtocolFormatter.fromItem(JSONObject().put("id", id).put("type", "userMessage").put("content", input)).apply {
+            sentAt = at
+            delivery = Delivery.SENDING
+        }
+
+    private fun confirmedUserMessage(localId: String, turnId: String, item: JSONObject): ChatMessage =
+        ProtocolFormatter.fromItem(item).apply {
+            outboxEchoId = localId
+            this.turnId = turnId
+            if (sentAt == 0L) sentAt = adapter.message(localId)?.sentAt ?: 0L
+        }
+
     private fun reconcileUserMessage(localId: String, turnId: String) {
-        val itemId = userMessages.acknowledge(localId, turnId) ?: return
-        items[itemId]?.let { adapter.replaceMessage(localId, ProtocolFormatter.fromItem(it)) }
+        val itemId = userMessages.acknowledge(localId, turnId)
+        val item = itemId?.let(items::get)
+        if (item != null) adapter.replaceMessage(localId, confirmedUserMessage(localId, turnId, item))
+        else adapter.message(localId)?.let {
+            it.delivery = Delivery.RECEIVED
+            it.turnId = turnId
+            it.dirty = true
+            adapter.refreshRows(messageList, setOf(localId))
+        }
     }
 
     private fun appendDelta(params: JSONObject, type: String, field: String) {
@@ -2936,7 +3634,8 @@ internal class MainActivity : ComponentActivity() {
             val text = buffer.text.toString()
             val existing = adapter.message(id)
             val message = existing ?: when (buffer.type) {
-                "agentMessage" -> ChatMessage(id, MessageKind.ASSISTANT, "Codex", text)
+                "agentMessage" -> ChatMessage(id, MessageKind.ASSISTANT, "Codex", text).apply { replyPhase = ReplyPhase.LEGACY }
+                "plan" -> ChatMessage(id, MessageKind.ASSISTANT, "建议计划", text)
                 "reasoning" -> ChatMessage(id, MessageKind.TOOL, "思考过程", text)
                 else -> ChatMessage(id, MessageKind.TOOL, "运行命令", text, "执行中")
             }
@@ -2977,6 +3676,10 @@ internal class MainActivity : ComponentActivity() {
         val previous = messageQueues[id]
         if (previous == null || previous.optLong("version") <= queue.optLong("version")) messageQueues[id] = queue
         if (id == currentThreadId) { renderQueue(); updateControls(); adapter.notifyDataSetChanged() }
+        else {
+            if (!agentQueueBusy(id)) outboxWaitUntil.remove(OutboxTarget(id, ""))
+            scheduleOutboxDrain()
+        }
     }
 
     private fun renderQueue() {
@@ -3205,7 +3908,13 @@ internal class MainActivity : ComponentActivity() {
             pendingQuestionSubmissions.add(scope)
             submit.isEnabled = false
             adapter.notifyDataSetChanged()
-            val params = turnParams(scope.threadId, AsyncQuestions.reply(message.questions, answers))
+            val params = turnParams(scope.threadId, AsyncQuestions.reply(message.questions, answers), mode = composerMode())
+            if (params == null) {
+                pendingQuestionSubmissions.remove(scope)
+                submit.isEnabled = true
+                toast("找不到计划模式所需的模型，请选择模型后重试")
+                return@setOnClickListener
+            }
             rpc(if (queued) "codexrm/queue/add" else "turn/start", params) { result, error ->
                 pendingQuestionSubmissions.remove(scope)
                 if (result != null) {
@@ -3312,7 +4021,10 @@ internal class MainActivity : ComponentActivity() {
         }
         sidebarDeviceStatus.setTextColor(if (online) Ui.GREEN else Ui.MUTED)
         sidebarDeviceButton.contentDescription = (if (devicesExpanded) "收起设备列表，当前设备：" else "展开设备列表，当前设备：") + currentName
-        sidebarDeviceButton.isSelected = devicesExpanded
+        if (sidebarDeviceButton.isSelected != devicesExpanded) {
+            sidebarDeviceButton.background = sidebarPill(selected = devicesExpanded)
+            sidebarDeviceButton.isSelected = devicesExpanded
+        }
         sidebarDeviceChevron.rotation = if (devicesExpanded) 180f else 0f
         deviceDropdown.visibility = if (devicesExpanded) View.VISIBLE else View.GONE
         deviceListScroll.layoutParams = LinearLayout.LayoutParams(
@@ -3413,7 +4125,8 @@ internal class MainActivity : ComponentActivity() {
     ): LinearLayout = Ui.column(this, false).apply {
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = Ui.dp(context, 56)
-        background = Ui.ripple(if (selected) Ui.SURFACE_ALT else Color.TRANSPARENT, Ui.dp(context, 9).toFloat())
+        background = if (inSidebar && selected) sidebarPill(radiusDp = 16, selected = true)
+            else Ui.ripple(if (selected) Ui.SURFACE_ALT else Color.TRANSPARENT, Ui.dp(context, 16).toFloat())
         setPadding(Ui.dp(context, 10), 0, Ui.dp(context, 10), 0)
         isClickable = true; isFocusable = true; isSelected = selected
         val name = item.serverName.ifBlank { "未命名设备" }
@@ -3472,7 +4185,7 @@ internal class MainActivity : ComponentActivity() {
             tab.isSelected = selected
             tab.contentDescription = "${tab.text}页签，${if (selected) "已选中" else "未选中"}"
             tab.setTextColor(if (selected) Ui.TEXT else Ui.MUTED)
-            tab.background = Ui.ripple(if (selected) Ui.SURFACE_ALT else Color.TRANSPARENT, Ui.dp(this, 24).toFloat())
+            tab.background = if (selected) sidebarPill(selected = true) else Ui.ripple(Color.TRANSPARENT, Ui.dp(this, 24).toFloat())
         }
         workspaceActions.visibility = if (showSidebarWorkspaces) View.VISIBLE else View.GONE
         historyLabel.text = when {
@@ -3515,7 +4228,11 @@ internal class MainActivity : ComponentActivity() {
             shown++
             val key = pathKey(group.path)
             val expanded = key !in collapsedPaths
-            val heading = Ui.column(this, false).apply { gravity = Gravity.CENTER_VERTICAL; background = Ui.ripple(if (expanded) Ui.SURFACE else Color.TRANSPARENT, Ui.dp(context, 7).toFloat()) }
+            val heading = Ui.column(this, false).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                background = if (expanded) sidebarPill(radiusDp = 16) else Ui.ripple(Color.TRANSPARENT, Ui.dp(context, 16).toFloat())
+                setPaddingRelative(Ui.dp(context, 6), 0, Ui.dp(context, 4), 0)
+            }
             val toggle = Ui.column(this, false).apply {
                 gravity = Gravity.CENTER_VERTICAL; setOnClickListener {
                     if (!collapsedPaths.add(key)) collapsedPaths.remove(key)
@@ -3566,7 +4283,8 @@ internal class MainActivity : ComponentActivity() {
         gravity = Gravity.CENTER_VERTICAL
         isFocusable = true
         isSelected = selected
-        background = Ui.ripple(if (selected) Ui.SURFACE_ALT else Color.TRANSPARENT, Ui.dp(context, 20).toFloat())
+        background = if (selected) sidebarPill(radiusDp = 18, selected = true)
+            else Ui.ripple(Color.TRANSPARENT, Ui.dp(context, 18).toFloat())
         setPaddingRelative(Ui.dp(context, 12), 0, Ui.dp(context, 12), 0)
         setOnClickListener { openThread(thread.id) }
         setOnLongClickListener { showSidebarThreadActions(thread); true }
@@ -3713,7 +4431,7 @@ internal class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun showDevices(anchor: View = deviceButton) {
+    private fun showDevices(anchor: View) {
         if (devicePopup?.isShowing == true) {
             devicePopup?.dismiss()
             return
@@ -3747,8 +4465,16 @@ internal class MainActivity : ComponentActivity() {
 
     private fun applyAppearance(area: AppearanceArea? = null) {
         if (mainBuilt) {
-            if (area == null || area == AppearanceArea.CHAT) mainRoot.background = appearance.drawable(AppearanceArea.CHAT)
-            if (area == null || area == AppearanceArea.SIDEBAR) sidebar.background = appearance.drawable(AppearanceArea.SIDEBAR)
+            if (area == null || area == AppearanceArea.CHAT) {
+                mainRoot.background = appearance.drawable(AppearanceArea.CHAT)
+                chatSurface.invalidate()
+                transferSurface?.invalidate()
+            }
+            val sidebarUsesChat = appearance.source(AppearanceArea.SIDEBAR) == BackgroundSource.DEFAULT
+            if (area == null || area == AppearanceArea.SIDEBAR || (area == AppearanceArea.CHAT && sidebarUsesChat)) {
+                sidebar.background = appearance.drawable(if (sidebarUsesChat) AppearanceArea.CHAT else AppearanceArea.SIDEBAR)
+                sidebarHeader.invalidate()
+            }
             if (area == null) {
                 adapter.bubbleOpacity = appearance.bubbleOpacity()
                 renderBootstrapState()
@@ -3813,7 +4539,8 @@ internal class MainActivity : ComponentActivity() {
                 listOfNotNull(
                     SettingsPage.Section(
                         "外观", actions = listOf(SettingsPage.Action("背景与透明度", { settingsPage?.showAppearance() })),
-                        toggle = SettingsPage.Toggle("深色模式", { store.darkTheme }, ::setDarkTheme),
+                        choice = SettingsPage.Choice("深色模式", DarkThemeMode.entries.map { it.label },
+                            { store.darkThemeMode.ordinal }, { setDarkThemeMode(DarkThemeMode.entries[it]) }),
                     ),
                     device?.takeUnless { it.agentId == LocalCodex.AGENT }?.let { current ->
                         SettingsPage.Section("通知", toggle = SettingsPage.Toggle(
@@ -3854,11 +4581,20 @@ internal class MainActivity : ComponentActivity() {
                     add(SettingsPage.Section("权限", actions = listOf(
                         SettingsPage.Action("工作区设置", ::showSettings) { "文件访问与审批策略" },
                     )))
+                    if (local) add(SettingsPage.Section("手机操作", actions = listOf(
+                        SettingsPage.Action("本机虚拟屏", ::showLocalPhoneControl) {
+                            if (LocalPhoneControl.enabled(this@MainActivity)) "已开启 · KernelSU" else "未开启"
+                        },
+                    )))
                     if (current != null) {
                         add(SettingsPage.Section("服务与模型", actions = buildList {
                             add(providers)
-                            if (!local) add(SettingsPage.Action("检查并更新电脑 Agent", ::confirmAgentUpdate))
-                            else if (LocalCodexDownload.updateAvailable(this@MainActivity)) {
+                            if (!local) {
+                                add(SettingsPage.Action("检查并更新电脑 Agent", ::confirmAgentUpdate))
+                                if (canCloseCodexDesktop()) {
+                                    add(SettingsPage.Action("关闭桌面 Codex", { confirmCodexDesktopClose() }))
+                                }
+                            } else if (LocalCodexDownload.updateAvailable(this@MainActivity)) {
                                 add(SettingsPage.Action("更新本机运行扩展", ::requestLocalCodexDownload))
                             }
                         }))
@@ -3982,6 +4718,73 @@ internal class MainActivity : ComponentActivity() {
         styledDialog(builder)
     }
 
+    private fun showLocalPhoneControl() {
+        val enabled = LocalPhoneControl.enabled(this)
+        if (!enabled && !LocalPhoneControl.supported(this)) {
+            toast("手机操作需要主用户、Android 11+ ARM64 与本机运行扩展 1.0.6 或更新版本")
+            return
+        }
+        if (!enabled && (running || sending || threadList.activeIds.isNotEmpty())) {
+            toast("请等本机任务结束后再开启手机操作")
+            return
+        }
+        styledDialog(MiuixDialog.Builder(this)
+            .setTitle(if (enabled) "关闭本机虚拟屏？" else "开启本机虚拟屏？")
+            .setMessage(if (enabled) "关闭后会立即释放虚拟屏并重连本机 Codex，正在运行的本机任务会停止。"
+                else "只在 KernelSU 中给 CodexRM 主应用授权，不要给本机运行扩展授权。Codex 只操作独立虚拟屏，不访问物理屏幕或截图。虚拟屏上的文字和控件状态可能随对话发送给所选的模型服务，请勿打开有敏感内容的页面。任务进行中退到后台最多保活 30 分钟。开启后本机 Codex 会重连。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton(if (enabled) "关闭" else "开启") { _, _ ->
+                LocalPhoneControl.setEnabled(this, !enabled)
+                disconnect()
+                connect()
+                settingsPage?.refreshActionSummaries()
+                toast(if (enabled) "已关闭本机虚拟屏" else "已开启；请在 KernelSU 中授权给 CodexRM")
+            })
+    }
+
+    private fun canCloseCodexDesktop(): Boolean =
+        online && currentAgent().let { it.isNotEmpty() && it != LocalCodex.AGENT } && info.optBoolean("closeCodexDesktop")
+
+    private fun confirmCodexDesktopClose(writerConflict: Boolean = false) {
+        val current = device ?: return
+        val connection = client ?: return
+        if (!canCloseCodexDesktop() || closingCodexDesktop) return
+        val requestGeneration = generation
+        val name = current.serverName.ifBlank { "当前电脑" }
+        val explanation = if (writerConflict) "会话被占用，消息草稿已保留。\n\n" else ""
+        styledDialog(MiuixDialog.Builder(this)
+            .setTitle("关闭桌面 Codex")
+            .setMessage("${explanation}关闭「$name」上的 Codex 桌面版？桌面版正在运行的任务可能会中断，CodexRM Agent 会继续运行。")
+            .setPositiveButton("确认关闭") { _, _ ->
+                if (generation != requestGeneration || device !== current || client !== connection ||
+                    !canCloseCodexDesktop() || closingCodexDesktop) return@setPositiveButton
+                val thread = currentThreadId.takeIf { readOnly && it.isNotEmpty() && it != archivedThreadId }
+                val currentOpen = openGeneration
+                closingCodexDesktop = true
+                updateSendState()
+                toast("正在关闭桌面 Codex…")
+                connection.request("codexrm/desktop/close", timeoutMs = 15_000) { result, error ->
+                    closingCodexDesktop = false
+                    if (isFinishing || isDestroyed) return@request
+                    updateSendState()
+                    if (generation != requestGeneration || device !== current) return@request
+                    when {
+                        error is RpcOutcomeUnknown -> toast("无法确认桌面 Codex 是否已退出，请在电脑上检查")
+                        error != null || result == null -> toast(error?.message ?: "关闭桌面 Codex 失败")
+                        !result.optBoolean("closed") -> toast("未找到可关闭的桌面 Codex 窗口；如仍在后台，请在电脑上退出")
+                        else -> {
+                            toast("桌面 Codex 已退出")
+                            // Reopen only the same read-only conversation. Do not resend its draft.
+                            if (thread != null && currentOpen == openGeneration && thread == currentThreadId && readOnly && online) {
+                                openThread(thread, silent = true)
+                            }
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("取消", null))
+    }
+
     private fun confirmAgentUpdate() {
         if (!online || !info.optBoolean("remoteUpdate")) { toast("电脑 Agent 离线或不支持远程更新"); return }
         styledDialog(MiuixDialog.Builder(this)
@@ -4003,14 +4806,8 @@ internal class MainActivity : ComponentActivity() {
             current.pendingAgentUpdateFrom = versionBeforeUpdate
             store.save(devices)
         }
-        val spinner = MiuixProgressView(this)
-        val column = Ui.column(this).apply {
-            setPadding(Ui.dp(context, 24), Ui.dp(context, 4), Ui.dp(context, 24), Ui.dp(context, 8))
-            gravity = Gravity.CENTER_HORIZONTAL
-            addView(spinner)
-            addView(Ui.text(context, "正在检查并校验电脑 Agent 更新…", 13f, Ui.MUTED), matchWidth(top = 12))
-        }
-        val dialog = styledDialog(MiuixDialog.Builder(this).setTitle("更新电脑 Agent").setView(column))
+        val dialog = styledDialog(MiuixDialog.Builder(this).setTitle("更新电脑 Agent")
+            .setView(updateSpinner("正在检查并校验电脑 Agent 更新…")))
         dialog.setCancelable(false)
         connection.request("codexrm/update", timeoutMs = 600_000) { result, error ->
             dialog.dismiss()
@@ -4065,21 +4862,7 @@ internal class MainActivity : ComponentActivity() {
         if (!UpdateChecker.isAvailable) return
         cancelUpdateOperation()
         val operation = updateOperation
-        val spinner = MiuixProgressView(this)
-        val column = Ui.column(this).apply {
-            setPadding(Ui.dp(context, 24), Ui.dp(context, 4), Ui.dp(context, 24), Ui.dp(context, 8))
-            gravity = Gravity.CENTER_HORIZONTAL
-            addView(spinner)
-            addView(Ui.text(context, "正在检查新版本…", 13f, Ui.MUTED), matchWidth(top = 12))
-        }
-        val dialog = styledDialog(
-            MiuixDialog.Builder(this)
-                .setTitle("检查更新")
-                .setView(column)
-                .setNegativeButton("取消") { _, _ -> cancelUpdateOperation() },
-        )
-        updateDialog = dialog
-        dialog.setOnCancelListener { if (operation == updateOperation) cancelUpdateOperation() }
+        val dialog = showUpdateOperation(operation, "检查更新", updateSpinner("正在检查新版本…"), "取消")
         updateCall = UpdateChecker.fetchLatest { latest, error ->
             if (operation != updateOperation || isDestroyed) return@fetchLatest
             updateCall = null
@@ -4098,6 +4881,22 @@ internal class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    private fun updateSpinner(message: String) = Ui.column(this).apply {
+        setPadding(Ui.dp(context, 24), Ui.dp(context, 4), Ui.dp(context, 24), Ui.dp(context, 8))
+        gravity = Gravity.CENTER_HORIZONTAL
+        addView(MiuixProgressView(context))
+        addView(Ui.text(context, message, 13f, Ui.MUTED), matchWidth(top = 12))
+    }
+
+    private fun showUpdateOperation(operation: Int, title: String, content: View, cancelLabel: String): MiuixDialog =
+        styledDialog(MiuixDialog.Builder(this)
+            .setTitle(title)
+            .setView(content)
+            .setNegativeButton(cancelLabel) { _, _ -> cancelUpdateOperation() }).also { dialog ->
+            updateDialog = dialog
+            dialog.setOnCancelListener { if (operation == updateOperation) cancelUpdateOperation() }
+        }
 
     private fun cancelUpdateOperation() {
         updateOperation++
@@ -4171,14 +4970,7 @@ internal class MainActivity : ComponentActivity() {
             addView(status, matchWidth())
             addView(progress, matchWidth(top = 16))
         }
-        val dialog = styledDialog(
-            MiuixDialog.Builder(this)
-                .setTitle("下载 ${info.component.label} ${info.versionName}")
-                .setView(column)
-                .setNegativeButton("取消下载") { _, _ -> cancelUpdateOperation() },
-        )
-        updateDialog = dialog
-        dialog.setOnCancelListener { if (operation == updateOperation) cancelUpdateOperation() }
+        val dialog = showUpdateOperation(operation, "下载 ${info.component.label} ${info.versionName}", column, "取消下载")
         updateCall = UpdateChecker.download(this, info, { value ->
             if (operation != updateOperation || isDestroyed) return@download
             progress.progress = value
@@ -4402,6 +5194,7 @@ internal class MainActivity : ComponentActivity() {
             disconnect()
         }
         conversationCache.removeAgent(target.agentId)
+        quotaPrefs.edit().remove(quotaKey(target)).apply()
         conversationPrefs.edit().remove("last:${target.agentId}").remove("seen:${target.agentId}").apply()
         TaskMonitor.enable(this, target.agentId, false)
         devices.removeAll { it.agentId == target.agentId }
@@ -4451,12 +5244,15 @@ internal class MainActivity : ComponentActivity() {
     private fun removeArchivedThread(id: String) {
         if (id.isEmpty()) return
         conversationCache.remove(currentAgent(), id)
+        backgroundTurns.forgetThread(id)
+        outboxWaitUntil.remove(OutboxTarget(id, ""))
         if (conversationPrefs.getString("last:${currentAgent()}", null) == id) {
             conversationPrefs.edit().remove("last:${currentAgent()}").apply()
         }
         // Invalidate pages requested before the archive event or response.
         threadListVersion++; threadListLoading = false
         threadList.remove(id)
+        saveConversationIndex()
         pinnedThreads = pinnedThreads.filterNot { it.id == id }
         messageQueues.remove(id)
         val resolved = requests.filterValues { it.objectAt("params").string("threadId") == id }.keys.toSet()
@@ -4473,21 +5269,51 @@ internal class MainActivity : ComponentActivity() {
         if (oldServer != null) serverInput?.setText(oldServer)
     }
 
-    private fun setDarkTheme(dark: Boolean) {
-        if (store.darkTheme == dark) return
-        store.darkTheme = dark
+    private fun setDarkThemeMode(mode: DarkThemeMode) {
+        if (store.darkThemeMode == mode) return
+        store.darkThemeMode = mode
+        applyTheme(resources.configuration)
+    }
+
+    private fun systemDark(config: Configuration): Boolean =
+        (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    private fun applyTheme(config: Configuration) {
+        val dark = store.darkThemeMode.isDark(systemDark(config))
+        if (Ui.dark == dark) return
         Ui.configure(this, dark)
         if (!mainVisible) {
             restylePairPage()
-            return
+            settingsPage?.refreshAppearance()
+        } else {
+            rebuildMainForTheme()
         }
+    }
+
+    private fun rebuildMainForTheme() {
         invalidateBackPreview()
-        saveDraft(); val savedMessages = if (mainBuilt) adapter.snapshot() else emptyList()
+        saveDraft()
+        val selectionStart = composer.selectionStart
+        val selectionEnd = composer.selectionEnd
+        val position = messageList.readingPosition()
         val reopenTransfers = transferPage != null
+        val reopenSidebar = sidebarOpen
+        val expandDevices = devicesExpanded
+        val transcriptAdapter = adapter
         closeTransfers()
-        mainBuilt = false; buildMain(); adapter.replace(savedMessages); mainVisible = true; setContentView(mainRoot)
+        messageList.adapter = null
+        transcriptAdapter.refreshTheme()
+        buildMain(transcriptAdapter)
+        messageList.restoreReadingPosition(position)
+        if (mainVisible) setContentView(mainRoot)
         if (reopenTransfers) openTransfers()
-        restoreDraft(); renderDevices(); renderWorkspaces(); renderApproval(); renderQueue(); refreshModelChoices(); updateControls()
+        devicesExpanded = expandDevices
+        restoreDraft()
+        if (selectionStart >= 0 && selectionEnd >= 0) {
+            composer.setSelection(selectionStart.coerceAtMost(composer.length()), selectionEnd.coerceAtMost(composer.length()))
+        }
+        renderDevices(); renderWorkspaces(); renderApproval(); renderQueue(); refreshModelChoices(); updateControls()
+        if (reopenSidebar && !readingMode) openSidebar()
         updateSidebarAccessibility()
         updateBackHandling()
     }
@@ -4498,16 +5324,10 @@ internal class MainActivity : ComponentActivity() {
         if (!mainBuilt) return
         val status = activeConnectionStatus()
         updateSidebarConnectionButton(status)
-        connectionButton.visibility = when {
-            currentThreadId.isNotEmpty() -> View.GONE
-            status != null -> View.VISIBLE
-            else -> View.GONE
-        }
         if (status == null) {
             connectionDialog?.dismiss()
             return
         }
-        updateConnectionButton(connectionButton, status)
         connectionDialog?.let { updateConnectionDialog(it, status) }
     }
 
@@ -4621,7 +5441,7 @@ internal class MainActivity : ComponentActivity() {
         when (action) {
             HomeAction.START_INPUT -> focusComposer()
             HomeAction.CHOOSE_WORKSPACE -> showWorkspaceChoices()
-            HomeAction.CHOOSE_DEVICE -> showDevices(welcomeSecondary.takeIf { it.isShown } ?: deviceButton)
+            HomeAction.CHOOSE_DEVICE -> showDevices(welcomeSecondary.takeIf { it.isShown } ?: topbarMenu)
             HomeAction.RETRY_CONNECTION -> {
                 if (currentAgent() == LocalCodex.AGENT) chooseLocalCodex()
                 else { disconnect(); connect(); toast("正在重新连接设备") }
@@ -4661,6 +5481,8 @@ internal class MainActivity : ComponentActivity() {
         val notice = if (cachedAt > 0) {
             val time = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(cachedAt))
             "本机记录 · $time · 等待同步"
+        } else if (cachedAt < 0) {
+            "暂无本机消息记录 · 连接后同步"
         } else if (currentAgent() == LocalCodex.AGENT) {
             when (connectionState) {
                 ConnectionState.ONLINE -> ""
@@ -4679,31 +5501,32 @@ internal class MainActivity : ComponentActivity() {
         connectionNotice.visibility = if (device != null && started && notice.isNotEmpty()) View.VISIBLE else View.GONE
         connectionNotice.setOnClickListener { showConnectionActions() }
         updateDiffButton()
-        val currentDeviceName = device?.serverName?.takeIf { it.isNotBlank() } ?: "连接设备"
-        deviceLabel.text = currentDeviceName
-        deviceButton.contentDescription = "选择设备，当前设备：$currentDeviceName，${if (online) "已连接" else "离线"}"
-        connectionDot.background = Ui.rounded(if (online) Ui.GREEN else Ui.DIM, Ui.dp(this, 3).toFloat())
         val hasOpenThread = currentThreadId.isNotEmpty()
-        val inTransfers = transferPage != null
-        deviceButton.visibility = if (hasOpenThread && !inTransfers) View.GONE else View.VISIBLE
-        topbarTitle.text = when {
-            inTransfers -> "文件传输助手"
-            hasOpenThread -> currentThread?.string("name").orEmpty().ifBlank { "无题" }
-            else -> "CodexRM"
+        topbarAvatar.setIcon(if (hasOpenThread) "chat" else "terminal")
+        topbarTitle.text = if (hasOpenThread) currentThread?.string("name").orEmpty().ifBlank { "无题" } else "CodexRM"
+        val status = when {
+            running && online -> "Codex 正在处理…"
+            online && loaded -> "设备在线"
+            online -> "正在同步…"
+            else -> "设备离线"
         }
-        val canRename = hasOpenThread && !loading && !inTransfers
-        topbarTitle.isClickable = canRename
-        topbarTitle.isFocusable = canRename
-        topbarTitle.tooltipText = if (canRename) "修改会话标题" else null
+        val deviceName = device?.serverName?.takeIf { it.isNotBlank() }
+        topbarStatus.text = if (!hasOpenThread && deviceName != null) "$status · $deviceName" else status
+        val canRename = hasOpenThread && !loading
+        topbarIdentity.apply {
+            isClickable = canRename
+            isFocusable = canRename
+            tooltipText = if (canRename) "修改会话标题" else null
+        }
         cwdLabel.text = currentCwd.ifEmpty { "点击设置工作目录" }
         workspaceButton.contentDescription = "选择工作目录，当前目录：${currentCwd.ifEmpty { "未设置" }}"
-        workspaceButton.isEnabled = online && !sending && !loading
+        workspaceButton.isEnabled = (online || workspaces.isNotEmpty()) && !sending && !loading
         welcome.visibility = if (currentThread == null && adapter.count == 0) View.VISIBLE else View.GONE
         updateWelcome()
         messageList.visibility = if (currentThread == null && adapter.count == 0) View.GONE else View.VISIBLE
         activityRow.visibility = if (running) View.VISIBLE else View.GONE
         activityText.text = if (online) "Codex 正在处理" else "等待同步任务状态"
-        composer.isEnabled = !readOnly || cachedAt > 0
+        composer.isEnabled = !readOnly || !online && archivedThreadId.isEmpty()
         val modelBlockReason = InteractionCopy.modelBlockReason(online, readOnly, running, sending, loading)
         modelButton.isEnabled = true
         modelButton.alpha = if (modelBlockReason == null) 1f else .65f
@@ -4711,14 +5534,37 @@ internal class MainActivity : ComponentActivity() {
             modelBlockReason?.let { "，当前不可用：$it" }.orEmpty()
         updateSendState()
         schedulePendingShare()
-        if (pendingOpenThread != null && !loading && !sending && !bootstrapping) {
+        if (bootstrapAfterSend && online && !sending) {
+            bootstrapAfterSend = false
+            handler.post { bootstrap() }
+        }
+        scheduleOutboxDrain()
+        val pendingOpen = pendingOpenThread
+        if (pendingOpen != null && !loading && !sending && !bootstrapping &&
+            !(backgroundTargets(pendingOpen.threadId) && backgroundSent)) {
             handler.removeCallbacks(processPendingOpen)
             handler.post(processPendingOpen)
         }
     }
 
+    private fun scheduleOutboxDrain() {
+        handler.removeCallbacks(sendWaiting)
+        if (!canDrainOutbox() || backgroundDelivery != null) return
+        if (nextVisibleSend() != null || outbox.nextOther(composerBinding, ::pathKey, ::canTryOtherSend) != null) {
+            handler.post(sendWaiting)
+        } else if (outbox.nextOther(composerBinding, ::pathKey) { canTryOtherTarget(it) && target(it) in outboxWaitUntil } != null) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val delay = outboxWaitUntil.values.filter { it > now }.minOrNull()?.minus(now) ?: return
+            handler.postDelayed(sendWaiting, delay)
+        }
+    }
+
     private fun updateSendState() {
         if (!mainBuilt || !::sendButton.isInitialized) return
+        val command = PlanCommand.parse(composer.text.toString())
+        val canSwitchMode = composer.isEnabled && !loading && !sending
+        modeButton.visibility = if (composerMode() == ComposerMode.PLAN) View.VISIBLE else View.GONE
+        modeButton.isEnabled = canSwitchMode
         val hasPayload = composer.text.isNotBlank() || attachmentFiles.isNotEmpty()
         val editingQueuedMessage = editingQueueDraft == composerBinding
         val sendState = SendUiState(
@@ -4736,34 +5582,47 @@ internal class MainActivity : ComponentActivity() {
             attachmentsSupported = info.has("attachments"),
         )
         val localBlock = if (online && loaded && !readOnly) localModelBlockReason() else null
+        val canWait = composer.text.isNotBlank() && attachmentFiles.isEmpty() && canQueueText() &&
+            !loading && !preparingAttachments && !editingQueuedMessage && currentThreadId !in deletingThreads
         val blockReason = when {
+            command?.prompt?.isEmpty() == true && canSwitchMode -> null
+            canWait -> null
             providerUnavailable -> providerSwitchHint
             else -> localBlock ?: InteractionCopy.sendBlockReason(sendState)
         }
-        steerButton.visibility = if (running) View.VISIBLE else View.GONE
-        steerButton.isEnabled = running && !providerUnavailable && localBlock == null && InteractionCopy.sendBlockReason(sendState, steer = true) == null
+        val showStop = running && !readOnly
+        queueSendLabel = if (showStop && hasPayload && blockReason == null && command?.prompt != "") {
+            if (canWait) "等待发送" else "排队发送"
+        } else null
+        steerFromMenu = showStop && command == null && !providerUnavailable && localBlock == null &&
+            InteractionCopy.sendBlockReason(sendState, steer = true) == null
         val showContinue = canContinueTurn()
         continueButton.visibility = if (showContinue) View.VISIBLE else View.GONE
         continueButton.isEnabled = showContinue && online && loaded && !loading && !sending && currentThreadId !in deletingThreads
         continueButton.alpha = if (continueButton.isEnabled) 1f else .35f
-        sendButton.visibility = View.VISIBLE
-        sendButton.isEnabled = blockReason == null
+        sendButton.visibility = if (showStop) View.GONE else View.VISIBLE
+        sendButton.isEnabled = !showStop && blockReason == null
+        stopButton.visibility = if (showStop) View.VISIBLE else View.GONE
+        stopButton.isEnabled = showStop && online && !sending && !loading && activeTurnId.isNotEmpty()
         sendButton.alpha = if (sendButton.isEnabled) 1f else .35f
         val sendAction = when {
+            command?.prompt?.isEmpty() == true -> "切换计划模式"
+            canWait -> "等待发送"
             running -> "排队发送"
             else -> "发送消息"
         }
-        sendButton.contentDescription = sendAction + blockReason?.let { "，当前不可用：$it" }.orEmpty()
+        sendButton.contentDescription = sendAction + blockReason?.takeIf { hasPayload }?.let { "，当前不可用：$it" }.orEmpty()
         sendHint.text = blockReason.orEmpty()
         sendHint.visibility = if (blockReason != null && (hasPayload || readOnly || providerUnavailable || localBlock != null || preparingAttachments || sending)) View.VISIBLE else View.GONE
-        stopButton.visibility = if (running && !readOnly) View.VISIBLE else View.GONE
+        closeCodexDesktopButton.visibility = if (readOnly && currentThreadId.isNotEmpty() &&
+            currentThreadId != archivedThreadId && canCloseCodexDesktop()) View.VISIBLE else View.GONE
+        closeCodexDesktopButton.isEnabled = !closingCodexDesktop
         // Keep the button clickable when merely offline or unsupported so a tap explains
         // why (a disabled button gave Android 12 users silent "no response"); dim it instead.
         attachButton.isEnabled = !sending && !loading && !readOnly && !preparingAttachments && !editingQueuedMessage
         val attachReady = attachButton.isEnabled && online && loaded && info.has("attachments")
         attachButton.alpha = if (attachReady) 1f else .35f
         if (!attachReady) attachmentSheet?.dismiss()
-        stopButton.isEnabled = !readOnly && online && !sending && !loading
     }
 
     private fun persistOutbox() {
@@ -4795,10 +5654,20 @@ internal class MainActivity : ComponentActivity() {
     private fun renderOutbox() {
         if (!mainBuilt) return
         outboxArea.removeAllViews()
-        val pending = outbox.values()
+        val matching = outbox.matching(composerBinding, ::pathKey)
+        adapter.setPendingRows(matching.filterNot { it.continuation }.map { value ->
+                ChatMessage(value.id, MessageKind.USER, "", value.submittedText.trim().ifEmpty {
+                    value.files.joinToString("\n") { it.string("name") }
+                }, sentAt = value.createdAt, delivery = when (value.stage) {
+                    PendingSendStage.QUEUED -> Delivery.QUEUED
+                    PendingSendStage.REJECTED -> Delivery.REJECTED
+                    PendingSendStage.WAITING -> Delivery.SENDING
+                    PendingSendStage.UNCONFIRMED -> Delivery.UNKNOWN
+                })
+            })
+        val pending = outbox.values().filter { it.stage == PendingSendStage.UNCONFIRMED && (it !in matching || it.continuation) }.takeLast(2)
         outboxArea.visibility = if (pending.isEmpty()) View.GONE else View.VISIBLE
         pending.forEach { value ->
-            val waiting = value.id == activePendingSendId && value.stage == PendingSendStage.WAITING
             val preview = value.submittedText.trim().ifEmpty { value.files.firstOrNull()?.string("name").orEmpty() }.take(80)
             val target = if (value.threadId.isNotEmpty()) "会话 ${value.threadId}" else "新会话 · ${value.cwd}"
             val row = Ui.column(this).apply {
@@ -4806,19 +5675,46 @@ internal class MainActivity : ComponentActivity() {
                 minimumHeight = Ui.dp(context, 56)
                 background = Ui.ripple(Ui.SURFACE, Ui.dp(context, 12).toFloat(), Ui.BORDER)
                 isFocusable = true
-                contentDescription = "${if (waiting) "等待发送确认" else "发送状态未确认"}：$preview"
+                contentDescription = "发送状态未确认：$preview"
                 setOnClickListener { showPendingSend(value.id) }
             }
-            row.addView(Ui.text(this, if (waiting) "等待设备确认发送…" else "发送状态未确认 · 不会自动重发", 12f, if (waiting) Ui.MUTED else Ui.DANGER, true))
+            row.addView(Ui.text(this, "发送状态未确认 · 不会自动重发", 12f, Ui.DANGER, true))
             row.addView(Ui.text(this, "$target\n$preview", 12f, Ui.MUTED).apply { maxLines = 3 })
             outboxArea.addView(row, matchWidth(bottom = 8))
         }
     }
 
+    private fun pendingLabel(stage: PendingSendStage): String = when (stage) {
+        PendingSendStage.QUEUED -> "等待发送"
+        PendingSendStage.REJECTED -> "未发送"
+        PendingSendStage.UNCONFIRMED -> "状态未确认"
+        PendingSendStage.WAITING -> "发送中"
+    }
+
     private fun showPendingSend(id: String) {
         val value = outbox.get(id) ?: return
-        if (id == activePendingSendId && value.stage == PendingSendStage.WAITING) {
+        if (value.stage == PendingSendStage.WAITING) {
             toast("请求仍在等待设备确认")
+            return
+        }
+        if (value.stage == PendingSendStage.QUEUED) {
+            val dialog = MiuixDialog.Builder(this).setTitle("消息等待发送")
+                .setMessage("尚未提交到设备。设备连接且此会话可发送后会自动发送。\n\n${value.submittedText.take(500)}")
+                .setPositiveButton("取消发送") { _, _ -> cancelQueuedMessage(value) }
+                .setNegativeButton("保留消息", null)
+            if (value.threadId.isNotEmpty() && value.threadId != currentThreadId) {
+                dialog.setNeutralButton("打开会话") { _, _ -> openThread(value.threadId) }
+            } else if (value.threadId.isEmpty() && pathKey(value.cwd) != pathKey(currentCwd)) {
+                dialog.setNeutralButton("切换工作区") { _, _ -> selectWorkspace(value.cwd) }
+            }
+            styledDialog(dialog)
+            return
+        }
+        if (value.stage == PendingSendStage.REJECTED) {
+            styledDialog(MiuixDialog.Builder(this).setTitle("消息未发送")
+                .setMessage("设备没有接受这条消息。可以重试或取消。\n\n${value.submittedText.take(500)}")
+                .setPositiveButton("重试") { _, _ -> requeuePendingSend(value) }
+                .setNegativeButton("取消发送") { _, _ -> cancelQueuedMessage(value) })
             return
         }
         val dialog = MiuixDialog.Builder(this)
@@ -4832,12 +5728,14 @@ internal class MainActivity : ComponentActivity() {
 
     private fun preservePendingDraft(value: PendingSend) {
         val workspace = if (value.threadId.isEmpty()) pathKey(value.cwd) else null
+        if (value.continuation) return
         val saved = store.draft(value.agentId, value.threadId, workspace)
-        store.saveDraft(value.agentId, value.threadId, OutboxRecovery.draft(saved, listOf(value)), workspace)
+        store.saveDraft(value.agentId, value.threadId, ComposerText.afterFailedSend(saved, value.submittedText), workspace)
     }
 
     private fun verifyPendingSend(value: PendingSend) {
-        preservePendingDraft(value)
+        if (!outbox.canActOn(value, PendingSendStage.UNCONFIRMED)) { toast("消息状态已变化，请重新打开"); return }
+        if (!value.queuedSubmission) preservePendingDraft(value)
         if (value.threadId.isNotEmpty()) {
             if (sending || loading) { toast("请等待当前请求完成后核对"); return }
             openThread(value.threadId)
@@ -4847,18 +5745,31 @@ internal class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun requeuePendingSend(value: PendingSend) {
+        if (!outbox.requeue(value)) { toast("消息状态已变化，请重新打开"); return }
+        if (!store.savePendingSends(value.agentId, outbox.values())) {
+            outbox.update(value)
+            toast("无法保存重试状态")
+        }
+        updateControls()
+    }
+
     private fun retryPendingSend(value: PendingSend) {
+        if (!outbox.canActOn(value, PendingSendStage.UNCONFIRMED)) { toast("消息状态已变化，请重新打开"); return }
+        if (value.queuedSubmission) { requeuePendingSend(value); return }
         if (outbox.matching(composerBinding, ::pathKey).none { it.id == value.id }) {
             toast("先打开对应会话并核对内容")
             return
         }
         preservePendingDraft(value)
         restoreDraft(ComposerRestoreToken(composerBinding, composerEditVersion))
+        value.mode?.let { store.saveComposerMode(composerBinding, pathKey(composerBinding.cwd), it) }
         outbox.confirmed(value.id); persistOutbox()
         sendMessage(value.steer && running)
     }
 
     private fun resolvePendingSend(value: PendingSend) {
+        if (!outbox.canActOn(value, PendingSendStage.UNCONFIRMED)) { toast("消息状态已变化，请重新打开"); return }
         preservePendingDraft(value)
         outbox.confirmed(value.id); persistOutbox()
         restoreDraft(ComposerRestoreToken(composerBinding, composerEditVersion))
@@ -4899,6 +5810,15 @@ internal class MainActivity : ComponentActivity() {
         val previous = composerRestoreToken
         val binding = ComposerBinding(currentAgent(), "", currentCwd)
         if (binding != composerBinding) {
+            // Only an unassigned workspace can follow discovery of the device default.
+            if (previous.binding.cwd.isEmpty() && binding.cwd.isNotEmpty()) {
+                store.composerMode(previous.binding, pathKey(previous.binding.cwd))?.let { mode ->
+                    if (store.composerMode(binding, pathKey(binding.cwd)) == null) store.saveComposerMode(binding, pathKey(binding.cwd), mode)
+                    store.saveComposerMode(previous.binding, pathKey(previous.binding.cwd), null)
+                }
+                outbox.moveQueued(previous.binding, binding, ::pathKey)
+                persistOutbox()
+            }
             composerBinding = binding
             composerRestoreToken = previous.copy(binding = binding)
         }
@@ -4948,23 +5868,25 @@ internal class MainActivity : ComponentActivity() {
         latestButton.visibility = View.GONE
     }
 
-    private fun openCachedThread(id: String): Boolean {
-        val cached = conversationCache.read(currentAgent(), id) ?: return false
-        val thread = cached.optJSONObject("thread") ?: return false
+    private fun openCachedThread(id: String, archived: Boolean = false): Boolean {
+        val cached = conversationCache.read(currentAgent(), id)
+        val thread = cached?.optJSONObject("thread") ?: threads.firstOrNull { it.id == id }?.let {
+            JSONObject().put("id", it.id).put("name", it.title).put("cwd", it.cwd)
+        } ?: return false
         if (thread.string("id") != id) return false
         currentThread = thread
         currentThreadId = id
         restoreThreadId = id
         currentCwd = thread.string("cwd").ifBlank { currentCwd }
         clearTranscript()
-        cachedAt = cached.optLong("savedAt")
-        running = false
-        activeTurnId = ""
-        readOnly = true
+        cachedAt = cached?.optLong("savedAt")?.takeIf { it > 0 } ?: -1L
+        readOnly = archived || cached?.optBoolean("readOnly") == true
+        archivedThreadId = if (archived) id else ""
         historyCursor = null
         val turns = thread.arrayAt("turns")
         for (index in 0 until turns.length()) turns.optJSONObject(index)?.let(::renderTurn)
-        latestDiff = cached.string("diff").ifBlank { latestDiff }
+        running = false; activeTurnId = ""
+        latestDiff = cached?.string("diff").orEmpty().ifBlank { latestDiff }
         rebindComposer(ComposerBinding(currentAgent(), id, currentCwd))
         restoreDraft(composerRestoreToken)
         acceptShareForThread(id)
@@ -4975,12 +5897,38 @@ internal class MainActivity : ComponentActivity() {
         return true
     }
 
+    private fun saveConversationIndex() {
+        currentAgent().takeIf(String::isNotEmpty)?.let { agent ->
+            conversationCache.writeIndex(agent, ConversationIndex(threads, workspaces))
+        }
+    }
+
+    /** Persist confirmed items immediately; a later authoritative snapshot can fill omitted details. */
+    private fun cacheTurn(turn: JSONObject, acknowledgedText: String = "") {
+        val thread = currentThread ?: return
+        val id = turn.string("id")
+        if (id.isEmpty() || thread.string("id") != currentThreadId || archivedThreadId == currentThreadId) return
+        val liveItems = adapter.snapshot().filter { it.turnId == id }.mapNotNull { row ->
+            val item = items[row.id]
+            val buffer = deltaBuffers["${row.id}:text"]?.takeIf { it.turnId == id }
+            if (buffer == null) item else cachedReplyItem(item, row.id, buffer.type, row.body) ?: item
+        }
+        thread.put("turns", mergeCachedTurn(thread, turn, liveItems, acknowledgedText).arrayAt("turns"))
+        cacheConversation(thread)
+    }
+
     private fun cacheConversation(thread: JSONObject) {
         val id = thread.string("id")
         if (id.isBlank() || id != currentThreadId) return
-        val snapshot = JSONObject().put("thread", thread)
-            .put("savedAt", System.currentTimeMillis()).put("diff", latestDiff)
-        conversationCache.write(currentAgent(), id, snapshot.toString())
+        val serialized = JSONObject().put("thread", cachedThreadTail(thread))
+            .put("savedAt", System.currentTimeMillis()).put("diff", latestDiff.take(120_000)).put("readOnly", readOnly).toString()
+        conversationCache.update(currentAgent(), id) { previous ->
+            val snapshot = JSONObject(serialized)
+            val tail = snapshot.getJSONObject("thread")
+            val restored = previous?.optJSONObject("thread")?.let { preserveCachedReplyText(tail, it) }
+            if (restored != null && restored !== tail) snapshot.put("thread", cachedThreadTail(restored))
+            snapshot
+        }
     }
 
     private fun finishReasoning(id: String, interrupted: Boolean, duration: Long = -1) {
@@ -5039,26 +5987,42 @@ internal class MainActivity : ComponentActivity() {
         if (device == null) { toast("请先配对一台电脑"); return }
         composer.clearFocus()
         WindowCompat.getInsetsController(window, mainRoot).hide(WindowInsetsCompat.Type.ime())
-        chatBody.visibility = View.GONE
         val page = transfers.createPage()
+        val surface = ChatHeaderSurface(this, page, wallpaperHost = mainRoot).apply {
+            // Put the transfer controls below the header while moving both as one layer.
+            page.layoutParams = (page.layoutParams as FrameLayout.LayoutParams).apply {
+                topMargin = Ui.dp(this@MainActivity, ChatHeaderSurface.HEIGHT_DP)
+            }
+            addHeader(buildTopbar(forTransfers = true))
+        }
+        val host = FrameLayout(this).apply {
+            // Do not send touches through the revealed part of the chat during a swipe.
+            isClickable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            addView(surface, backPageParams())
+        }
         transferPage = page
-        contentRoot.addView(page, LinearLayout.LayoutParams(-1, 0, 1f))
-        topbar.visibility = View.VISIBLE
+        transferSurface = surface
+        chatSurface.visibility = View.INVISIBLE
+        mainRoot.addView(host, mainRoot.indexOfChild(chatSurface) + 1, backPageParams())
+        updateTopbarLayout()
         updateControls()
         updateBackHandling()
     }
 
     private fun closeTransfers() {
         val page = transferPage ?: return
+        if (backGesture?.target == BackTarget.TRANSFERS) invalidateBackPreview()
         transferPage = null
         if (page.hasFocus()) {
             page.findFocus()?.clearFocus()
             WindowCompat.getInsetsController(window, mainRoot).hide(WindowInsetsCompat.Type.ime())
         }
-        contentRoot.removeView(page)
+        (transferSurface?.parent as? View)?.let(mainRoot::removeView)
+        transferSurface = null
         transfers.detachPage()
-        chatBody.visibility = View.VISIBLE
-        topbar.visibility = if (readingMode) View.GONE else View.VISIBLE
+        chatSurface.visibility = View.VISIBLE
+        updateTopbarLayout()
         updateControls()
         updateBackHandling()
     }
@@ -5318,11 +6282,7 @@ internal class MainActivity : ComponentActivity() {
                 }, index, matchWidth())
             }
         }
-        query.addTextChangedListener(object : android.text.TextWatcher {
-            override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) = matches()
-            override fun afterTextChanged(text: android.text.Editable?) = Unit
-        })
+        query.doOnTextChanged { _, _, _, _ -> matches() }
     }
 
     private fun loadConversationPins() {
@@ -5534,8 +6494,15 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun showMessageActions(message: ChatMessage) {
+        if (message.kind == MessageKind.ASSISTANT && message.presentation().rows.isNotEmpty()) {
+            val text = message.presentation().text
+            styledDialog(MiuixDialog.Builder(this).setItems(arrayOf("复制回复", "朗读回复")) { _, index ->
+                if (index == 0) copyMessage(text) else replySpeech.toggle(message.id, text)
+            })
+            return
+        }
         if (message.kind != MessageKind.USER || message.turnId.isEmpty() || !online || running || loading || sending || archivedThreadId.isNotEmpty()) {
-            copyMessage(message.body)
+            copyMessage(message.presentation().text)
             return
         }
         val actions = linkedMapOf<String, () -> Unit>(
@@ -5625,8 +6592,12 @@ internal class MainActivity : ComponentActivity() {
 
     private fun updateDiffButton() {
         if (!::diffButton.isInitialized) return
-        diffButton.visibility = if (latestDiff.isNotBlank() && currentThreadId.isNotEmpty()) View.VISIBLE else View.GONE
-        if (diffButton.visibility == View.VISIBLE) {
+        val visible = if (latestDiff.isNotBlank() && currentThreadId.isNotEmpty()) View.VISIBLE else View.GONE
+        if (diffButton.visibility != visible) {
+            diffButton.visibility = visible
+            updateTopbarLayout()
+        }
+        if (visible == View.VISIBLE) {
             val files = diffFiles(latestDiff)
             diffButton.text = "本轮改动 · ${files.size} 个文件  +${files.sumOf { it.added }}  −${files.sumOf { it.removed }}"
         }
@@ -5756,6 +6727,7 @@ internal class MainActivity : ComponentActivity() {
 
 
     private fun currentBackTarget(): BackTarget? = when {
+        mainVisible && quotaOverlay != null -> BackTarget.QUOTA
         mainVisible && sidebarOpen && devicesExpanded -> BackTarget.DEVICES
         mainVisible && sidebarOpen -> BackTarget.SIDEBAR
         mainVisible && transferPage != null -> BackTarget.TRANSFERS
@@ -5764,6 +6736,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun performBack(target: BackTarget) = when (target) {
+        BackTarget.QUOTA -> closeQuota()
         BackTarget.DEVICES -> toggleDevices()
         BackTarget.SIDEBAR -> closeSidebar()
         BackTarget.TRANSFERS -> closeTransfers()
@@ -5771,13 +6744,15 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun startBackGesture(progress: Float, fromRightEdge: Boolean) {
-        if (backGesture != null) finishBackGesture(commit = backGesture?.completion != null)
+        backGesture?.let { finishBackGesture(commit = it.completingBack) }
         val target = currentBackTarget() ?: return
+        val direction = if (fromRightEdge) -1 else 1
         val preview = when (target) {
+            BackTarget.QUOTA -> null
             BackTarget.DEVICES -> panelBackPreview(deviceDropdown, -Ui.dp(this, 16).toFloat())
             BackTarget.SIDEBAR -> sidebarBackPreview()
-            BackTarget.TRANSFERS -> null
-            BackTarget.PAIR -> pairBackPreview(if (fromRightEdge) -1 else 1)
+            BackTarget.TRANSFERS -> transferBackPreview(direction)
+            BackTarget.PAIR -> pairBackPreview(direction)
         }
         backGesture = BackGesture(target, preview)
         progressBackGesture(progress)
@@ -5813,6 +6788,24 @@ internal class MainActivity : ComponentActivity() {
     private fun backPageParams() = FrameLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
     )
+
+    private fun transferBackPreview(direction: Int): BackPreview? {
+        val surface = transferSurface?.takeIf { it.width > 0 } ?: return null
+        val previousAccessibility = chatSurface.importantForAccessibility
+        val previousFocusability = chatSurface.descendantFocusability
+        chatSurface.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        chatSurface.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        chatSurface.visibility = View.VISIBLE
+        return BackPreview(
+            draw = { progress -> surface.translationX = direction * surface.width * progress },
+            restore = { committing ->
+                surface.translationX = 0f
+                if (!committing) chatSurface.visibility = View.INVISIBLE
+                chatSurface.importantForAccessibility = previousAccessibility
+                chatSurface.descendantFocusability = previousFocusability
+            },
+        )
+    }
 
     private fun pairBackPreview(direction: Int): BackPreview? {
         val page = pairPage ?: return null
@@ -5856,19 +6849,42 @@ internal class MainActivity : ComponentActivity() {
             currentBackTarget()?.let(::performBack)
             return
         }
-        val preview = gesture.preview
-        if (gesture.invalidated || gesture.completion != null || preview == null || gesture.progress >= 1f) {
-            finishBackGesture(commit = true)
+        if (gesture.completion != null) {
+            if (!gesture.completingBack) {
+                finishBackGesture(commit = false)
+                currentBackTarget()?.let(::performBack)
+            }
             return
         }
-        // The platform may commit before handing us progress 1 (for example after a fling).
-        val completion = ValueAnimator.ofFloat(gesture.progress, 1f).apply {
-            duration = (150 * (1f - gesture.progress)).toLong().coerceIn(50, 150)
+        settleBackGesture(gesture, commit = true)
+    }
+
+    private fun cancelSystemBack() {
+        val gesture = backGesture ?: return
+        if (gesture.target == BackTarget.TRANSFERS && gesture.completion == null) {
+            settleBackGesture(gesture, commit = false)
+        } else {
+            finishBackGesture(commit = false)
+        }
+    }
+
+    private fun settleBackGesture(gesture: BackGesture, commit: Boolean) {
+        val endProgress = if (commit) 1f else 0f
+        val preview = gesture.preview
+        if (gesture.invalidated || preview == null || gesture.progress == endProgress) {
+            finishBackGesture(commit)
+            return
+        }
+        // The platform may invoke before reaching the end of the slide (e.g. on a fling).
+        val distance = kotlin.math.abs(endProgress - gesture.progress)
+        val completion = ValueAnimator.ofFloat(gesture.progress, endProgress).apply {
+            duration = (150 * distance).toLong().coerceIn(50, 150)
             addUpdateListener { preview.draw(it.animatedValue as Float) }
             addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) = finishBackGesture(commit = true)
+                override fun onAnimationEnd(animation: Animator) = finishBackGesture(commit)
             })
         }
+        gesture.completingBack = commit
         gesture.completion = completion
         completion.start()
     }

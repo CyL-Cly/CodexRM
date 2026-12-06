@@ -14,9 +14,20 @@ internal class MathTextView(context: Context) : TextView(context) {
     var formulaWidth = 0
         private set
 
+    var wrapWidthPercent = 100
+        set(value) {
+            if (field == value) return
+            field = value
+            requestLayout()
+        }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        formulaWidth = MeasureSpec.getSize(widthMeasureSpec) - totalPaddingLeft - totalPaddingRight
-        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        // Use the current layout pass, not the ListView's previously laid-out width.
+        val size = MeasureSpec.getSize(widthMeasureSpec)
+        val limit = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.AT_MOST) size * wrapWidthPercent / 100 else size
+        formulaWidth = limit - totalPaddingLeft - totalPaddingRight
+        val spec = if (limit == size) widthMeasureSpec else MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST)
+        super.onMeasure(spec, heightMeasureSpec)
     }
 
     fun horizontalOverflowAt(x: Float, y: Float): HorizontalOverflow? {

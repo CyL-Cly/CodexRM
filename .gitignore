@@ -37,9 +37,10 @@ docs/provider-models-*.md
 .DS_Store
 Thumbs.db
 
-# Keep only the top-level README under version control
+# Track only explicitly listed Markdown files
 *.[mM][dD]
 !/README.md
+!/docs/website.md
 
 # Local HiUI skills, generated runtime and frontend build output
 /.agents/skills/

@@ -27,6 +27,12 @@ internal class ModelCatalog(result: JSONObject = JSONObject(), localOnly: Boolea
         runtimeId.isNotEmpty() && (it.id == runtimeId || it.runtimeId == runtimeId)
     }?.id ?: runtimeId.takeIf { it.startsWith("ccswitch_") }.orEmpty()
 
+    fun defaultModel(): String = providers.firstOrNull { it.id.isEmpty() }?.models?.let { rows ->
+        (0 until rows.length()).mapNotNull(rows::optJSONObject)
+            .firstOrNull { it.optBoolean("isDefault") && !it.optBoolean("hidden") }
+            ?.let { it.string("model").ifEmpty { it.string("id") } }
+    }.orEmpty()
+
     fun threadProviderId(thread: JSONObject): String =
         thread.string("codexrmProvider").ifEmpty { providerId(thread.string("modelProvider")) }
 

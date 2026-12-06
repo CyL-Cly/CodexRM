@@ -34,7 +34,7 @@ internal object UiReviewCheck {
                 save(emptyList())
                 selectedId = ""
                 legacySystemWarningShown = true
-                darkTheme = true
+                darkThemeMode = DarkThemeMode.ON
             }
             val density = context.resources.displayMetrics.density
             val fontScale = context.resources.configuration.fontScale
@@ -114,10 +114,12 @@ internal object UiReviewCheck {
             clickText(if (originalShareMode) "直接加入新会话草稿" else "每次选择去向")
             check(DeviceStore(screen).shareToNewDraft == originalShareMode) { "Share mode was not restored" }
             clickText("深色模式")
+            clickText("关闭")
             capture("03c-settings-light")
-            check(!DeviceStore(screen).darkTheme) { "Light theme was not saved" }
+            check(DeviceStore(screen).darkThemeMode == DarkThemeMode.OFF && !Ui.dark) { "Light theme was not saved" }
             clickText("深色模式")
-            check(DeviceStore(screen).darkTheme) { "Dark theme was not saved" }
+            clickText("开启")
+            check(DeviceStore(screen).darkThemeMode == DarkThemeMode.ON && Ui.dark) { "Dark theme was not saved" }
             clickText("电脑 Agent 设置")
             capture("03d-agent-settings")
             expectAbsent("后台任务通知")
@@ -287,37 +289,40 @@ internal object UiReviewCheck {
 
     private fun verifyRunningComposer() {
         val composer = field("composer").get(screen) as EditText
-        val steer = field("steerButton").get(screen) as View
+        val mode = field("modeButton").get(screen) as View
         val send = field("sendButton").get(screen) as View
         val stop = field("stopButton").get(screen) as View
         val model = field("modelButton").get(screen) as TextView
         val modelSlot = model.parent as View
-        val toolbar = send.parent as View
+        val sendSlot = send.parent as View
+        val toolbar = modelSlot.parent as View
         val info = field("info").get(screen) as JSONObject
         val previousModel = field("selectedModelOption").get(screen)
         val previousEffort = field("effortSelection").get(screen)
         val example = ModelOption("", "gpt-6.2-sol", "gpt-6.2-sol", "high", listOf("high"))
         fun checkToolbarBounds() {
-            check(steer.parent === stop.parent && steer.parent === send.parent)
-            check(modelSlot.right <= steer.left && steer.right <= stop.left && stop.right <= send.left)
-            check(send.right <= toolbar.width && send.width == Ui.dp(screen, 48)) { "Send button was clipped" }
-            check(steer.height == send.height)
+            check(stop.parent === sendSlot && stop.left == 0 && stop.right == sendSlot.width)
+            check(stop.width == Ui.dp(screen, 48) && stop.height == stop.width) { "Stop button was clipped" }
             check(model.width == minOf(Ui.dp(screen, 80), modelSlot.width)) { "Model slot changed size based on its label" }
         }
         onMain {
-            check(steer.visibility == View.GONE && model.visibility == View.VISIBLE)
+            check(send.visibility == View.VISIBLE && stop.visibility == View.GONE && mode.visibility == View.GONE)
+            check(model.visibility == View.VISIBLE)
             set("selectedModelOption", example)
             set("effortSelection", "high")
             invoke("updateModelButton")
             check(model.text.toString() == "6.2-sol")
             set("running", true)
+            set("activeTurnId", "ui-active-turn")
             invoke("updateControls")
-            check(steer.visibility == View.VISIBLE && !steer.isEnabled)
+            check(stop.visibility == View.VISIBLE && send.visibility == View.GONE)
+            check(field("queueSendLabel").get(screen) == null && field("steerFromMenu").get(screen) == false)
             composer.setText("补充当前任务")
-            check(steer.isEnabled && send.isEnabled && send.contentDescription == "排队发送")
+            check(stop.isEnabled && !send.isEnabled)
+            check(field("queueSendLabel").get(screen) == "排队发送" && field("steerFromMenu").get(screen) == true)
         }
-        expectText("立即发送")
-        expectAbsent("发送优先指令")
+        expectText("停止任务")
+        expectAbsent("立即发送")
         capture("05c-running-composer")
         val toolbarWidthParam = toolbar.layoutParams.width
         val narrowWidth = minOf(toolbar.width, Ui.dp(screen, 274)) // 320 dp window minus composer gutters and padding.
@@ -343,16 +348,19 @@ internal object UiReviewCheck {
             invoke("updateModelButton")
             info.put("messageQueue", false)
             invoke("updateControls")
-            check(steer.isEnabled && !send.isEnabled)
+            check(field("queueSendLabel").get(screen) == null && field("steerFromMenu").get(screen) == true)
+            check(stop.isEnabled && !send.isEnabled)
             set("sending", true)
             invoke("updateControls")
-            check(!steer.isEnabled && !send.isEnabled)
+            check(field("steerFromMenu").get(screen) == false && !stop.isEnabled && !send.isEnabled)
             set("sending", false)
             info.put("messageQueue", true)
             set("running", false)
+            set("activeTurnId", "")
             composer.setText("")
             invoke("updateControls")
-            check(steer.visibility == View.GONE && model.visibility == View.VISIBLE)
+            check(send.visibility == View.VISIBLE && stop.visibility == View.GONE && mode.visibility == View.GONE)
+            check(model.visibility == View.VISIBLE)
         }
     }
 

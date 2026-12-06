@@ -4,7 +4,8 @@ param(
     [ValidateSet('Agent', 'Server', 'All')][string]$Target = 'All',
     [switch]$Interactive,
     [string]$WxBotImageLock,
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+    [string]$UpdateOrigin
 )
 $ErrorActionPreference = 'Stop'
 $buildRoot = Split-Path -Parent $PSScriptRoot
@@ -36,6 +37,8 @@ if ($Interactive) {
     } while ($targetChoice -notin @('1', '2', '3'))
     $Target = switch ($targetChoice) { '1' { 'Agent' }; '2' { 'Server' }; '3' { 'All' } }
 }
+
+if ($Target -ne 'Server') { $UpdateOrigin = Resolve-DesktopUpdateOrigin $UpdateOrigin }
 
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
     throw 'Go was not found. Install Go 1.24+ and add it to PATH before building.'
@@ -74,7 +77,7 @@ try {
         Write-Host ''
         Write-Host "Building $component for $env:GOOS/$env:GOARCH..."
         $componentLdflags = $ldflags
-        if ($component -eq 'agent') { $componentLdflags += (Get-ReleaseUpdateLinkerFlags) }
+        if ($component -eq 'agent') { $componentLdflags += (Get-ReleaseUpdateLinkerFlags $UpdateOrigin) }
         if (-not $Linux -and $component -eq 'agent') { $componentLdflags += ' -H=windowsgui' }
         if ($Linux -and $component -eq 'agent' -and $wxbotLock64) {
             $componentLdflags += " -X github.com/CyL-Cly/CodexRM-Agent/internal/agenthost.wxReleaseImageLock=$wxbotLock64"
@@ -82,6 +85,7 @@ try {
         $module = $script:CodexRMComponentModules[$component]
         Invoke-CodexRMGo build -mod=readonly -trimpath -ldflags $componentLdflags -o $outputPath "$module/cmd/codexrm-$component"
         if ($LASTEXITCODE) { throw "$component build failed for $env:GOOS/$env:GOARCH (exit code $LASTEXITCODE)." }
+        if ($component -eq 'agent') { Assert-ReleaseOriginEmbedded $outputPath $UpdateOrigin }
         Write-Host "Built: $outputPath"
     }
 } finally {

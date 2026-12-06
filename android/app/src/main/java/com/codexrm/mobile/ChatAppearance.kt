@@ -26,7 +26,7 @@ internal enum class AppearanceArea(val key: String, val title: String, val defau
     CHAT("chat", "聊天背景", 78), SIDEBAR("sidebar", "侧边栏图片", 85), SETTINGS("settings", "设置背景", 86);
 
     fun baseColor(): Int = when {
-        this == CHAT && Ui.dark -> android.graphics.Color.BLACK
+        this == CHAT -> TelegramChatStyle.wallpaperBase
         this == SIDEBAR && Ui.dark -> 0xff212121.toInt()
         this == SIDEBAR -> Ui.SIDEBAR
         else -> Ui.BACKGROUND
@@ -106,7 +106,8 @@ internal class ChatAppearance(context: Context, private val changed: (Appearance
 
     fun bitmap(area: AppearanceArea): Bitmap? = bitmaps[area]
     fun drawable(area: AppearanceArea): Drawable = bitmap(area)?.let { WallpaperDrawable(it, area.baseColor(), mask(area)) }
-        ?: ColorDrawable(area.baseColor())
+        ?: if (area == AppearanceArea.CHAT) ChatWallpaper(app.resources.displayMetrics.density, Ui.dark)
+        else ColorDrawable(area.baseColor())
 
     fun mask(area: AppearanceArea): Int = prefs.getInt(key(area, "mask"), area.defaultMask).coerceIn(0, 100)
     fun setMask(area: AppearanceArea, value: Int) {

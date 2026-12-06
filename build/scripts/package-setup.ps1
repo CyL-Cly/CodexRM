@@ -1,7 +1,8 @@
 param(
     [string]$OutputPath,
     [string]$AgentPath,
-    [string]$InnoCompiler
+    [string]$InnoCompiler,
+    [string]$UpdateOrigin
 )
 $ErrorActionPreference = 'Stop'
 $buildRoot = Split-Path -Parent $PSScriptRoot
@@ -12,6 +13,9 @@ $AgentPath = [IO.Path]::GetFullPath($AgentPath)
 if (-not (Test-Path -LiteralPath $AgentPath -PathType Leaf)) {
     throw 'Build the Windows Agent first: build\scripts\build.ps1 -Target Agent'
 }
+. (Join-Path $PSScriptRoot 'release-update-flags.ps1')
+$UpdateOrigin = Resolve-DesktopUpdateOrigin $UpdateOrigin
+Assert-ReleaseOriginEmbedded $AgentPath $UpdateOrigin
 if (-not $InnoCompiler) { $InnoCompiler = $env:INNO_ISCC }
 if (-not $InnoCompiler) {
     $cmd = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1

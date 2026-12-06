@@ -38,6 +38,10 @@ class ImageRenderingInstrumentation : Instrumentation() {
             PredictiveBackCheck.run(this, realGesture = args.getString("deviceGesture") == "true")
             return
         }
+        if (args.getString("chatHeader") == "true") {
+            ChatHeaderCheck.run(this)
+            return
+        }
         if (args.getString("appearanceCheck") == "true") {
             AppearanceCheck.run(this)
             return

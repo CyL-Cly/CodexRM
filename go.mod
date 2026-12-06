@@ -3,12 +3,14 @@ module github.com/CyL-Cly/CodexRM
 go 1.24
 
 require (
-	github.com/CyL-Cly/CodexRM-Agent v0.0.0-20261126150552-ad5cdb9a114f
-	github.com/CyL-Cly/CodexRM-Server v0.0.0-20261126133803-f2ed27111db2
+	github.com/CyL-Cly/CodexRM-Agent v0.0.0-20261206103427-537b88202359
+	github.com/CyL-Cly/CodexRM-Server v0.0.0-20261206105757-a258df7ee2df
 	github.com/flynn/noise v1.1.0
+	github.com/gorilla/websocket v1.5.3
 )
 
 require (
+	github.com/Microsoft/go-winio v0.6.2 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/getlantern/context v0.0.0-20190109183933-c447772a6520 // indirect
 	github.com/getlantern/errors v0.0.0-20190325191628-abdb3e3e36f7 // indirect
@@ -19,7 +21,6 @@ require (
 	github.com/getlantern/systray v1.2.2 // indirect
 	github.com/go-stack/stack v1.8.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/ncruces/go-strftime v0.1.9 // indirect
 	github.com/oxtoacart/bpool v0.0.0-20190530202638-03653db5a59c // indirect

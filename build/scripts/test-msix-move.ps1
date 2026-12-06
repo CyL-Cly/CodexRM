@@ -48,7 +48,7 @@ try {
     $subject = 'CN=' + $identity
     $certificate = New-SelfSignedCertificate -Type Custom -KeyUsage DigitalSignature -CertStoreLocation 'Cert:\CurrentUser\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}') -Subject $subject -FriendlyName 'CodexRM temporary MSIX integration test' -NotAfter (Get-Date).AddDays(1)
     $archive = Join-Path $EvidenceDir 'CodexRM-test.msix'
-    & (Join-Path $PSScriptRoot 'package-msix.ps1') -IdentityName $identity -Publisher $subject -CertificateThumbprint $certificate.Thumbprint -OutputPath $archive -UpdateBaseUrl 'https://updates.example.test/native/' -NoStartup
+    & (Join-Path $PSScriptRoot 'package-msix.ps1') -IdentityName $identity -Publisher $subject -CertificateThumbprint $certificate.Thumbprint -OutputPath $archive -UpdateBaseUrl 'https://updates.example.test/native/' -UpdateOrigin 'https://updates.example.test' -NoStartup
     Import-Certificate -FilePath ([IO.Path]::ChangeExtension($archive, '.cer')) -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
     Add-AppxPackage -Path $archive -Volume $systemVolume
     $package = Get-AppxPackage -Name $identity

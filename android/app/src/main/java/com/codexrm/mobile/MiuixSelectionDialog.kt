@@ -48,15 +48,7 @@ internal fun MiuixModelChoices(
     var query by remember { mutableStateOf("") }
     val rows = remember(options, query) { ModelPicker.rows(options, query) }
     Column {
-        TextField(
-            value = query,
-            onValueChange = { query = it },
-            label = "搜索模型或供应商",
-            useLabelAsPlaceholder = true,
-            singleLine = true,
-            textStyle = MiuixTheme.textStyles.main.copy(color = MiuixTheme.colorScheme.onSecondaryContainer),
-            modifier = Modifier.fillMaxWidth(),
-        )
+        SelectionSearchField(query, "搜索模型或供应商") { query = it }
         val emptyResult = rows.singleOrNull()?.takeIf { it.emptyChoice }
         if (emptyResult != null) {
             Text(emptyResult.title, Modifier.padding(top = 12.dp), color = MiuixTheme.colorScheme.onSurfaceSecondary)
@@ -120,15 +112,7 @@ internal fun MiuixShareTargets(threads: List<ThreadSummary>, select: (ThreadSumm
         threads.filter { it.title.contains(filter, ignoreCase = true) || it.cwd.contains(filter, ignoreCase = true) }
     }
     Column {
-        TextField(
-            value = query,
-            onValueChange = { query = it },
-            label = "搜索对话",
-            useLabelAsPlaceholder = true,
-            singleLine = true,
-            textStyle = MiuixTheme.textStyles.main.copy(color = MiuixTheme.colorScheme.onSecondaryContainer),
-            modifier = Modifier.fillMaxWidth(),
-        )
+        SelectionSearchField(query, "搜索对话") { query = it }
         LazyColumn(Modifier.weight(1f, fill = false).heightIn(max = 350.dp)) {
             item { top.yukonga.miuix.kmp.preference.ArrowPreference(title = "新对话", onClick = { select(null) }) }
             items(results, key = { it.id }) { thread ->
@@ -140,4 +124,17 @@ internal fun MiuixShareTargets(threads: List<ThreadSummary>, select: (ThreadSumm
             }
         }
     }
+}
+
+@Composable
+private fun SelectionSearchField(query: String, label: String, onChange: (String) -> Unit) {
+    TextField(
+        value = query,
+        onValueChange = onChange,
+        label = label,
+        useLabelAsPlaceholder = true,
+        singleLine = true,
+        textStyle = MiuixTheme.textStyles.main.copy(color = MiuixTheme.colorScheme.onSecondaryContainer),
+        modifier = Modifier.fillMaxWidth(),
+    )
 }

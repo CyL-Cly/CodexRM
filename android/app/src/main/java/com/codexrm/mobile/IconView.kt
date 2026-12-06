@@ -69,9 +69,11 @@ internal class IconView(context: Context, private var icon: String, color: Int =
             "check" -> { move(5,12); line(10,17); line(19,7) }
             "left" -> { move(15,6); line(9,12); line(15,18) }
             "right" -> { move(9,6); line(15,12); line(9,18) }
+            "more-vertical" -> { circle(12,5,.8f); circle(12,12,.8f); circle(12,19,.8f) }
             "more" -> { circle(5,12,.65f); circle(12,12,.65f); circle(19,12,.65f) }
             "folder" -> { move(3,6); line(10,6); line(12,8); line(21,8); line(21,20); line(3,20); close() }
             "file" -> { move(6,3); line(14,3); line(19,8); line(19,21); line(6,21); close(); move(14,3); line(14,8); line(19,8); move(9,13); line(16,13); move(9,17); line(15,17) }
+            "send" -> { move(3,11); line(21,3); line(14,21); line(11,13); line(3,11); move(11,13); line(21,3) }
             "arrow" -> { move(12,20); line(12,4); move(6,10); line(12,4); line(18,10) }
             "arrow-right" -> { move(4,12); line(20,12); move(14,6); line(20,12); line(14,18) }
             "stop" -> { rect(7,7,10,10,1) }
