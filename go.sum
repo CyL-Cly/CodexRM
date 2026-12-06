@@ -32,6 +32,8 @@ github.com/CyL-Cly/CodexRM-Server v0.0.0-20261206055457-6ed259545bb5 h1:JO4D8XHi
 github.com/CyL-Cly/CodexRM-Server v0.0.0-20261206055457-6ed259545bb5/go.mod h1:28Gsv8XGtTA+UPrMKCDgaRnG3wFJBovWuXNJo7SNPS4=
 github.com/CyL-Cly/CodexRM-Server v0.0.0-20261206103345-681b949d8d9d h1:AARj3Ff0CaRmckiR7qCFplmLmDHJlH9c1RmIIm2rJ3A=
 github.com/CyL-Cly/CodexRM-Server v0.0.0-20261206103345-681b949d8d9d/go.mod h1:28Gsv8XGtTA+UPrMKCDgaRnG3wFJBovWuXNJo7SNPS4=
+github.com/CyL-Cly/CodexRM-Server v0.0.0-20261206105757-a258df7ee2df h1:J8rGBr8sdFyE0suvEacVnVWUA2q/nYTrchqJjYTYYBc=
+github.com/CyL-Cly/CodexRM-Server v0.0.0-20261206105757-a258df7ee2df/go.mod h1:28Gsv8XGtTA+UPrMKCDgaRnG3wFJBovWuXNJo7SNPS4=
 github.com/Microsoft/go-winio v0.6.2 h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERoyfY=
 github.com/Microsoft/go-winio v0.6.2/go.mod h1:yd8OoFMLzJbo9gZq8j5qaps8bJ9aShtEA8Ipt1oGCvU=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
