@@ -146,6 +146,19 @@ Linux 主机运行 `uname -m`，`x86_64` 对应 `amd64`，`aarch64` 对应 `arm6
 
 在 Windows 系统托盘右键点击 **文件传输助手**，可以直接进入 Agent 设置里的文件传输页；也可从设置左侧进入。这里会列出当前服务器的待发送文件与最近接收记录。取消发送只清除传输缓存，不删除电脑原文件，也不能撤回已完整送达的文件。点击已接收的文件名会打开下载文件夹中的原文件。此页仅可在 Windows Agent 本机打开。电脑和 Android 端均支持新版文件流时，下载使用独立的 P2P 二进制流；与旧版本搭配时仍可按原方式下载。
 
+### 命令行管理 Agent
+
+先启动新版 Agent，再以同一系统用户运行以下命令。使用自定义连接配置时，在子命令后加 `--config PATH`，指定相同的 `connection.json`。
+
+```text
+codexrm-agent config set-endpoint https://relay.example.com
+codexrm-agent config set-settings-password --stdin
+codexrm-agent pair
+codexrm-agent pair --json
+```
+
+`set-endpoint` 保存中继地址并让 Agent 重连，支持 `--enrollment-key-stdin`；`set-settings-password` 从标准输入读取新密码并立即生效，不会开启 LAN 监听；`pair` 使用正在运行的 Agent 生成配对码、链接和终端二维码，`--json` 供脚本使用。Windows 托盘版请在 PowerShell 中接 `| Out-Host` 或 `| ConvertFrom-Json` 来等待命令结果。完整示例见 [Agent 仓库文档](https://github.com/CyL-Cly/CodexRM-Agent)。
+
 ## QQ 官方机器人（Windows / Linux）
 
 1. 打开 Agent 设置 → **QQ 机器人 → QQ 官方机器人**，点击 **生成绑定二维码**。
