@@ -10,8 +10,8 @@ android {
         applicationId = "com.codexrm.runtime"
         minSdk = 30
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.0.6"
+        versionCode = 8
+        versionName = "1.0.7"
     }
 
     // Android's package installer extracts these PIEs into its read-only native library
