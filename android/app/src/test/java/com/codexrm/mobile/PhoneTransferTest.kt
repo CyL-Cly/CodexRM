@@ -10,6 +10,29 @@ class PhoneTransferTest {
     private fun file(state: String, batch: String = "") =
         TransferEntry(UUID.randomUUID().toString(), "file.txt", 123, 0, state, batch)
 
+    @Test fun foregroundShareOnlyAsksForCachingAfterThreeSecondsWithoutDirect() {
+        val start = 10_000L
+        val deadline = start + PHONE_SHARE_DIRECT_WAIT_MS
+        assertEquals(13_000L, deadline)
+        assertEquals(PhoneShareReadiness.DIRECT, phoneShareReadiness(true, start, deadline))
+        assertEquals(PhoneShareReadiness.WAIT, phoneShareReadiness(false, deadline - 1, deadline))
+        assertEquals(PhoneShareReadiness.CONFIRM, phoneShareReadiness(false, deadline, deadline))
+        assertEquals(PhoneShareReadiness.DIRECT, phoneShareReadiness(true, deadline, deadline))
+        assertEquals(PhoneShareReadiness.WAIT, phoneShareReadiness(false, deadline, deadline + PHONE_SHARE_DIRECT_WAIT_MS))
+    }
+
+    @Test fun cacheFallbackRetainsTransferIdButOmitsSavedItems() {
+        val owner = Device("phone", "token", "https://relay.example", "agent", "desktop")
+        val batch = PhoneShareBatch(owner, SharedContent("text", emptyList()))
+        val initial = requireNotNull(batch.current())
+        assertNull(initial.uri)
+        assertEquals(listOf(initial), batch.remaining())
+        assertEquals(initial.id, batch.current()?.id)
+        batch.advance()
+        assertNull(batch.current())
+        assertEquals(emptyList<PhoneSharePart>(), batch.remaining())
+    }
+
     @Test fun batchWaitsForOtherFilesButCanFinishAfterOneIsCancelled() {
         val batch = UUID.randomUUID().toString()
         val first = file("sent", batch)

@@ -2,10 +2,13 @@ package com.codexrm.mobile
 
 import android.Manifest
 import android.app.Instrumentation
+import android.content.DialogInterface
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -16,6 +19,11 @@ import java.util.concurrent.atomic.AtomicReference
 internal object PhoneTransferCheck {
     fun run(test: Instrumentation, mode: String, outgoing: String): String {
         val context = test.targetContext
+        if (mode == "cold") {
+            val id = java.util.UUID.randomUUID().toString()
+            val offline = Device("cold-qa", "invalid", "https://127.0.0.1:1", id, "Offline QA")
+            DeviceStore(context).apply { save(listOf(offline)); selectedId = offline.agentId; legacySystemWarningShown = true }
+        }
         val owner = DeviceStore(context).load().single()
         val activity = test.startActivitySync(Intent().setClassName(context.packageName, "com.codexrm.mobile.MainActivity")
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -49,10 +57,61 @@ internal object PhoneTransferCheck {
         val storage = TransferStorage(context)
         val other = owner.copy(clientId = owner.clientId + "-unrelated")
         val ui = onUi { field(activity, "transfers") as PhoneTransferUi }
+        fun decision() = field(ui, "shareDecision") as? MiuixDialog
+        fun selectedOwner() = field(activity, "device") as Device
         try {
+            if (mode == "cold") {
+                val file = File.createTempFile("qa-source-", ".txt", context.cacheDir)
+                try {
+                    file.writeText(outgoing)
+                    val uri = Uri.fromFile(file)
+                    val content = SharedContent("", listOf(uri))
+                    val buffer = file.readBytes()
+                    openPhoneShare(context.contentResolver, uri, "", CancellationSignal()).use { source ->
+                        check(source.size == file.length() && source.source.stream != null)
+                        check(source.source.open().use { it.readBytes() }.contentEquals(buffer))
+                    }
+                    val outbox = storage.payload(owner, TransferEntry("qa-check", "", 0, 0, "pending")).parentFile
+                    fun noCopy() = storage.entries(owner).isEmpty() && outbox?.listFiles().orEmpty().none { it.extension == "data" }
+                    val start = onUi {
+                        call("openTransfers")
+                        val now = SystemClock.elapsedRealtime()
+                        ui.enqueue(selectedOwner(), content)
+                        check(decision() == null)
+                        now
+                    }
+                    SystemClock.sleep(500)
+                    check(noCopy() && onUi { decision() == null })
+                    await("cold P2P timeout") { onUi { decision()?.isShowing == true } }
+                    val elapsed = SystemClock.elapsedRealtime() - start
+                    check(elapsed in 3_000..5_500 && noCopy()) { "Cold wait was ${elapsed}ms" }
+                    val first = onUi { checkNotNull(decision()) }
+                    val retryStart = onUi {
+                        val now = SystemClock.elapsedRealtime()
+                        first.getButton(DialogInterface.BUTTON_NEUTRAL).performClick()
+                        now
+                    }
+                    await("retry prompts again without caching") { onUi { val next = decision(); next !== first && next?.isShowing == true } }
+                    check(SystemClock.elapsedRealtime() - retryStart >= 3_000 && noCopy())
+                    onUi { checkNotNull(decision()).getButton(DialogInterface.BUTTON_NEGATIVE).performClick() }
+                    check(noCopy())
+                    onUi { ui.enqueue(selectedOwner(), content) }
+                    await("explicit cache decision") { onUi { decision()?.isShowing == true } }
+                    onUi { checkNotNull(decision()).getButton(DialogInterface.BUTTON_POSITIVE).performClick() }
+                    await("cache now written") { storage.entries(owner).singleOrNull()?.state == "pending" }
+                    check(storage.payload(owner, storage.entries(owner).single()).readBytes().contentEquals(buffer))
+                    return "coldWaitMs=$elapsed; retryAndCancelKeepNoCopy=true; approvedCacheContentVerified=true; descriptorSourceVerified=true"
+                } finally {
+                    file.delete()
+                    storage.entries(owner).forEach { storage.remove(owner, it) }
+                }
+            }
             await("Agent capability") { onUi { (field(activity, "info") as org.json.JSONObject).optBoolean("phoneTransfer") } }
             if (mode == "relay" || mode == "cancel") {
-                onUi { ui.enqueue(owner, SharedContent(outgoing, emptyList())); call("openTransfers") }
+                onUi { ui.enqueue(selectedOwner(), SharedContent(outgoing, emptyList())); call("openTransfers") }
+                await("explicit caching required on relay") { onUi { decision()?.isShowing == true } }
+                check(storage.entries(owner).none { it.state == "pending" })
+                onUi { checkNotNull(decision()).getButton(DialogInterface.BUTTON_POSITIVE).performClick() }
                 await("outgoing cached and remote pending, no P2P") {
                     onUi { (field(ui, "status") as? TextView)?.text?.toString().orEmpty().let { it.contains("缓存管道") && it.contains("1 个待发送 · 1 个待接收") } }
                 }

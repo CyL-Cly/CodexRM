@@ -5,10 +5,20 @@ import android.os.Looper
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.Executors
 
 private val desktopUploadWorker = Executors.newSingleThreadExecutor()
 internal const val DESKTOP_SHARE_DIRECT_REQUIRED = "发送到电脑需要 P2P 直连，请重新连接后重试"
+
+internal class DesktopUploadSource(
+    val open: () -> InputStream,
+    val stream: ((DirectTransport, String, Long) -> Boolean)? = null,
+) {
+    companion object {
+        fun file(file: File) = DesktopUploadSource(file::inputStream) { direct, id, size -> direct.upload(id, file, size) }
+    }
+}
 
 internal class DesktopUploadControl(private val onCommit: () -> Unit) {
     @Volatile var cancelled = false
@@ -36,9 +46,16 @@ internal fun CodexClient.uploadDesktopFile(
     transport: DirectTransport, metadata: JSONObject, file: File, progress: (Int) -> Unit,
     control: DesktopUploadControl? = null, complete: RpcCallback,
 ) {
+    uploadDesktopFile(transport, metadata, DesktopUploadSource.file(file), progress, control, complete)
+}
+
+internal fun CodexClient.uploadDesktopFile(
+    transport: DirectTransport, metadata: JSONObject, source: DesktopUploadSource, progress: (Int) -> Unit,
+    control: DesktopUploadControl? = null, complete: RpcCallback,
+) {
     val size = metadata.optLong("size")
     val main = Handler(Looper.getMainLooper())
-    val params = JSONObject(metadata.toString()).put("uploadStream", true)
+    val params = JSONObject(metadata.toString()).put("uploadStream", source.stream != null)
     progress(0)
     requestDesktopShare(transport, "begin", params) { result, error ->
         if (error != null || result == null) {
@@ -63,8 +80,13 @@ internal fun CodexClient.uploadDesktopFile(
         }
         control?.abort = abort
         if (!result.optBoolean("uploadStream")) {
-            uploadAttachment(metadata, file::inputStream, progress, begun = result, desktopTransport = transport,
+            uploadAttachment(metadata, source.open, progress, begun = result, desktopTransport = transport,
                 desktopControl = control, complete = complete)
+            return@requestDesktopShare
+        }
+        val stream = source.stream
+        if (stream == null) {
+            fail(IOException("当前文件无法使用直连流"))
             return@requestDesktopShare
         }
         val poll = object : Runnable {
@@ -81,7 +103,7 @@ internal fun CodexClient.uploadDesktopFile(
         }
         main.postDelayed(poll, 200)
         desktopUploadWorker.execute {
-            val sent = control?.cancelled != true && runCatching { transport.upload(id, file, size) }.getOrDefault(false)
+            val sent = control?.cancelled != true && runCatching { stream(transport, id, size) }.getOrDefault(false)
             main.post {
                 main.removeCallbacks(poll)
                 if (control?.cancelled == true) {

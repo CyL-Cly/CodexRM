@@ -35,6 +35,8 @@ internal class DirectTransport private constructor(private val handle: Long) {
     fun upload(id: String, file: File, size: Long) = NativeP2P.upload(
         handle, id.toByteArray(Charsets.UTF_8), file.absolutePath.toByteArray(Charsets.UTF_8), size,
     )
+    fun upload(id: String, fd: Int, offset: Long, size: Long) =
+        NativeP2P.uploadFd(handle, id.toByteArray(Charsets.UTF_8), fd, offset, size)
     fun uploadProgress() = NativeP2P.uploadProgress(handle)
     fun download(id: String, file: File, size: Long, phoneTransfer: Boolean) = NativeP2P.download(
         handle, id.toByteArray(Charsets.UTF_8), file.absolutePath.toByteArray(Charsets.UTF_8), size, phoneTransfer,

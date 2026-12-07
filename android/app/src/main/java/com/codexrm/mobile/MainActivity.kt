@@ -380,7 +380,9 @@ internal class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = DeviceStore(this)
-        transfers = PhoneTransferUi(this, { device }, { client.takeIf { online && mainVisible } }, { info }, ::toast)
+        transfers = PhoneTransferUi(this, { device }, { client.takeIf { online && mainVisible } }, { info }, ::toast) {
+            client?.retryDirectForShare() ?: connect()
+        }
         appearance = ChatAppearance(this, ::applyAppearance)
         pendingBackgroundPicker = AppearanceArea.entries.firstOrNull { it.key == savedInstanceState?.getString("backgroundPicker") }
         attachmentStore = AttachmentStore(this)
@@ -1523,6 +1525,7 @@ internal class MainActivity : ComponentActivity() {
                 val wasOnline = online
                 connectionState = state
                 online = state == ConnectionState.ONLINE; current.online = online
+                if (transfers.sharing) transfers.connectionChanged()
                 val announcedVersion = agent?.string("appVersion").orEmpty()
                 val versionChanged = announcedVersion.isNotBlank() && announcedVersion != current.appVersion
                 agent?.let {
@@ -6332,8 +6335,11 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun sendSystemShare(target: Device, content: SharedContent) {
+        if (transfers.sharing) { toast("请先完成当前文件发送"); return }
+        if (target !== device) selectDevice(target, closeSidebarAfter = true)
+        if (device !== target) return
+        if (transferPage == null) openTransfers()
         transfers.enqueue(target, content)
-        if (target === device && transferPage == null) openTransfers()
     }
 
     private fun showTools() {

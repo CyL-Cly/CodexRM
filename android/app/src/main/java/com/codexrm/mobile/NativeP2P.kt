@@ -18,6 +18,7 @@ internal object NativeP2P {
     external fun send(handle: Long, message: ByteArray): Boolean
     external fun measureLatency(handle: Long): Long
     external fun upload(handle: Long, id: ByteArray, path: ByteArray, size: Long): Boolean
+    external fun uploadFd(handle: Long, id: ByteArray, fd: Int, offset: Long, size: Long): Boolean
     external fun uploadProgress(handle: Long): Int
     external fun download(handle: Long, id: ByteArray, path: ByteArray, size: Long, phoneTransfer: Boolean): Boolean
     external fun cancelDownload(handle: Long, id: ByteArray)

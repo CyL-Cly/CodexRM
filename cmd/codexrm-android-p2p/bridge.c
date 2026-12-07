@@ -54,6 +54,15 @@ JNIEXPORT jboolean JNICALL Java_com_codexrm_mobile_NativeP2P_upload(JNIEnv *env,
     return ok;
 }
 
+JNIEXPORT jboolean JNICALL Java_com_codexrm_mobile_NativeP2P_uploadFd(JNIEnv *env, jobject self, jlong h, jbyteArray id, jint fd, jlong offset, jlong size) {
+    jbyte bytes[36];
+    jsize len = (*env)->GetArrayLength(env, id);
+    if (len != sizeof(bytes)) return JNI_FALSE;
+    (*env)->GetByteArrayRegion(env, id, 0, len, bytes);
+    if ((*env)->ExceptionCheck(env)) return JNI_FALSE;
+    return CRMUploadFD(h, bytes, len, fd, offset, size) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jint JNICALL Java_com_codexrm_mobile_NativeP2P_uploadProgress(JNIEnv *env, jobject self, jlong h) {
     return CRMUploadProgress(h);
 }

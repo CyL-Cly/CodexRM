@@ -58,7 +58,7 @@ class DirectInstrumentation : Instrumentation() {
                 return
             }
             val transferMode = args.getString("phoneTransfer")
-            if (transferMode == "relay" || transferMode == "direct" || transferMode == "cancel") {
+            if (transferMode == "cold" || transferMode == "relay" || transferMode == "direct" || transferMode == "cancel") {
                 val payload = args.getString("payload") ?: "fixture-from-Android"
                 result.putString("stream", "\n" + PhoneTransferCheck.run(this, transferMode, payload) + "\n")
                 finish(Activity.RESULT_OK, result)

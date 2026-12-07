@@ -1,5 +1,6 @@
 package com.codexrm.mobile
 
+import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.Build
@@ -119,22 +120,23 @@ internal class TransferStorage(private val context: Context) {
         catch (error: Exception) { target.delete(); throw error }
     }
 
-    @Synchronized fun stage(owner: Device, uri: Uri?, text: String, batch: String = ""): TransferEntry {
+    @Synchronized fun stage(owner: Device, part: PhoneSharePart, text: String, batch: String): TransferEntry {
+        val uri = part.uri
         checkRoom(owner, 0)
         var name = "分享内容.txt"
         val resolver = application.contentResolver
         if (uri != null) {
             name = uri.lastPathSegment.orEmpty().substringAfterLast('/')
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    name = cursor.getString(0).orEmpty().ifBlank { name }
-                    if (!cursor.isNull(1)) checkRoom(owner, cursor.getLong(1).coerceAtLeast(0))
+            if (uri.scheme == ContentResolver.SCHEME_CONTENT) {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        name = cursor.getString(0).orEmpty().ifBlank { name }
+                        if (!cursor.isNull(1)) checkRoom(owner, cursor.getLong(1).coerceAtLeast(0))
+                    }
                 }
             }
         }
-        name = name.map { if (it in "<>:\"/\\|?*" || it.isISOControl()) '_' else it }.joinToString("")
-            .take(180).trim().trimEnd('.').ifBlank { "文件" }
-        val item = TransferEntry(UUID.randomUUID().toString(), name, 0, System.currentTimeMillis(), "pending", batch)
+        val item = TransferEntry(part.id, phoneShareFileName(name), 0, System.currentTimeMillis(), "pending", batch)
         val target = payload(owner, item)
         val maxSize = minOf(TransferEntry.MAX_FILE, (2L shl 30) - entries(owner).filter { it.state != "sent" }.sumOf { it.size })
         try {

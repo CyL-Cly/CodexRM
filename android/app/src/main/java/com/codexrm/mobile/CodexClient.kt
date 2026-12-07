@@ -581,6 +581,15 @@ internal class CodexClient(
         })
     }
 
+    internal fun retryDirectForShare() {
+        if (!active || relayOnly || isLocal || directActive) return
+        // Wake the scheduled reconnect without replacing a live socket.
+        if (socket == null) reconnect?.let { main.removeCallbacks(it); open() }
+        // Respect an in-progress handshake and the relay's per-client retry window.
+        if (startTimeout == null) startLAN()
+        tryDirect()
+    }
+
     private fun tryDirect() {
         if (relayOnly) return
         val now = SystemClock.elapsedRealtime()
