@@ -398,6 +398,7 @@ internal class MainActivity : ComponentActivity() {
         attachmentCameraFile = savedInstanceState?.getString("attachmentCameraFile").orEmpty()
         Ui.configure(this, store.darkThemeMode.isDark(systemDark(resources.configuration)))
         devices = store.load()
+        localCodexDevice.alias = store.localDeviceAlias
         restoreThreadId = savedInstanceState?.getString("threadId").orEmpty()
         device = if (store.selectedId == LocalCodex.AGENT && LocalCodex.supported) localCodexDevice
             else devices.firstOrNull { it.agentId == store.selectedId } ?: devices.firstOrNull()
@@ -691,13 +692,14 @@ internal class MainActivity : ComponentActivity() {
                 val paired = routed.copy(secureKey = key)
                 expiredAgentIds.remove(paired.agentId)
                 val old = devices.firstOrNull { it.agentId == paired.agentId }
+                paired.alias = old?.alias.orEmpty()
                 if (old != null && quotaKey(old) != quotaKey(paired)) quotaPrefs.edit().remove(quotaKey(old)).apply()
                 devices.removeAll { it.agentId == paired.agentId }; devices.add(0, paired)
                 store.save(devices); store.selectedId = paired.agentId; store.lastServer = paired.serverUrl
                 disconnect()
                 device = paired; pairMessage = ""; restoreThreadId = ""
                 if (old != null && old.token != paired.token) Network.request(old.serverUrl, "/api/v1/client/revoke", old.token, JSONObject()) { _, _ -> }
-                toast(getString(R.string.pair_success, paired.serverName))
+                toast(getString(R.string.pair_success, paired.displayName))
                 settingsPage?.dismiss()
                 settingsPage = null
                 showMain(reset = true)
@@ -964,7 +966,7 @@ internal class MainActivity : ComponentActivity() {
             if (transferPage == null) {
                 add(ChatCommand("transfer", "文件传输助手", "与当前设备互传文件") { openTransfers() })
             }
-            add(ChatCommand("monitor", "选择设备", device?.serverName?.ifBlank { "切换已配对设备" } ?: "切换已配对设备") {
+            add(ChatCommand("monitor", "选择设备", device?.displayName?.ifBlank { "切换已配对设备" } ?: "切换已配对设备") {
                 showDevices(anchor)
             })
             add(ChatCommand("info", "连接状态", "查看当前设备的连接详情") {
@@ -1577,7 +1579,7 @@ internal class MainActivity : ComponentActivity() {
                 expiredAgentIds.add(current.agentId)
                 val next = devices.firstOrNull { it.agentId !in expiredAgentIds }
                 if (next != null) {
-                    toast("“${current.serverName}”配对已失效，已切换到“${next.serverName}”")
+                    toast("“${current.displayName}”配对已失效，已切换到“${next.displayName}”")
                     disconnect()
                     store.selectedId = next.agentId
                     device = next
@@ -2868,7 +2870,7 @@ internal class MainActivity : ComponentActivity() {
     private fun sendMessage(steer: Boolean) = submitMessage(steer)
 
     private fun submitMessage(steer: Boolean) {
-        if (currentThreadId in deletingThreads) { toast("正在归档此对话"); return }
+        if (currentThreadId in deletingThreads) { toast("正在处理此对话"); return }
         if (editingQueueDraft == composerBinding) return
         val unresolved = outbox.matching(composerBinding, ::pathKey)
         val originalText = composer.text.toString()
@@ -3462,7 +3464,10 @@ internal class MainActivity : ComponentActivity() {
                 }
                 loadThreads(generation); return
             }
-            "thread/archived" -> { removeArchivedThread(params.string("threadId")); loadThreads(generation); loadConversationPins(); return }
+            "thread/archived", "thread/deleted" -> {
+                refreshRemovedThread(params.string("threadId"), deleted = method == "thread/deleted")
+                return
+            }
             "thread/unarchived" -> { loadThreads(generation); loadConversationPins(); return }
         }
         val turn = params.optJSONObject("turn")
@@ -4068,7 +4073,7 @@ internal class MainActivity : ComponentActivity() {
 
     private fun renderDevices() {
         if (!mainBuilt) return
-        val currentName = device?.serverName?.takeIf { it.isNotBlank() } ?: "未命名设备"
+        val currentName = device?.displayName ?: "未命名设备"
         sidebarDeviceName.text = currentName
         sidebarDeviceStatus.text = when {
             online -> "已连接 · 点击切换"
@@ -4091,12 +4096,12 @@ internal class MainActivity : ComponentActivity() {
         deviceRows.removeAllViews()
         devices.forEach { item ->
             val selected = item.agentId == device?.agentId
-            val row = deviceRow(item, selected, inSidebar = true) { scheduleDeleteDevice(item) }
+            val row = deviceRow(item, selected, inSidebar = true) { scheduleDeviceActions(item) }
             row.setOnClickListener { selectDevice(item, closeSidebarAfter = true) }
             deviceRows.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 56)))
         }
         if (LocalCodex.supported) {
-            val row = deviceRow(localCodexDevice, device?.agentId == LocalCodex.AGENT, inSidebar = true)
+            val row = deviceRow(localCodexDevice, device?.agentId == LocalCodex.AGENT, inSidebar = true) { scheduleDeviceActions(localCodexDevice) }
             row.setOnClickListener { chooseLocalCodex(closeSidebarAfter = true) }
             deviceRows.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 56)))
         }
@@ -4138,7 +4143,7 @@ internal class MainActivity : ComponentActivity() {
         devicesExpanded = false
         if (closeSidebarAfter) closeSidebar() else updateBackHandling()
         if (item.agentId in expiredAgentIds) {
-            pairMessage = "“${item.serverName}”的配对已失效，请重新配对"
+            pairMessage = "“${item.displayName}”的配对已失效，请重新配对"
             showPair()
             return
         }
@@ -4177,7 +4182,7 @@ internal class MainActivity : ComponentActivity() {
         item: Device,
         selected: Boolean,
         inSidebar: Boolean = false,
-        onDelete: (() -> Unit)? = null,
+        onActions: (() -> Unit)? = null,
     ): LinearLayout = Ui.column(this, false).apply {
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = Ui.dp(context, 56)
@@ -4185,12 +4190,12 @@ internal class MainActivity : ComponentActivity() {
             else Ui.ripple(if (selected) Ui.SURFACE_ALT else Color.TRANSPARENT, Ui.dp(context, 16).toFloat())
         setPadding(Ui.dp(context, 10), 0, Ui.dp(context, 10), 0)
         isClickable = true; isFocusable = true; isSelected = selected
-        val name = item.serverName.ifBlank { "未命名设备" }
+        val name = item.displayName.ifBlank { "未命名设备" }
         val status = deviceStatus(item, selected)
         contentDescription = if (selected) "$name，$status" else "$name，$status，点击切换"
-        if (onDelete != null) {
-            contentDescription = "$contentDescription，长按删除"
-            setOnLongClickListener { onDelete(); true }
+        if (onActions != null) {
+            contentDescription = "$contentDescription，长按管理设备"
+            setOnLongClickListener { onActions(); true }
         }
         val icon = FrameLayout(context).apply {
             background = Ui.rounded(if (selected) Ui.SURFACE else Ui.SURFACE_ALT, Ui.dp(context, 7).toFloat())
@@ -4207,7 +4212,7 @@ internal class MainActivity : ComponentActivity() {
         if (inSidebar && selected) {
             val button = Ui.iconButton(context, "check", "") { showConnectionDetails() }
             button.getChildAt(0).layoutParams = FrameLayout.LayoutParams(iconSize, iconSize, Gravity.END or Gravity.CENTER_VERTICAL)
-            if (onDelete != null) button.setOnLongClickListener { onDelete(); true }
+            if (onActions != null) button.setOnLongClickListener { onActions(); true }
             sidebarConnectionButton = button
             updateSidebarConnectionButton(activeConnectionStatus())
             addView(button)
@@ -4499,19 +4504,23 @@ internal class MainActivity : ComponentActivity() {
             paired.forEach { item ->
                 val selected = item.agentId == device?.agentId
                 BasicComponent(
-                    title = item.serverName.ifBlank { "未命名设备" },
+                    title = item.displayName.ifBlank { "未命名设备" },
                     summary = deviceStatus(item, selected),
                     endActions = { RadioButton(selected = selected, onClick = null) },
                     modifier = Modifier.combinedClickable(
                         onClick = { close(); selectDevice(item, closeSidebarAfter = false) },
-                        onLongClickLabel = "删除电脑",
-                        onLongClick = { scheduleDeleteDevice(item) },
+                        onLongClickLabel = "管理设备",
+                        onLongClick = { scheduleDeviceActions(item) },
                     ),
                 )
             }
-            if (LocalCodex.supported) BasicComponent(title = "本机 Codex", summary = deviceStatus(localCodexDevice, device?.agentId == LocalCodex.AGENT),
+            if (LocalCodex.supported) BasicComponent(title = localCodexDevice.displayName, summary = deviceStatus(localCodexDevice, device?.agentId == LocalCodex.AGENT),
                 endActions = { RadioButton(selected = device?.agentId == LocalCodex.AGENT, onClick = null) },
-                onClick = { close(); chooseLocalCodex() })
+                modifier = Modifier.combinedClickable(
+                    onClick = { close(); chooseLocalCodex() },
+                    onLongClickLabel = "????",
+                    onLongClick = { scheduleDeviceActions(localCodexDevice) },
+                ))
             BasicComponent(title = "添加新设备", onClick = { close(); showPair() })
         }
         popup.setOnDismissListener { if (devicePopup === popup) devicePopup = null }
@@ -4575,7 +4584,7 @@ internal class MainActivity : ComponentActivity() {
             else -> null
         }
         settingsPage = SettingsPage(
-            this, device?.serverName.orEmpty(), ::availability,
+            this, device?.displayName.orEmpty(), ::availability,
             appearance = appearance,
             pickBackground = ::pickBackgroundImage,
             reportBackground = ::reportBackgroundResult,
@@ -4603,11 +4612,12 @@ internal class MainActivity : ComponentActivity() {
                             title = "后台任务通知",
                             checked = { TaskMonitor.enabled(this, current.agentId) },
                             change = ::toggleTaskMonitor,
-                            summary = current.serverName,
+                            summary = current.displayName,
                         ))
                     },
-                    SettingsPage.Section("电脑与连接", actions = listOf(
+                    SettingsPage.Section("电脑与连接", actions = listOfNotNull(
                         agentSettings,
+                        device?.let { owner -> SettingsPage.Action("重命名设备", { renameDevice(owner) }) { owner.displayName } },
                         SettingsPage.Action("已配对电脑", ::showPairedComputers) { "${devices.size} 台" },
                         SettingsPage.Action("添加电脑", ::showPair),
                     )),
@@ -4744,9 +4754,9 @@ internal class MainActivity : ComponentActivity() {
                     currentAgent() -> " · 当前电脑"
                     else -> ""
                 }
-                computer.serverName + status
+                computer.displayName + status
             }.toTypedArray()) { _, index -> showComputerSettings(paired[index]) }
-                .setItemLongPress("删除电脑") { _, index -> confirmDeleteDevice(paired[index]) }
+                .setItemLongPress("管理设备") { _, index -> scheduleDeviceActions(paired[index]) }
         }
         styledDialog(builder)
     }
@@ -4755,10 +4765,10 @@ internal class MainActivity : ComponentActivity() {
         val current = computer.agentId == currentAgent()
         val agentVersion = (if (current) info.string("version") else "")
             .ifBlank { computer.appVersion }.ifBlank { "未知" }
-        val builder = MiuixDialog.Builder(this).setTitle(computer.serverName)
+        val builder = MiuixDialog.Builder(this).setTitle(computer.displayName)
             .setMessage("${computer.os} · ${computer.agentId}\n电脑 Agent v$agentVersion\n${computer.serverUrl}")
             .setNegativeButton("返回") { _, _ -> showPairedComputers() }
-            .setNeutralButton("解除配对") { _, _ -> confirmDeleteDevice(computer) }
+            .setNeutralButton("管理设备") { _, _ -> scheduleDeviceActions(computer) }
         when {
             computer.agentId in expiredAgentIds -> builder.setPositiveButton("重新配对") { _, _ -> showPair() }
             current && mainVisible -> builder.setPositiveButton("重新连接") { _, _ -> disconnect(); connect() }
@@ -4806,7 +4816,7 @@ internal class MainActivity : ComponentActivity() {
         val connection = client ?: return
         if (!canCloseCodexDesktop() || closingCodexDesktop) return
         val requestGeneration = generation
-        val name = current.serverName.ifBlank { "当前电脑" }
+        val name = current.displayName.ifBlank { "当前电脑" }
         val explanation = if (writerConflict) "会话被占用，消息草稿已保留。\n\n" else ""
         styledDialog(MiuixDialog.Builder(this)
             .setTitle("关闭桌面 Codex")
@@ -5224,18 +5234,58 @@ internal class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun scheduleDeleteDevice(target: Device) {
-        // Closing the Compose device popup inside the long-press callback detaches its
-        // pointer node before the gesture ends and crashes, so the delete dialog never appears.
+    private fun deviceStillPaired(target: Device): Boolean =
+        target === localCodexDevice || devices.any { it === target }
+
+    private fun scheduleDeviceActions(target: Device) {
+        // Defer dismissing the Compose popup until after its long-press callback.
         handler.post {
-            if (!isFinishing && !isDestroyed) confirmDeleteDevice(target)
+            if (isFinishing || isDestroyed || !deviceStillPaired(target)) return@post
+            devicePopup?.dismiss()
+            val actions = linkedMapOf<String, () -> Unit>("重命名设备" to { renameDevice(target) })
+            if (target !== localCodexDevice) actions["删除设备"] = { confirmDeleteDevice(target) }
+            styledDialog(MiuixDialog.Builder(this).setTitle(target.displayName)
+                .setItems(actions.keys.toTypedArray()) { _, index -> actions.values.elementAt(index).invoke() }
+                .setNegativeButton("取消", null))
+        }
+    }
+
+    private fun renameDevice(target: Device) {
+        if (!deviceStillPaired(target)) return
+        val input = MiuixFieldView(this, "设备名称", target.displayName,
+            supportingText = "仅在本机显示，留空可恢复默认名称。")
+        val dialog = styledDialog(MiuixDialog.Builder(this).setTitle("重命名设备").setView(input)
+            .setPositiveButton("保存", null).setNegativeButton("取消", null))
+        dialog.getButton(MiuixDialog.POSITIVE).setOnClickListener {
+            if (!deviceStillPaired(target)) { dialog.dismiss(); return@setOnClickListener }
+            val name = input.text.trim()
+            if (name.length > 80 || name.any { it.isISOControl() }) {
+                input.error = "请输入不超过 80 字的单行名称"
+                input.focusInput()
+                return@setOnClickListener
+            }
+            val previous = target.alias
+            target.alias = name.takeUnless { it == target.serverName }.orEmpty()
+            val saved = runCatching {
+                if (target === localCodexDevice) store.localDeviceAlias = target.alias else store.save(devices)
+            }
+            if (saved.isFailure) {
+                target.alias = previous
+                input.error = "无法保存设备名称，请重试"
+                return@setOnClickListener
+            }
+            dialog.dismiss()
+            renderDevices()
+            if (mainBuilt) updateControls()
+            settingsPage?.refreshActionSummaries()
+            toast("设备名称已保存")
         }
     }
 
     private fun confirmDeleteDevice(target: Device) {
         devicePopup?.dismiss()
         styledDialog(MiuixDialog.Builder(this).setTitle("删除电脑？")
-            .setMessage("将从此手机移除“${target.serverName}”，有网时会尝试解除授权，离线时等恢复网络再上报。上报失败不影响删除，再次连接需要重新配对。")
+            .setMessage("将从此手机移除“${target.displayName}”，有网时会尝试解除授权，离线时等恢复网络再上报。上报失败不影响删除，再次连接需要重新配对。")
             .setPositiveButton("删除设备") { _, _ -> deleteDevice(target) }
             .setNegativeButton("取消", null))
     }
@@ -5271,34 +5321,67 @@ internal class MainActivity : ComponentActivity() {
         if (store.consumeRevocationFailure()) toast("解除授权上报失败，电脑仍已从此手机删除")
     }
 
-    private fun threadDeletionReason(id: String): String? = when {
-        !online || !loaded -> "设备连接后可以归档对话"
+    private fun threadRemovalReason(id: String, archived: Boolean): String? = when {
+        !online || !loaded -> "请先连接运行 Codex 的设备"
         sending || loading -> "请等待当前请求完成"
-        id in deletingThreads -> "正在归档此对话"
-        threads.none { it.id == id } && pinnedThreads.none { it.id == id } -> "对话已不在列表中"
-        threads.any { it.id == id && it.active } || (currentThreadId == id && running) -> "请先停止正在运行的对话"
+        id in deletingThreads -> "正在处理此对话"
+        !archived && currentThreadId != id && threads.none { it.id == id } &&
+            pinnedThreads.none { it.id == id } -> "对话已不在列表中"
+        id in threadList.activeIds || pinnedThreads.any { it.id == id && it.active } ||
+            currentThreadId == id && running -> "请先停止正在运行的对话"
+        backgroundTargets(id) || outbox.values().any { it.threadId == id } || agentQueueBusy(id) -> "请先处理此对话的待发消息"
         else -> null
     }
 
     private fun confirmArchiveThread(id: String, title: String) {
-        threadDeletionReason(id)?.let { toast(it); return }
+        threadRemovalReason(id, archived = false)?.let { toast(it); return }
         val currentGeneration = generation
         styledDialog(MiuixDialog.Builder(this).setTitle("归档对话？")
             .setMessage("将“$title”移到已归档会话，之后可以恢复。")
             .setPositiveButton("归档") { _, _ ->
                 if (currentGeneration != generation) return@setPositiveButton
-                threadDeletionReason(id)?.let { toast(it); return@setPositiveButton }
+                threadRemovalReason(id, archived = false)?.let { toast(it); return@setPositiveButton }
                 deletingThreads.add(id); updateSendState()
                 rpc("thread/archive", JSONObject().put("threadId", id)) { _, error ->
                     if (currentGeneration != generation) return@rpc
                     deletingThreads.remove(id); updateSendState()
                     if (error != null) toast("归档失败：${error.message}")
-                    else { removeArchivedThread(id); loadThreads(); loadConversationPins(); toast("对话已归档") }
+                    else { refreshRemovedThread(id, deleted = false); toast("对话已归档") }
                 }
             }.setNegativeButton("取消", null))
     }
 
-    private fun removeArchivedThread(id: String) {
+    private fun confirmDeleteThread(id: String, title: String, archived: Boolean = false, onDeleted: () -> Unit = {}) {
+        threadRemovalReason(id, archived)?.let { toast(it); return }
+        val ownerGeneration = generation
+        styledDialog(MiuixDialog.Builder(this).setTitle("删除对话？")
+            .setMessage("将从运行 Codex 的设备永久删除“$title”及其会话记录，可能同时删除由它启动的子会话。此操作无法撤销，不会删除工作区文件。")
+            .setPositiveButton("永久删除") { _, _ ->
+                if (ownerGeneration != generation) return@setPositiveButton
+                threadRemovalReason(id, archived)?.let { toast(it); return@setPositiveButton }
+                deletingThreads.add(id); updateSendState()
+                rpc("thread/delete", JSONObject().put("threadId", id)) { _, error ->
+                    if (ownerGeneration != generation) return@rpc
+                    deletingThreads.remove(id); updateSendState()
+                    when {
+                        error == null -> {
+                            refreshRemovedThread(id, deleted = true)
+                            onDeleted()
+                            toast("对话已删除")
+                        }
+                        error is CodexRpcError && error.isUnknownMethod("thread/delete") ->
+                            toast("当前 Codex 版本不支持删除，请更新后重试，或使用归档")
+                        error is RpcOutcomeUnknown -> {
+                            loadThreads(); loadConversationPins()
+                            toast("未收到删除结果，请刷新列表确认")
+                        }
+                        else -> toast("删除失败：${error.message}")
+                    }
+                }
+            }.setNegativeButton("取消", null))
+    }
+
+    private fun refreshRemovedThread(id: String, deleted: Boolean) {
         if (id.isEmpty()) return
         conversationCache.remove(currentAgent(), id)
         backgroundTurns.forgetThread(id)
@@ -5306,16 +5389,24 @@ internal class MainActivity : ComponentActivity() {
         if (conversationPrefs.getString("last:${currentAgent()}", null) == id) {
             conversationPrefs.edit().remove("last:${currentAgent()}").apply()
         }
-        // Invalidate pages requested before the archive event or response.
+        // Invalidate pages requested before the removal event or response.
         threadListVersion++; threadListLoading = false
         threadList.remove(id)
         saveConversationIndex()
         pinnedThreads = pinnedThreads.filterNot { it.id == id }
+        pinnedThreadIds = pinnedThreadIds - id
         messageQueues.remove(id)
         val resolved = requests.filterValues { it.objectAt("params").string("threadId") == id }.keys.toSet()
         resolved.forEach { requests.remove(it); requestScopes.remove(it); responding.remove(it) }
+        if (pendingOpenThread?.threadId == id) pendingOpenThread = null
+        if (openingThreadId == id) {
+            openGeneration++; invalidateSnapshots()
+            openingThreadId = ""; loading = false
+        }
         if (currentThreadId == id) newChat()
-        renderWorkspaces(); renderApproval(); renderQueue()
+        if (deleted) store.saveDraft(currentAgent(), id, "")
+        loadThreads(); loadConversationPins()
+        renderWorkspaces(); renderApproval(); renderQueue(); updateControls()
     }
 
     private fun restylePairPage() {
@@ -5568,7 +5659,7 @@ internal class MainActivity : ComponentActivity() {
             online -> "正在同步…"
             else -> "设备离线"
         }
-        val deviceName = device?.serverName?.takeIf { it.isNotBlank() }
+        val deviceName = device?.displayName
         topbarStatus.text = if (!hasOpenThread && deviceName != null) "$status · $deviceName" else status
         val canRename = hasOpenThread && !loading
         topbarIdentity.apply {
@@ -6234,7 +6325,7 @@ internal class MainActivity : ComponentActivity() {
         val targets = devices.filterNot { it.agentId in expiredAgentIds }
         if (targets.isEmpty()) { toast("请先配对电脑"); return }
         showShareDialog(MiuixDialog.Builder(this).setTitle("发给电脑")
-            .setItems(targets.map { it.serverName.ifBlank { "已配对电脑" } }.toTypedArray()) { _, index ->
+            .setItems(targets.map { it.displayName.ifBlank { "已配对电脑" } }.toTypedArray()) { _, index ->
                 sendSystemShare(targets[index], content)
             }.setNegativeButton("取消", null))
     }
@@ -6248,7 +6339,12 @@ internal class MainActivity : ComponentActivity() {
         closeSidebar()
         val actions = linkedMapOf<String, () -> Unit>()
         if (adapter.count > 0) actions["搜索当前会话"] = ::searchConversation
-        if (currentThreadId.isNotEmpty()) actions["查看改动"] = ::showConversationDiff
+        if (currentThreadId.isNotEmpty()) {
+            actions["查看改动"] = ::showConversationDiff
+            val id = currentThreadId
+            val title = currentThread?.let(ProtocolFormatter::thread)?.title ?: "当前对话"
+            actions["删除对话"] = { confirmDeleteThread(id, title, id == archivedThreadId) }
+        }
         if (info.optBoolean("conversationTools")) {
             actions["搜索所有会话正文"] = ::showAllConversationSearch
             actions["已归档会话"] = ::showArchivedConversations
@@ -6378,6 +6474,7 @@ internal class MainActivity : ComponentActivity() {
             }
         }
         actions["归档"] = { confirmArchiveThread(thread.id, thread.title) }
+        actions["删除对话"] = { confirmDeleteThread(thread.id, thread.title) }
         return actions
     }
 
@@ -6409,7 +6506,7 @@ internal class MainActivity : ComponentActivity() {
                 if (owner != null) transfers.searchableEntries(owner).filter { matches(it.name) }.take(60).forEach { entry ->
                     val ext = entry.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
                     val kind = if (ext in setOf("png", "jpg", "jpeg", "gif", "webp", "svg", "heic", "avif", "bmp", "tiff")) SearchKind.IMAGE else SearchKind.FILE
-                    add(SearchResult("file:${entry.id}", kind, entry.name, "文件传输助手 · ${owner.serverName}") { if (sameDevice() && transferPage == null) openTransfers() })
+                    add(SearchResult("file:${entry.id}", kind, entry.name, "文件传输助手 · ${owner.displayName}") { if (sameDevice() && transferPage == null) openTransfers() })
                 }
             }
         }, fetch = { query, cursor, complete ->
@@ -6498,6 +6595,13 @@ internal class MainActivity : ComponentActivity() {
                         }
                     }
                     row.addView(restore, LinearLayout.LayoutParams(-2, -2))
+                    row.addView(Ui.button(this, "删除对话") {
+                        if (active(deviceGeneration)) confirmDeleteThread(thread.id, thread.title, archived = true) {
+                            panel.results.removeView(row)
+                            shown.remove(thread.id)
+                            panel.status.text = if (shown.isEmpty() && cursor.isEmpty()) "暂无归档会话" else ""
+                        }
+                    }, LinearLayout.LayoutParams(-2, -2))
                 }
                 val next = page.string("nextCursor")
                 cursor = next.takeUnless { it == cursor }.orEmpty()
@@ -6713,7 +6817,7 @@ internal class MainActivity : ComponentActivity() {
         val onlineAt = conversationPrefs.getLong("seen:${current.agentId}", 0)
         val lastSeen = if (onlineAt > 0) "\n上次在线：${java.text.DateFormat.getDateTimeInstance().format(java.util.Date(onlineAt))}" else ""
         val status = connectionNotice.text.toString().ifBlank { "电脑已连接" }
-        styledDialog(MiuixDialog.Builder(this).setTitle("${current.serverName}\n$status$lastSeen")
+        styledDialog(MiuixDialog.Builder(this).setTitle("${current.displayName}\n$status$lastSeen")
             .setItems(actions.keys.toTypedArray()) { _, which -> actions.values.elementAt(which).invoke() })
     }
 

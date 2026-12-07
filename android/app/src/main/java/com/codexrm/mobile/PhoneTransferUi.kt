@@ -162,7 +162,7 @@ internal class PhoneTransferUi(
             handler.post {
                 staging.remove(batch)
                 if (activity.isDestroyed) return@post
-                val saved = if (queued == 0) "" else "已将 $queued 项加入 ${owner.serverName} 的传输队列"
+                val saved = if (queued == 0) "" else "已将 $queued 项加入 ${owner.displayName} 的传输队列"
                 toast(listOfNotNull(saved.takeIf { it.isNotEmpty() }, issue).joinToString("；"))
                 connectionChanged()
             }

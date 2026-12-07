@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -57,6 +58,8 @@ type fixture struct {
 	desktopWriter        bool
 	desktopCloseCalls    int
 	replyButtonsDisabled bool
+	deleteUnsupported    bool
+	deleteCalls          int
 }
 
 func (f *fixture) thread(thread string) object {
@@ -110,6 +113,7 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 		f.sends = []object{}
 		f.desktopWriter, f.desktopCloseCalls = false, 0
 		f.replyButtonsDisabled = false
+		f.deleteUnsupported, f.deleteCalls = false, 0
 		f.turns = map[string][]object{id: {{"id": "cached-turn", "status": "completed", "startedAt": 1796406600, "completedAt": 1796406600,
 			"items": []object{
 				{"id": "cached-user", "type": "userMessage", "content": []object{{"type": "text", "text": "请给出下一步选项。"}}},
@@ -118,6 +122,8 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 				{"id": "cached-reply", "type": "agentMessage", "phase": "final_answer", "text": "离线也能读到这条回复。\n\n可点击下面的建议继续。\n\n" +
 					"```codexrm-actions\n[[{\"label\":\"列出改动\",\"prompt\":\"请列出改动。\"},{\"label\":\"查看文档\",\"url\":\"https://example.org/docs\"}]]\n```"},
 			}}}, otherID: {}}
+	case "/qa/delete-unsupported", "/qa/delete-supported":
+		f.deleteUnsupported = r.URL.Path == "/qa/delete-unsupported"
 	case "/qa/desktop-writer":
 		f.desktopWriter = true
 	case "/qa/desktop-gone":
@@ -178,7 +184,7 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
-	value := object{"sent": f.sent, "submissions": f.sends, "desktopCloseCalls": f.desktopCloseCalls}
+	value := object{"sent": f.sent, "submissions": f.sends, "desktopCloseCalls": f.desktopCloseCalls, "deleteCalls": f.deleteCalls}
 	if r.URL.Path == "/qa/snapshot" {
 		thread := r.URL.Query().Get("thread")
 		if thread == "" {
@@ -217,7 +223,21 @@ func (f *fixture) rpc(p *peer, req request) {
 	case "model/list":
 		r["data"] = []object{{"id": "qa-model", "model": "qa-model", "isDefault": true, "defaultReasoningEffort": "medium"}}
 	case "thread/list":
-		r["data"] = []object{f.thread(id), f.thread(otherID)}
+		rows := []object{}
+		for _, thread := range []string{id, otherID} {
+			if _, exists := f.turns[thread]; exists {
+				rows = append(rows, f.thread(thread))
+			}
+		}
+		r["data"] = rows
+	case "thread/delete":
+		f.deleteCalls++
+		if f.deleteUnsupported {
+			p.rpcMessage(object{"id": req.ID, "error": object{"code": -32601, "message": "unknown method"}})
+			return
+		}
+		delete(f.turns, req.Params.ThreadID)
+		p.event("thread/deleted", object{"threadId": req.Params.ThreadID})
 	case "thread/resume":
 		r["thread"] = f.thread(req.Params.ThreadID)
 		r["model"], r["reasoningEffort"] = "qa-model", "medium"
@@ -330,5 +350,9 @@ func main() {
 	f := &fixture{peers: make(map[*peer]bool), sent: []string{}}
 	http.HandleFunc("/qa/", f.control)
 	http.HandleFunc("/api/v1/client/ws", f.relay)
-	log.Fatal(http.ListenAndServe("127.0.0.1:18744", nil))
+	port := os.Getenv("CODEXRM_CHAT_QA_PORT")
+	if port == "" {
+		port = "18744"
+	}
+	log.Fatal(http.ListenAndServe("127.0.0.1:"+port, nil))
 }

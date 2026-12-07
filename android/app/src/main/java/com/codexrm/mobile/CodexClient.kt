@@ -30,11 +30,15 @@ private const val DUAL_UNPREDICTABLE_NAT = "dual_unpredictable_nat"
 
 internal enum class ConnectionState { CONNECTING, RECONNECTING, ONLINE, OFFLINE }
 internal class RpcOutcomeUnknown(message: String) : IOException(message)
-internal class CodexRpcError(message: String) : IOException(message)
+internal class CodexRpcError(message: String, val code: Int = 0) : IOException(message) {
+    fun isUnknownMethod(method: String): Boolean = code == -32601 || code == -32600 &&
+        message.orEmpty().let { it.contains(method) && (it.contains("unknown variant") || it.contains("unknown method")) }
+}
 
 internal fun decodeCodexRpcError(error: JSONObject): IOException {
     val message = error.string("message").ifEmpty { "Codex 请求失败" }
-    return if (error.optInt("code") == RPC_OUTCOME_UNKNOWN) RpcOutcomeUnknown(message) else CodexRpcError(message)
+    val code = error.optInt("code")
+    return if (code == RPC_OUTCOME_UNKNOWN) RpcOutcomeUnknown(message) else CodexRpcError(message, code)
 }
 
 internal fun interface RpcCallback { fun onComplete(result: JSONObject?, error: Exception?) }

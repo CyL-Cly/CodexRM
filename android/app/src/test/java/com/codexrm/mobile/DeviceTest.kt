@@ -20,6 +20,19 @@ class DeviceTest {
     }
 
     @Test
+    fun localAliasSurvivesPersistenceAndAgentNameUpdates() {
+        val original = Device("client", "token", "https://rm.example", "agent", "GPU", secureKey = "key")
+        assertEquals("GPU", Device.fromJson(original.toJson()).displayName)
+        val restored = Device.fromJson(original.copy(alias = "主机").toJson())
+        restored.serverName = "New GPU"
+        assertEquals("主机", restored.displayName)
+        assertEquals(original.token, restored.token)
+        assertEquals(original.secureKey, restored.secureKey)
+        restored.alias = ""
+        assertEquals("New GPU", Device.fromJson(restored.toJson()).displayName)
+    }
+
+    @Test
     fun pendingAgentUpdateSurvivesReconnectsAndConfirmsOnlyOnce() {
         val device = Device("client", "token", "https://rm.example", "agent", "Computer", appVersion = "0.6.13")
         assertFalse(device.confirmAgentUpdate("0.6.14"))

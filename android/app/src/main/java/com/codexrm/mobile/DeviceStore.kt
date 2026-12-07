@@ -82,6 +82,10 @@ internal class DeviceStore(context: Context) {
         uiPrefs.edit().putString("$key.provider", provider).putString("$key.model", model).putString("$key.effort", effort).apply()
     }
 
+    var localDeviceAlias: String
+        get() = uiPrefs.getString("local_device_alias", "").orEmpty()
+        set(value) = uiPrefs.edit().putString("local_device_alias", value).apply()
+
     fun load(): MutableList<Device> {
         val encrypted = securePrefs.getString("devices", null) ?: return mutableListOf()
         return try {

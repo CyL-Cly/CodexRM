@@ -14,7 +14,10 @@ internal data class Device(
     var online: Boolean = false,
     var pendingAgentUpdateFrom: String = "",
     val secureKey: String = "",
+    var alias: String = "",
 ) {
+    val displayName: String get() = alias.ifBlank { serverName.ifBlank { "未命名设备" } }
+
     fun toJson(): JSONObject = JSONObject()
         .put("clientId", clientId)
         .put("token", token)
@@ -22,6 +25,7 @@ internal data class Device(
         .put("serverUrl", serverUrl)
         .put("agentId", agentId)
         .put("serverName", serverName)
+        .put("alias", alias.takeIf { it.isNotBlank() })
         .put("os", os)
         .put("appVersion", appVersion)
         .put("pendingAgentUpdateFrom", pendingAgentUpdateFrom.takeIf { it.isNotBlank() })
@@ -43,6 +47,7 @@ internal data class Device(
             appVersion = value.string("appVersion"),
             pendingAgentUpdateFrom = value.string("pendingAgentUpdateFrom"),
             secureKey = value.string("secureKey"),
+            alias = value.string("alias").trim(),
         )
 
         fun fromClaim(serverUrl: String, value: JSONObject): Device {

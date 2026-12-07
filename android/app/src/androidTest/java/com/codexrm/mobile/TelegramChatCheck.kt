@@ -41,21 +41,22 @@ internal object TelegramChatCheck {
         test.uiAutomation.serviceInfo = test.uiAutomation.serviceInfo.apply {
             flags = flags or android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
         }
-        fun node(query: String): AccessibilityNodeInfo? {
+        fun node(query: String, editable: Boolean = false, exact: Boolean = false): AccessibilityNodeInfo? {
+            fun matches(label: CharSequence?) = if (exact) label?.toString() == query else label?.contains(query) == true
             val automation = test.uiAutomation
             val roots = listOfNotNull(automation.rootInActiveWindow) + automation.windows.mapNotNull { it.root }
             val remaining = ArrayDeque(roots)
             while (remaining.isNotEmpty()) {
                 val view = remaining.removeFirst()
-                if (view.packageName == context.packageName && view.isVisibleToUser &&
-                    (view.text?.contains(query) == true || view.contentDescription?.contains(query) == true)) return view
+                if (view.packageName == context.packageName && view.isVisibleToUser && (!editable || view.isEditable) &&
+                    (matches(view.text) || matches(view.contentDescription))) return view
                 for (i in 0 until view.childCount) view.getChild(i)?.let(remaining::addLast)
             }
             return null
         }
-        fun click(query: String) {
+        fun click(query: String, exact: Boolean = false) {
             var target: AccessibilityNodeInfo? = null
-            await("find $query") { node(query).also { target = it } != null }
+            await("find $query") { node(query, exact = exact).also { target = it } != null }
             val bounds = android.graphics.Rect().also(checkNotNull(target)::getBoundsInScreen)
             val now = SystemClock.uptimeMillis()
             for (action in listOf(android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_UP)) {
@@ -134,6 +135,54 @@ internal object TelegramChatCheck {
         fun displayed(text: String) = adapter().let { list -> (0 until list.count).map(list::getItem).filter { it.body == text } }
         fun visible(name: String) = (field(name) as View).visibility == View.VISIBLE
         try {
+            if (args.getString("deviceConversationActions") == "true") {
+                fun invoke(name: String) = ui {
+                    activity.javaClass.getDeclaredMethod(name).apply { isAccessible = true }.invoke(activity)
+                }
+                invoke("openSidebar")
+                ui { (field("sidebarDeviceButton") as View).performClick() }
+                ui { ((field("deviceRows") as android.view.ViewGroup).getChildAt(0)).performLongClick() }
+                click("重命名设备")
+                var editor: AccessibilityNodeInfo? = null
+                await("device alias editor") { node("Android Chat QA", editable = true).also { editor = it } != null }
+                check(editor!!.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "QA renamed device")
+                }))
+                click("保存")
+                await("stored device alias") { store.load().single().displayName == "QA renamed device" }
+                check(store.load().single().serverName == "Android Chat QA")
+                await("sidebar device title") { ui { (field("sidebarDeviceName") as android.widget.TextView).text == "QA renamed device" } }
+
+                control("online")
+                await("fixture conversation ready") { ui { field("loaded") == true && field("currentThreadId") == id } }
+                open(id)
+                await("opened conversation") { ui { field("loading") == false } }
+                fun confirmDialog() {
+                    invoke("showTools")
+                    click("删除对话")
+                    await("confirmation before deleting") { node("永久删除", exact = true) != null }
+                }
+                confirmDialog()
+                click("取消")
+                check(control("state").getInt("deleteCalls") == 0)
+                control("delete-unsupported")
+                confirmDialog()
+                click("永久删除", exact = true)
+                await("unsupported delete result kept the conversation") {
+                    control("state").getInt("deleteCalls") == 1 && ui {
+                        (field("deletingThreads") as Set<*>).isEmpty() && field("currentThreadId") == id
+                    }
+                }
+                control("delete-supported")
+                confirmDialog()
+                click("永久删除", exact = true)
+                await("confirmed conversation deletion") {
+                    control("state").getInt("deleteCalls") == 2 && ui { field("currentThreadId") == "" } &&
+                        cache.read(agent, id) == null &&
+                        cache.readIndex(agent)?.threads?.map { it.id } == listOf(other)
+                }
+                return "deviceAlias=pass dataRetained=pass cancelDelete=pass unsupportedDelete=pass permanentDelete=pass"
+            }
             if (args.getString("sidebarActivity") == "true") {
                 fun setSidebar(open: Boolean) {
                     ui {

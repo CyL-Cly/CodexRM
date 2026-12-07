@@ -40,7 +40,7 @@ internal class TaskMonitor : Service() {
         startForeground(1, Notification.Builder(this, STATUS)
             .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
             .setContentTitle("正在监听 Codex 任务")
-            .setContentText(device.serverName)
+            .setContentText(device.displayName)
             .setContentIntent(open(device, ""))
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setOngoing(true).build())
@@ -73,7 +73,7 @@ internal class TaskMonitor : Service() {
                     "turn/completed" -> activeTurns[thread]?.let { active ->
                         if (active.id.isEmpty() || active.id == turn.string("id")) finishTask(thread)
                     }
-                    "thread/archived" -> finishTask(thread)
+                    "thread/archived", "thread/deleted" -> finishTask(thread)
                 }
             }
         }, relayOnly = true).also { it.start() }
@@ -94,7 +94,7 @@ internal class TaskMonitor : Service() {
         notifications.notify(event.first, 2, Notification.Builder(this, EVENTS)
             .setSmallIcon(android.R.drawable.stat_notify_more)
             .setContentTitle(event.second)
-            .setContentText(device.serverName)
+            .setContentText(device.displayName)
             .setContentIntent(open(device, thread))
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setAutoCancel(true).build())
