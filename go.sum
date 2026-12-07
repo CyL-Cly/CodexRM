@@ -32,6 +32,8 @@ github.com/CyL-Cly/CodexRM-Agent v0.0.0-20261206132012-4a76bf32aeb7 h1:bSOXhavQR
 github.com/CyL-Cly/CodexRM-Agent v0.0.0-20261206132012-4a76bf32aeb7/go.mod h1:Gi305ePI+8+szbfgpUv8O+NM/nq7RARDXADpbk/1EXU=
 github.com/CyL-Cly/CodexRM-Agent v0.0.0-20261206132742-5984efd0b5af h1:369Y5+OByZ4JBFKw7VgtdFi6w77b9QyVUscrVq5QdDk=
 github.com/CyL-Cly/CodexRM-Agent v0.0.0-20261206132742-5984efd0b5af/go.mod h1:C2UjuoHHw7iF9vB93DH6zr0+ur7BLxvBr/eZuW8oPFw=
+github.com/CyL-Cly/CodexRM-Agent v0.0.0-20261207025921-daf0a0f19d15 h1:122Sun+1DmBl7/SWetmB482ax+aD1LSrWOhOX52f2bs=
+github.com/CyL-Cly/CodexRM-Agent v0.0.0-20261207025921-daf0a0f19d15/go.mod h1:C2UjuoHHw7iF9vB93DH6zr0+ur7BLxvBr/eZuW8oPFw=
 github.com/CyL-Cly/CodexRM-Server v0.0.0-20261126115426-3c9de36906bf h1:lrj9u/X/y46XsEW3WTJmSj1W3PInMgZa5Llbe+7Dqwg=
 github.com/CyL-Cly/CodexRM-Server v0.0.0-20261126115426-3c9de36906bf/go.mod h1:28Gsv8XGtTA+UPrMKCDgaRnG3wFJBovWuXNJo7SNPS4=
 github.com/CyL-Cly/CodexRM-Server v0.0.0-20261126133803-f2ed27111db2 h1:ZaimrbH41cfD3xtV3B0ajO7EDagVsBkYLC68Ad2XDBQ=
