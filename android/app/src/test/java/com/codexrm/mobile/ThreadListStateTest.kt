@@ -69,6 +69,33 @@ class ThreadListStateTest {
         assertEquals(emptySet<String>(), state.activeIds)
     }
 
+    @Test fun `staged list cannot clear a newer running status`() {
+        val state = ThreadListState()
+        state.commit(listOf(old))
+        state.beginRefresh()
+        val firstPage = state.mergePage(emptyList(), listOf(old.copy(title = "Refreshed title")))
+        state.updateActivity(old.id, active = true, updatedAt = 20)
+        state.commit(state.mergePage(firstPage, listOf(created)))
+        assertEquals(old.copy(title = "Refreshed title", active = true, updatedAt = 20), state.entries.first())
+
+        // A new refresh can report the completion if its live event was missed.
+        state.beginRefresh()
+        state.commit(listOf(old.copy(updatedAt = 21)))
+        assertEquals(emptySet<String>(), state.activeIds)
+    }
+
+    @Test fun `staged list cannot restore the spinner after live completion`() {
+        val state = ThreadListState()
+        val running = old.copy(active = true, updatedAt = 20)
+        state.commit(listOf(running))
+        state.beginRefresh()
+        val firstPage = state.mergePage(emptyList(), listOf(running))
+        state.updateActivity(old.id, active = false, updatedAt = 21)
+        state.commit(state.mergePage(firstPage, listOf(created)))
+        assertEquals(old.copy(updatedAt = 21), state.entries.first())
+        assertEquals(emptySet<String>(), state.activeIds)
+    }
+
     @Test fun `incomplete paging never replaces the committed list`() {
         val state = ThreadListState()
         state.commit(state.mergePage(emptyList(), listOf(old)))

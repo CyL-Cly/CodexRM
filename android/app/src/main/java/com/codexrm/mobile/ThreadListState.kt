@@ -7,6 +7,8 @@ internal class ThreadListState {
     // A newly created thread can be absent from thread/list until its first turn is persisted.
     private val unlistedIds = mutableSetOf<String>()
     private val unlistedActiveIds = mutableSetOf<String>()
+    private data class ActivityUpdate(val active: Boolean, val updatedAt: Long)
+    private var activityDuringRefresh: MutableMap<String, ActivityUpdate>? = null
 
     val activeIds: Set<String>
         get() = entries.filter { it.active }.mapTo(unlistedActiveIds.toMutableSet()) { it.id }
@@ -25,27 +27,44 @@ internal class ThreadListState {
         return merged.values.toList()
     }
 
+    fun beginRefresh() {
+        activityDuringRefresh = mutableMapOf()
+    }
+
+    fun cancelRefresh() {
+        activityDuringRefresh = null
+    }
+
     fun commit(values: List<ThreadSummary>) {
         values.forEach {
             unlistedIds.remove(it.id)
             unlistedActiveIds.remove(it.id)
         }
-        entries = values + entries.filter { it.id in unlistedIds }
+        // Earlier pages can describe the thread before a live start or completion arrived.
+        val activity = activityDuringRefresh
+        entries = values.map { thread ->
+            activity?.get(thread.id)?.let { thread.copy(active = it.active, updatedAt = maxOf(thread.updatedAt, it.updatedAt)) }
+                ?: thread
+        } + entries.filter { it.id in unlistedIds }
+        cancelRefresh()
     }
 
     fun updateActivity(id: String, active: Boolean, updatedAt: Long) {
         if (id.isEmpty()) return
+        activityDuringRefresh?.set(id, ActivityUpdate(active, updatedAt))
         if (active && entries.none { it.id == id }) unlistedActiveIds.add(id) else unlistedActiveIds.remove(id)
         entries = entries.map { if (it.id == id) it.copy(active = active, updatedAt = updatedAt) else it }
     }
 
     fun remove(id: String) {
+        activityDuringRefresh?.remove(id)
         unlistedIds.remove(id)
         unlistedActiveIds.remove(id)
         entries = entries.filterNot { it.id == id }
     }
 
     fun clear() {
+        cancelRefresh()
         unlistedIds.clear()
         unlistedActiveIds.clear()
         entries = emptyList()

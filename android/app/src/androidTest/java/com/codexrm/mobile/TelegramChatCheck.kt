@@ -134,6 +134,57 @@ internal object TelegramChatCheck {
         fun displayed(text: String) = adapter().let { list -> (0 until list.count).map(list::getItem).filter { it.body == text } }
         fun visible(name: String) = (field(name) as View).visibility == View.VISIBLE
         try {
+            if (args.getString("sidebarActivity") == "true") {
+                fun setSidebar(open: Boolean) {
+                    ui {
+                        if (open) activity.javaClass.getDeclaredMethod("openSidebar").apply { isAccessible = true }.invoke(activity)
+                        else activity.javaClass.getDeclaredMethod("closeSidebar", Boolean::class.javaPrimitiveType)
+                            .apply { isAccessible = true }.invoke(activity, true)
+                    }
+                    await("sidebar settled (open=$open)") { ui {
+                        val drawer = field("sidebar") as View
+                        drawer.width > 0 && drawer.translationX == (if (open) 0f else -drawer.width.toFloat())
+                    } }
+                }
+                fun hasSpinner(): Boolean = ui {
+                    val rows = field("workspaceRows") as android.view.ViewGroup
+                    val title = (field("threadList") as ThreadListState).entries.first { it.id == id }.title
+                    (0 until rows.childCount).map(rows::getChildAt).filterIsInstance<android.view.ViewGroup>().any { row ->
+                        val children = (0 until row.childCount).map(row::getChildAt)
+                        children.filterIsInstance<android.widget.TextView>().any { it.text.toString() == title } &&
+                            children.filterIsInstance<MiuixProgressView>().any {
+                                it.contentDescription == "进行中" && it.isIndeterminate && it.isShown && it.width > 0
+                            }
+                    }
+                }
+                control("online")
+                await("open fixture conversation") { ui {
+                    field("loaded") == true && field("currentThreadId") == id && field("loading") == false && field("readOnly") == false
+                } }
+                setSidebar(open = true)
+                check(!hasSpinner())
+                setSidebar(open = false)
+                ui {
+                    composer().setText("Sidebar activity check")
+                    val send = field("sendButton") as View
+                    check(send.isEnabled && send.performClick())
+                }
+                await("turn start submitted") { texts() == listOf("Sidebar activity check") }
+                // Only the RPC response arrives; there is no turn/started notification.
+                control("ack-running")
+                await("running reply enables stop") { ui { (field("stopButton") as View).isEnabled } }
+                setSidebar(open = true)
+                await("running reply shows sidebar spinner") { hasSpinner() }
+                capture("sidebar-running-first")
+                SystemClock.sleep(270)
+                capture("sidebar-running-second")
+                setSidebar(open = false)
+                ui { check((field("stopButton") as View).performClick()) }
+                await("interrupted turn restores send") { ui { !visible("stopButton") } }
+                setSidebar(open = true)
+                check(!hasSpinner()) { "Sidebar still shows a spinner after interruption" }
+                return "sidebar-start-receipt=pass sidebar-completion=pass"
+            }
             if (args.getString("workspaceReplyButtons") == "true") {
                 control("online")
                 await("workspace capabilities ready") { ui {

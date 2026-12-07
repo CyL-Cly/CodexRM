@@ -1722,6 +1722,7 @@ internal class MainActivity : ComponentActivity() {
         if (!reopenCurrent && bootstrapListVersion != 0 && listVersion <= bootstrapListVersion) {
             return ++threadListVersion
         }
+        if (cursor == null) threadList.beginRefresh()
         val params = JSONObject().put("limit", 100).put("sortKey", "updated_at").put("sortDirection", "desc")
             .put("modelProviders", JSONArray()).put("archived", false)
         cursor?.let { params.put("cursor", it) }
@@ -1729,6 +1730,7 @@ internal class MainActivity : ComponentActivity() {
             val authoritative = reopenCurrent || listVersion == bootstrapListVersion || bootstrapListVersion == 0
             if (!active(currentGeneration) || !authoritative || (!reopenCurrent && listVersion != threadListVersion)) return@rpc
             if (error != null || result == null) {
+                threadList.cancelRefresh()
                 threadListLoading = false
                 threadListError = "会话加载失败：${error?.message ?: "响应无效"}"
                 if (reopenCurrent) {
@@ -1752,6 +1754,7 @@ internal class MainActivity : ComponentActivity() {
             // Repeated cursor/page limit is not a complete success: keep the last
             // committed list and expose a retryable error instead of truncating it.
             if (nextCursor != null) {
+                threadList.cancelRefresh()
                 threadListLoading = false
                 threadListError = "会话列表未完整加载，请重试"
                 if (reopenCurrent) {
@@ -3298,6 +3301,10 @@ internal class MainActivity : ComponentActivity() {
                 activeTurnId = started.id
                 running = started.status == "inProgress"
                 startedAt = System.currentTimeMillis()
+                if (running) {
+                    threadList.updateActivity(threadId, active = true, updatedAt = startedAt / 1000)
+                    renderWorkspaces()
+                }
             }
             reconcileUserMessage(optimisticId, started.id)
             val turnItems = turn.arrayAt("items")
