@@ -52,7 +52,9 @@ internal class PhoneTransferUi(
     private val fileActions = mutableSetOf<String>()
     private var knownOwner: Device? = null
     private var remote = emptyList<TransferEntry>()
-    private var requesting: CodexClient? = null
+    private var remoteClient: CodexClient? = null
+    private var listRequest: Any? = null
+    private var finishingBatch = false
     private var active: Active? = null
     private val changing = mutableSetOf<String>()
     private val staging = mutableSetOf<String>()
@@ -149,24 +151,35 @@ internal class PhoneTransferUi(
     fun enqueue(owner: Device, content: SharedContent) {
         val batch = UUID.randomUUID().toString()
         staging.add(batch)
-        TransferStorage.worker.execute {
-            var queued = 0
-            var issue: String? = null
-            val sendText = content.text.isNotBlank()
-            val count = minOf(content.files.size, if (sendText) 63 else 64)
-            for (index in 0 until count + if (sendText) 1 else 0) {
-                try { store.stage(owner, if (index < count) content.files[index] else null, content.text, batch); queued++ }
-                catch (e: Exception) { issue = e.message ?: "无法缓存文件"; break }
+        val sendText = content.text.isNotBlank()
+        val count = minOf(content.files.size, if (sendText) 63 else 64)
+        val total = count + if (sendText) 1 else 0
+        fun finish(queued: Int, issue: String?) {
+            staging.remove(batch)
+            if (activity.isDestroyed) return
+            val saved = if (queued == 0) "" else "已将 $queued 项加入 ${owner.displayName} 的传输队列"
+            toast(listOfNotNull(saved.takeIf { it.isNotEmpty() }, issue).joinToString("；"))
+            connectionChanged()
+        }
+        fun stageNext(index: Int) {
+            if (index == total) {
+                finish(index, if (content.files.size > count) "最多一次发送 64 项" else null)
+                return
             }
-            if (content.files.size > count && issue == null) issue = "最多一次发送 64 项"
-            handler.post {
-                staging.remove(batch)
-                if (activity.isDestroyed) return@post
-                val saved = if (queued == 0) "" else "已将 $queued 项加入 ${owner.displayName} 的传输队列"
-                toast(listOfNotNull(saved.takeIf { it.isNotEmpty() }, issue).joinToString("；"))
-                connectionChanged()
+            TransferStorage.worker.execute {
+                val outcome = runCatching { store.stage(owner, if (index < count) content.files[index] else null, content.text, batch) }
+                handler.post {
+                    if (outcome.isFailure) finish(index, outcome.exceptionOrNull()?.message ?: "无法缓存文件")
+                    else {
+                        if (index + 1 < total && !activity.isDestroyed && selected() === owner) connectionChanged()
+                        // Yield the disk worker between files so transfer receipts/cancellations
+                        // can be persisted without waiting for the entire batch to be copied.
+                        stageNext(index + 1)
+                    }
+                }
             }
         }
+        stageNext(0)
     }
 
     private fun schedule(delay: Long = 8_000) {
@@ -176,15 +189,29 @@ internal class PhoneTransferUi(
 
     private fun sync() {
         val owner = selected()
-        if (owner !== knownOwner) { knownOwner = owner; remote = emptyList(); error = "" }
+        val client = connection()
+        if (owner !== knownOwner || client !== remoteClient) {
+            if (owner !== knownOwner) error = ""
+            knownOwner = owner
+            remoteClient = client
+            remote = emptyList()
+            listRequest = null
+        }
         render()
         if (!resumed || owner == null) return
         schedule()
-        val client = connection() ?: return
-        if (!capabilities().optBoolean("phoneTransfer") || requesting != null || active != null) return
-        requesting = client
+        if (client == null || !capabilities().optBoolean("phoneTransfer")) return
+
+        // Uploads and batch completion do not depend on the computer's outbox list.
+        dispatch(owner, client)
+        // Don't overlap a list refresh with receiving/acknowledging an item, otherwise
+        // a snapshot taken before ACK could put it back in the local incoming queue.
+        if (listRequest != null || active?.item?.state == "remote") return
+        val token = Any()
+        listRequest = token
         client.request("codexrm/phoneTransfer/list", timeoutMs = 6_000) { result, failure ->
-            requesting = null
+            if (listRequest !== token) return@request
+            listRequest = null
             if (!resumed || selected() !== owner || connection() !== client || activity.isDestroyed) return@request
             if (failure != null || result == null) return@request
             val files = result.arrayAt("files")
@@ -197,30 +224,36 @@ internal class PhoneTransferUi(
             local.filter { it.state == "cancelledIncoming" && it.id !in remoteIds && it.id !in changing }.forEach { item ->
                 changeRecord(item.id, { store.acknowledgeCancellation(owner, item) })
             }
-            if (!client.usingDirect) return@request
-            val now = SystemClock.elapsedRealtime()
-            fun eligible(id: String) = id !in changing && (retryAfter.get(id) ?: 0L) <= now
-            val completedBatch = completedPhoneTransferBatch(local, staging, ::eligible)
-            if (completedBatch != null) {
-                if (capabilities().optBoolean("phoneTransferBatches")) {
-                    requesting = client
-                    client.requestPhoneTransfer("finishBatch", JSONObject().put("id", completedBatch)) { _, issue ->
-                        requesting = null
-                        if (issue == null) changeRecord(completedBatch, { store.finishBatch(owner, completedBatch) })
-                        else retryAfter.put(completedBatch, SystemClock.elapsedRealtime() + 30_000)
-                        schedule(200)
-                    }
-                } else changeRecord(completedBatch, { store.finishBatch(owner, completedBatch) })
-                return@request
-            }
-            val byId = local.associateBy { it.id }
-            val incoming = remote.firstOrNull { eligible(it.id) }
-            val outgoing = local.lastOrNull { it.state == "pending" && it.batch !in staging &&
-                capabilities().optBoolean("desktopShare") && eligible(it.id) }
-            when {
-                outgoing != null && (incoming == null || sendNext) -> { sendNext = false; send(owner, client, outgoing) }
-                incoming != null -> { sendNext = true; receive(owner, client, incoming, byId[incoming.id]) }
-            }
+            dispatch(owner, client, local)
+        }
+    }
+
+    private fun dispatch(owner: Device, client: CodexClient, entries: List<TransferEntry>? = null) {
+        if (!client.usingDirect || active != null || finishingBatch) return
+        val local = entries ?: store.entries(owner)
+        val now = SystemClock.elapsedRealtime()
+        fun eligible(id: String) = id !in changing && (retryAfter.get(id) ?: 0L) <= now
+        val completedBatch = completedPhoneTransferBatch(local, staging, ::eligible)
+        if (completedBatch != null) {
+            if (capabilities().optBoolean("phoneTransferBatches")) {
+                finishingBatch = true
+                client.requestPhoneTransfer("finishBatch", JSONObject().put("id", completedBatch)) { _, issue ->
+                    finishingBatch = false
+                    if (issue == null) changeRecord(completedBatch, { store.finishBatch(owner, completedBatch) })
+                    else retryAfter.put(completedBatch, SystemClock.elapsedRealtime() + 30_000)
+                    schedule(0)
+                }
+            } else changeRecord(completedBatch, { store.finishBatch(owner, completedBatch) })
+            return
+        }
+        val incoming = if (listRequest == null) remote else emptyList()
+        val next = nextPhoneTransfer(local, incoming, capabilities().optBoolean("desktopShare"), sendNext, ::eligible) ?: return
+        if (next.state == "pending") {
+            sendNext = false
+            send(owner, client, next)
+        } else {
+            sendNext = true
+            receive(owner, client, next, local.firstOrNull { it.id == next.id })
         }
     }
 
@@ -305,7 +338,7 @@ internal class PhoneTransferUi(
         else retryAfter.remove(task.item.id)
         if (task.owner === knownOwner) error = failure?.message.orEmpty()
         active = null
-        render(); schedule(200)
+        render(); schedule(0)
     }
 
     private fun persist(action: () -> Unit, result: (Throwable?) -> Unit) {
@@ -320,7 +353,7 @@ internal class PhoneTransferUi(
         persist(action) {
             changing.remove(id)
             if (it != null) { toast(it.message ?: "无法更新传输记录"); retryAfter.put(id, SystemClock.elapsedRealtime() + 30_000) }
-            render(); schedule(200)
+            render(); schedule(0)
         }
     }
 

@@ -37,6 +37,17 @@ internal fun completedPhoneTransferBatch(
         it.batch !in staging && eligible(it.batch) }?.batch
 }
 
+internal fun nextPhoneTransfer(
+    local: List<TransferEntry>, remote: List<TransferEntry>, canSend: Boolean, preferSend: Boolean,
+    eligible: (String) -> Boolean,
+): TransferEntry? {
+    val incoming = remote.firstOrNull { eligible(it.id) }
+    // A pending entry is published only after the file is fully staged. Other
+    // items in the same batch may still be staging and need not delay it.
+    val outgoing = if (canSend) local.lastOrNull { it.state == "pending" && eligible(it.id) } else null
+    return if (preferSend) outgoing ?: incoming else incoming ?: outgoing
+}
+
 internal class TransferStorage(private val context: Context) {
     private val application = context.applicationContext
     private fun dir(owner: Device): File {

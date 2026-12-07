@@ -1658,6 +1658,7 @@ internal class MainActivity : ComponentActivity() {
             requests.clear(); requestScopes.clear(); responding.clear()
             approvalRecoveryMessage = if (recoveringApprovals) "审批状态已从设备重新同步；仍待处理的审批会重新显示。" else ""
             info = result
+            transfers.connectionChanged()
             settingsPage?.refreshActionSummaries()
             loadConversationPins()
             val version = info.string("version")

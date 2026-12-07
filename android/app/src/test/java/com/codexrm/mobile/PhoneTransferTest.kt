@@ -22,6 +22,29 @@ class PhoneTransferTest {
         assertNull(completedPhoneTransferBatch(partial.map { it.copy(batch = "") }, emptySet()) { true })
     }
 
+    @Test fun firstReadyFileCanSendWhileBatchAndRemoteListingAreStillInProgress() {
+        val batch = UUID.randomUUID().toString()
+        val first = file("pending", batch)
+        val alreadySent = file("sent", batch)
+        val local = listOf(first, alreadySent)
+        assertEquals(first, nextPhoneTransfer(local, emptyList(), canSend = true, preferSend = false) { true })
+        assertNull(completedPhoneTransferBatch(listOf(alreadySent), setOf(batch)) { true })
+        assertEquals(batch, completedPhoneTransferBatch(listOf(alreadySent), emptySet()) { true })
+    }
+
+    @Test fun dispatchKeepsDirectionFairnessPermissionsAndRetryEligibility() {
+        val newer = file("pending")
+        val older = file("pending")
+        val incoming = file("remote")
+        val local = listOf(newer, older)
+        val remote = listOf(incoming)
+        assertEquals(older, nextPhoneTransfer(local, remote, canSend = true, preferSend = true) { true })
+        assertEquals(incoming, nextPhoneTransfer(local, remote, canSend = true, preferSend = false) { true })
+        assertEquals(incoming, nextPhoneTransfer(local, remote, canSend = false, preferSend = true) { true })
+        assertEquals(newer, nextPhoneTransfer(local, remote, canSend = true, preferSend = false) { it == newer.id })
+        assertNull(nextPhoneTransfer(local, remote, canSend = true, preferSend = true) { false })
+    }
+
     @Test fun cancellationAndBatchMetadataCanBeRestoredFromDisk() {
         val batch = UUID.randomUUID().toString()
         for (entry in listOf(file("pending", batch), file("cancelledSend"), file("cancelledIncoming"), file("cancelledReceive"))) {
