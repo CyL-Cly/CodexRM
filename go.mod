@@ -3,8 +3,8 @@ module github.com/CyL-Cly/CodexRM
 go 1.24
 
 require (
-	github.com/CyL-Cly/CodexRM-Agent v0.0.0-20261206103427-537b88202359
-	github.com/CyL-Cly/CodexRM-Server v0.0.0-20261206105757-a258df7ee2df
+	github.com/CyL-Cly/CodexRM-Agent v0.0.0-20261208014043-489613442e4d
+	github.com/CyL-Cly/CodexRM-Server v0.0.0-20261206132610-a322a83dd7e6
 	github.com/flynn/noise v1.1.0
 	github.com/gorilla/websocket v1.5.3
 )
