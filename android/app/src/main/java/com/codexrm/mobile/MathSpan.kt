@@ -7,7 +7,6 @@ import io.noties.markwon.core.MarkwonTheme
 import io.noties.markwon.image.AsyncDrawable
 import io.noties.markwon.image.AsyncDrawableSpan
 import io.noties.markwon.utils.SpanUtils
-import ru.noties.jlatexmath.JLatexMathDrawable
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -78,7 +77,7 @@ internal class InlineMathSpan(theme: MarkwonTheme, drawable: AsyncDrawable) :
     }
 
     private fun baseline(height: Int): Float =
-        height * ((drawable.result as? JLatexMathDrawable)?.icon()?.baseLine ?: 1f)
+        height * ((drawable.result as? TypesetMathDrawable)?.baseline ?: 1f)
 }
 
 /** Center a display formula when it fits and pan it at natural size when it overflows. */

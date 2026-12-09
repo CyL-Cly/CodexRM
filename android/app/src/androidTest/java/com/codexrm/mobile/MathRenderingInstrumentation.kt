@@ -12,6 +12,7 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
 import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.text.style.URLSpan
 import android.view.ContextThemeWrapper
 import android.view.MotionEvent
@@ -76,7 +77,7 @@ class MathRenderingInstrumentation : Instrumentation() {
     private fun checkStreamingRows() {
         val pendingReady = CountDownLatch(1)
         val closedReady = CountDownLatch(1)
-        lateinit var list: ListView
+        lateinit var list: ChatListView
         lateinit var reply: ChatMessage
         lateinit var head: View
         var firstTop = 0
@@ -95,7 +96,7 @@ class MathRenderingInstrumentation : Instrumentation() {
             reply = ChatMessage("live", MessageKind.ASSISTANT, "Codex", pending)
             adapter.replace(history + reply)
             adapter.prepareReply(reply, streaming = true)
-            list = ListView(context).apply {
+            list = ChatListView(context).apply {
                 divider = null
                 setStackFromBottom(true)
                 transcriptMode = ListView.TRANSCRIPT_MODE_NORMAL
@@ -112,7 +113,7 @@ class MathRenderingInstrumentation : Instrumentation() {
                 override fun onChanged() { datasetUpdates++ }
             })
             adapter.onStreamRendered = { id ->
-                adapter.refreshRows(list, setOf(id))
+                adapter.refreshReply(list, id)
                 if (reply.body == pending) pendingReady.countDown() else closedReady.countDown()
             }
         }
@@ -137,6 +138,113 @@ class MathRenderingInstrumentation : Instrumentation() {
             val liveBody = body(list.getChildAt(list.childCount - 1))
             verify("returning to the latest reply shows the prepared formula", liveBody.text.contains("已生成的正文") && (liveBody.text as Spanned)
                 .getSpans(0, liveBody.text.length, ScrollableMathSpan::class.java).single().drawable.hasResult())
+        }
+    }
+
+    private fun checkCoalescedReply() {
+        val completed = CountDownLatch(1)
+        var error: Throwable? = null
+        var frames = 0
+        var datasetUpdates = 0
+        val source = "Stable paragraph\n\n\\[\n" + List(50) { "x_$it" }.joinToString("+") +
+            "\n\\]\n\n```kotlin\nreturn 1\n```\n\n"
+        val deltas = List(15) { "\n\nGenerated paragraph ${it + 1}." }
+        val grown = source + deltas.joinToString("")
+        val final = "$grown\n\nFinal paragraph."
+        lateinit var list: ChatListView
+        lateinit var reply: ChatMessage
+        lateinit var liveRow: View
+        lateinit var liveBody: MathTextView
+        lateinit var initialFormula: ScrollableMathSpan
+        var readingTop = 0
+        fun layoutAndDraw() {
+            fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(Ui.dp(list.context, size), View.MeasureSpec.EXACTLY)
+            list.measure(exact(360), exact(380))
+            list.layout(0, 0, list.measuredWidth, list.measuredHeight)
+            val bitmap = Bitmap.createBitmap(list.width, list.height, Bitmap.Config.ARGB_8888)
+            try { list.draw(Canvas(bitmap)) } finally { bitmap.recycle() }
+        }
+        fun formula(text: Spanned) = text.getSpans(0, text.length, ScrollableMathSpan::class.java).single()
+        fun highlighted(text: Spanned): Boolean {
+            val keyword = text.indexOf("return 1")
+            return keyword >= 0 && text.getSpans(keyword, keyword + 6, ForegroundColorSpan::class.java).isNotEmpty()
+        }
+        onMain {
+            val context = ContextThemeWrapper(targetContext, R.style.Theme_CodexRM)
+            reply = ChatMessage("burst", MessageKind.ASSISTANT, "Codex", source)
+            adapter.replace(List(8) { ChatMessage("previous-$it", MessageKind.USER, "", "Previous message $it") } + reply)
+            list = ChatListView(context).apply {
+                divider = null
+                setStackFromBottom(true)
+                transcriptMode = ListView.TRANSCRIPT_MODE_NORMAL
+                adapter = this@MathRenderingInstrumentation.adapter
+            }
+            layoutAndDraw()
+            list.setSelection(list.count - 1)
+            layoutAndDraw()
+            adapter.registerDataSetObserver(object : DataSetObserver() {
+                override fun onChanged() { datasetUpdates++ }
+            })
+            adapter.onStreamRendered = { id ->
+                try {
+                    frames++
+                    adapter.refreshReply(list, id)
+                    layoutAndDraw()
+                    val lastRow = list.getChildAt(list.childCount - 1)
+                    val text = body(lastRow).text as Spanned
+                    check(list.lastVisiblePosition == list.count - 1)
+                    when (frames) {
+                        1 -> {
+                            liveRow = lastRow
+                            liveBody = body(liveRow)
+                            initialFormula = formula(text)
+                            initialFormula.restoreOffset(42f)
+                            verify("the first stream frame already contains the formula and readable plain code",
+                                initialFormula.drawable.hasResult() && text.contains("return 1") && !highlighted(text))
+                            deltas.forEach { delta ->
+                                reply.change(body = reply.body + delta)
+                                adapter.prepareReply(reply, streaming = true)
+                            }
+                            verify("queued deltas leave the previous text visible", liveBody.text === text && !text.contains("Generated paragraph"))
+                        }
+                        2 -> {
+                            verify("one update shows the whole burst and keeps the same row and bottom position",
+                                text.contains("Generated paragraph 15.") && lastRow === liveRow &&
+                                    lastRow.bottom == list.height - list.listPaddingBottom && datasetUpdates == 0)
+                            val retained = formula(text)
+                            verify("existing TeX is reused with independent drawables and preserved horizontal offset",
+                                retained.drawable !== initialFormula.drawable && retained.offset == 42f &&
+                                    (retained.drawable.result as TypesetMathDrawable).icon === (initialFormula.drawable.result as TypesetMathDrawable).icon)
+                            list.setSelectionFromTop(list.count - 1, -60)
+                            layoutAndDraw()
+                            check(list.readingPosition()?.anchor != null)
+                            readingTop = liveRow.top
+                            reply.change(body = "$grown\n\nIntermediate paragraph.")
+                            adapter.prepareReply(reply, streaming = true)
+                            reply.change(body = final)
+                            adapter.prepareReply(reply, streaming = false)
+                        }
+                        3 -> {
+                            verify("the final frame replaces pending text and restores code highlighting",
+                                text.contains("Final paragraph.") && !text.contains("Intermediate paragraph.") &&
+                                    highlighted(text) && reply.rendered != null && lastRow === liveRow && datasetUpdates == 0)
+                            verify("the final update doesn't move the reader inside a long reply", lastRow.top == readingTop)
+                            completed.countDown()
+                        }
+                        else -> error("Unexpected stream frame $frames after completion")
+                    }
+                } catch (failure: Throwable) {
+                    error = failure
+                    completed.countDown()
+                }
+            }
+            adapter.prepareReply(reply, streaming = true)
+        }
+        check(completed.await(8, TimeUnit.SECONDS)) { "Timed out waiting for the coalesced reply" }
+        Thread.sleep(350)
+        onMain {
+            error?.let { throw it }
+            verify("the streaming timer does not repaint a completed reply", frames == 3)
         }
     }
 
@@ -698,6 +806,7 @@ class MathRenderingInstrumentation : Instrumentation() {
                 verify("new adapter data clears colored span cache", message.rendered == null)
             }
             checkStreamingRows()
+            checkCoalescedReply()
             if (!formulasOnly) {
                 checkHistoryPrepend()
                 checkChatReading()

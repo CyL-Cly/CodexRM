@@ -109,7 +109,9 @@ internal class Markdown(
                         })
                     }
                     val preview = code.lineSequence().take(100).joinToString("\n").take(10_000)
-                    visitor.builder().append('\n').append(highlightCode(preview, node.info.orEmpty())).append('\n')
+                    // Streaming previews keep their layout but don't rescan growing code for syntax colors.
+                    val displayedCode = if (streaming) preview else highlightCode(preview, node.info.orEmpty())
+                    visitor.builder().append('\n').append(displayedCode).append('\n')
                     if (preview.length < code.length) {
                         val expand = visitor.length()
                         visitor.builder().append("查看完整代码")

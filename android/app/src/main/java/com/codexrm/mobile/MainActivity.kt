@@ -852,7 +852,7 @@ internal class MainActivity : ComponentActivity() {
         }
         val list = messageList
         val messageAdapter = adapter
-        messageAdapter.onStreamRendered = { id -> messageAdapter.refreshRows(list, setOf(id)) }
+        messageAdapter.onStreamRendered = { id -> messageAdapter.refreshReply(list, id) }
         val messagePane = FrameLayout(this)
         messagePane.addView(messageList, FrameLayout.LayoutParams(-1, -1))
         latestButton = Ui.button(this, "↓ 最新消息") { jumpToLatest() }.apply { visibility = View.GONE }

@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.Spanned
 import android.text.SpannedString
 import android.widget.ListView
@@ -45,10 +46,12 @@ internal class MessageAdapter(
     private class StreamRow(val message: ChatMessage) {
         var requested: RenderRequest? = null
         var submitted: RenderRequest? = null
-        var displayed: Spanned? = SpannedString("")
+        var nextStreamRenderAt = 0L
+        var displayed: Spanned = SpannedString("")
     }
     private val streamRows = LinkedHashMap<String, StreamRow>()
     private var rendering = false
+    private val renderTick = Runnable { renderNext() }
     var onStreamRendered: (String) -> Unit = {}
     var showReplyButtons = false
         set(value) {
@@ -57,11 +60,12 @@ internal class MessageAdapter(
             notifyDataSetChanged()
         }
 
-    // Keep the most recent request per row while the worker is busy. Showing an
-    // already prepared prefix keeps long replies incremental even under load.
+    // Keep the last prepared frame visible and coalesce incoming tokens, without
+    // delaying the first frame or a completed reply for the streaming interval.
     fun prepareReply(message: ChatMessage, streaming: Boolean, previous: CharSequence? = message.rendered) {
-        val row = streamRows.getOrPut(message.id) {
-            StreamRow(message).also { it.displayed = previous as? Spanned ?: it.displayed }
+        val row = streamRows[message.id]?.takeIf { it.message === message } ?: StreamRow(message).also {
+            it.displayed = previous as? Spanned ?: it.displayed
+            streamRows[message.id] = it
         }
         message.replyStreaming = streaming
         row.requested = RenderRequest(message.presentation().text, streaming)
@@ -70,8 +74,15 @@ internal class MessageAdapter(
 
     private fun renderNext() {
         if (rendering) return
-        val row = streamRows.values.firstOrNull { it.requested != it.submitted } ?: return
+        handler.removeCallbacks(renderTick)
+        val pending = streamRows.values.filter { it.requested != it.submitted }
+        val row = pending.firstOrNull { it.requested?.streaming == false }
+            ?: pending.minByOrNull { it.nextStreamRenderAt } ?: return
         val request = row.requested ?: return
+        if (request.streaming && row.nextStreamRenderAt > SystemClock.uptimeMillis()) {
+            handler.postAtTime(renderTick, row.nextStreamRenderAt)
+            return
+        }
         row.submitted = request
         rendering = true
         val renderer = streamMarkdown
@@ -85,7 +96,8 @@ internal class MessageAdapter(
                 rendering = false
                 val latest = row.requested
                 if (streamRows[row.message.id] === row && latest != null &&
-                    (latest == request || (request.streaming && latest.text.startsWith(request.text)))) {
+                    (latest == request || (request.streaming && latest.streaming && latest.text.startsWith(request.text)))) {
+                    row.nextStreamRenderAt = SystemClock.uptimeMillis() + STREAM_RENDER_INTERVAL_MS
                     row.displayed = result
                     if (!request.streaming && row.requested == request) {
                         row.message.rendered = result
@@ -97,6 +109,20 @@ internal class MessageAdapter(
                 renderNext()
             }
         }
+    }
+
+    // The frame is fully prepared. Rebind only the attached reply, without a
+    // dataset notification that would make ListView lay out the transcript anew.
+    fun refreshReply(list: ChatListView, id: String) {
+        if (list.adapter !== this) return
+        val position = positionOf(id)
+        if (position < list.firstVisiblePosition || position > list.lastVisiblePosition) return
+        val child = list.getChildAt(position - list.firstVisiblePosition) ?: return
+        val message = displayRows.getOrNull(position)?.message ?: return
+        if ((child.tag as? Holder)?.boundMessage !== message) return
+        val atEnd = list.readingPosition() == ChatListView.ReadingPosition(null)
+        getView(position, child, list)
+        if (atEnd) list.restoreReadingPosition(ChatListView.ReadingPosition(null))
     }
 
     fun refreshRows(list: ListView, ids: Set<String>) {
@@ -139,10 +165,10 @@ internal class MessageAdapter(
         markdown = markdownRenderer()
         streamMarkdown = markdownRenderer()
         messages.forEach { it.rendered = null; it.dirty = true }
-        // In-flight results belong to the old palette; keep each request but discard its spans.
+        // In-flight results belong to the old palette; keep the visible frame until the new one is ready.
         streamRows.replaceAll { _, row -> StreamRow(row.message).apply {
             requested = row.requested
-            displayed = null
+            displayed = row.displayed
         } }
         renderNext()
     }
@@ -216,7 +242,7 @@ internal class MessageAdapter(
         pendingRows = rows
         changed()
     }
-    fun clear() { streamRows.clear(); messages.clear(); pendingRows = emptyList(); changed() }
+    fun clear() { handler.removeCallbacks(renderTick); streamRows.clear(); messages.clear(); pendingRows = emptyList(); changed() }
     fun message(id: String): ChatMessage? = messages.firstOrNull { it.id == id }
     fun snapshot(): List<ChatMessage> = ArrayList(messages)
     override fun getCount(): Int = displayRows.size
@@ -539,6 +565,7 @@ internal class MessageAdapter(
     }
 
     private companion object {
+        const val STREAM_RENDER_INTERVAL_MS = 250L
         val renderWorker = Executors.newSingleThreadExecutor()
     }
 
