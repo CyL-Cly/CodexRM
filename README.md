@@ -100,6 +100,8 @@ adb shell am instrument -w -r -e visualizationCheck true com.codexrm.mobile.imag
 | **中继要开 SSE 或 QUIC 吗？** | **都不用。** Android 和 Agent 支持 HTTP 或 HTTPS 中继。网页控制要求 HTTPS。配对使用 HTTP API，对话和任务事件使用 WebSocket；反向代理需允许 WebSocket 升级。 |
 | **QUIC 用在哪里？** | QUIC over UDP 用于 **Android 与电脑之间的 P2P 直连**，不是中继的 HTTPS 服务。Android、Agent 和 RM 都支持新版协议时，公网安全直连不再续期；RM 连接可保留，但单独掉线时手机不会自动重连，直到直连也中断。撤销配对由 Agent 关闭直连；与旧版组件混用时继续使用旧续期机制。直连失败时，普通对话仍可走中继；文件传输助手、普通聊天附件和远端工作区文件下载等依赖直连的功能不可用。 |
 
+排查公网直连时，Agent 日志和 Android `CodexRM-P2P` 日志会记录尝试阶段及 UDP 打洞发送、收到和校验未通过的包数，不记录对端地址。收到但未通过校验的数据也可能是迟到的 STUN 回包，不一定来自对端。有足够的同一 UDP socket、同一公网出口的 STUN 样本时，会在现有预算内优先探测观察到的紧凑端口池；样本不足仍走原策略。旧版 RM 不转发端口池提示时也可照常直连。
+
 ### 选择下载包
 
 [GitHub Releases](https://github.com/CyL-Cly/CodexRM/releases) 的 **Assets** 提供手动安装包，不要下载源码压缩包。主站的 ZIP / APK 和更新清单供应用内自动更新使用，不作为 GitHub 安装附件发布。签名 APK 可同时用于首次安装和覆盖升级。

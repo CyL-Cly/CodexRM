@@ -3,7 +3,8 @@
 package main
 
 /*
-#cgo LDFLAGS: -landroid
+#cgo LDFLAGS: -landroid -llog
+#include <android/log.h>
 #include <android/multinetwork.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -70,6 +71,16 @@ func (s *mobileSession) emitBytes(ctx context.Context, b []byte) bool {
 	}
 }
 
+func logDirectAttempt(reason string, report p2p.AttemptReport) {
+	// Go's stderr is not necessarily routed to logcat in a JNI library. Log
+	// here even if Kotlin has already closed the session on a peer timeout.
+	tag := C.CString("CodexRM-P2P")
+	message := C.CString("attempt " + reason + " " + report.String())
+	C.__android_log_write(C.ANDROID_LOG_INFO, tag, message)
+	C.free(unsafe.Pointer(message))
+	C.free(unsafe.Pointer(tag))
+}
+
 func (s *mobileSession) run(start protocol.P2PSignal, local []p2p.Source) {
 	defer s.cancel()
 	defer close(s.incoming)
@@ -114,17 +125,16 @@ func (s *mobileSession) run(start protocol.P2PSignal, local []p2p.Source) {
 		return attempt.Err()
 	})
 	if err != nil {
+		report := prepared.AttemptReport()
 		switch {
 		case errors.Is(err, p2p.ErrNoPeerCandidate):
 			failure = "no_peer_candidate"
 		case errors.Is(err, p2p.ErrDualUnpredictableNAT):
 			failure = protocol.P2PReasonDualUnpredictableNAT
-		case errors.Is(err, p2p.ErrUDPPunch):
-			failure = "punch_timeout"
 		default:
-			failure = "handshake"
+			failure = report.FailureCode()
 		}
-		log.Printf("CodexRM P2P negotiate: %v state=%s", err, prepared.State())
+		logDirectAttempt(failure+" detail="+report.FailureCode(), report)
 		return
 	}
 	if !p2p.DirectReady(prepared.State()) {
@@ -134,6 +144,7 @@ func (s *mobileSession) run(start protocol.P2PSignal, local []p2p.Source) {
 	}
 	defer link.Close()
 	path := link.Path()
+	logDirectAttempt("connected", prepared.AttemptReport())
 	log.Printf("CodexRM P2P: QUIC established state=%s lan=%t ipv6=%t bound=%t channel=%s network=%s adapter=%s", prepared.State(), link.IsLAN(), link.IsIPv6(), link.UsesBoundSource(), path.Channel, path.Network, path.Adapter)
 	if link.IsLAN() {
 		// The Android side checks the network that actually won the QUIC
