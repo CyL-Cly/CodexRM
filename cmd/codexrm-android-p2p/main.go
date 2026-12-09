@@ -146,12 +146,13 @@ func (s *mobileSession) run(start protocol.P2PSignal, local []p2p.Source) {
 	path := link.Path()
 	logDirectAttempt("connected", prepared.AttemptReport())
 	log.Printf("CodexRM P2P: QUIC established state=%s lan=%t ipv6=%t bound=%t channel=%s network=%s adapter=%s", prepared.State(), link.IsLAN(), link.IsIPv6(), link.UsesBoundSource(), path.Channel, path.Network, path.Adapter)
-	if link.IsLAN() {
-		// The Android side checks the network that actually won the QUIC
-		// connection, which can differ from Android's default network.
-		if !s.emitBytes(attempt, []byte(`{"type":"native_direct_lan","network":`+strconv.Quote(path.Network)+`}`)) {
-			return
-		}
+	// Report the winning QUIC path before asking RM to activate the link.
+	frame, _ := json.Marshal(map[string]any{
+		"type": "native_direct_path", "network": path.Network,
+		"lan": link.IsLAN(), "ipVersion": directIPVersion(link.RemoteAddr()),
+	})
+	if !s.emitBytes(attempt, frame) {
+		return
 	}
 	s.link.Store(link)
 	if !s.emit(attempt, protocol.P2P(protocol.P2PKindActivate, s.id)) {
@@ -183,11 +184,28 @@ func (s *mobileSession) runIndependentLAN(local []p2p.Source, cached netip.Addr,
 	}
 	defer link.Close()
 	s.link.Store(link)
-	host, _, _ := net.SplitHostPort(link.RemoteAddr().String())
-	frame, _ := json.Marshal(map[string]string{"type": "native_lan_active", "host": host, "network": link.Path().Network})
+	peer := link.RemoteAddr()
+	host, _, _ := net.SplitHostPort(peer.String())
+	frame, _ := json.Marshal(map[string]any{
+		"type": "native_lan_active", "host": host, "network": link.Path().Network,
+		"ipVersion": directIPVersion(peer),
+	})
 	if s.emitBytes(s.ctx, frame) {
 		s.runLink(link)
 	}
+}
+
+func directIPVersion(peer net.Addr) int {
+	if addr, ok := peer.(*net.UDPAddr); ok {
+		ip := addr.AddrPort().Addr().Unmap()
+		if ip.Is4() {
+			return 4
+		}
+		if ip.Is6() {
+			return 6
+		}
+	}
+	return 0
 }
 
 func (s *mobileSession) runLink(link *p2p.Link) {

@@ -182,7 +182,10 @@ internal object PhoneTransferCheck {
             val received = storage.entries(owner).single { it.state == "received" }
             check(storage.payload(owner, received).readText() == "fixture from Windows\n")
             check(storage.entries(other).isEmpty())
-            await("P2P status") { onUi { (field(ui, "status") as? TextView)?.text?.toString().orEmpty().contains("P2P 直连") } }
+            await("P2P status with IP version") { onUi {
+                val label = (field(ui, "status") as? TextView)?.text?.lineSequence()?.firstOrNull().orEmpty()
+                Regex("(?:局域网直连|公网 P2P 直连) · IPv[46]").matches(label)
+            } }
             capture("file-transfer-direct")
             if (Build.VERSION.SDK_INT < 29) {
                 test.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.WRITE_EXTERNAL_STORAGE)

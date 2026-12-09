@@ -44,7 +44,17 @@ internal fun decodeCodexRpcError(error: JSONObject): IOException {
 internal fun interface RpcCallback { fun onComplete(result: JSONObject?, error: Exception?) }
 
 internal sealed interface DirectStatus {
-    data class Connected(val lan: Boolean) : DirectStatus
+    data class Connected(val lan: Boolean, val ipVersion: Int) : DirectStatus {
+        val label: String get() {
+            val route = if (lan) "局域网直连" else "公网 P2P 直连"
+            val family = when (ipVersion) {
+                4 -> "IPv4"
+                6 -> "IPv6"
+                else -> "IP 版本未知"
+            }
+            return "$route · $family"
+        }
+    }
     data object Negotiating : DirectStatus
     data class Relay(val reason: String) : DirectStatus
 }
@@ -99,7 +109,7 @@ internal class CodexClient(
     private val directActive get() = directLifetime != null
     private var persistentDirect = false
     private val directSurvivesRelayLoss get() = directLifetime?.survivesRelayLoss == true
-    private var directLan = false
+    private var directPath = DirectStatus.Connected(lan = false, ipVersion = 0)
     private var directNetworkHandle = 0L
     private val localContext = context.takeIf { isLocal }
     private val appContext = context.applicationContext
@@ -470,7 +480,7 @@ internal class CodexClient(
     }
 
     private fun directBecameActive() {
-        val lifetime = DirectRelayLifetime(independentLAN, persistentDirect, directLan, SystemClock.elapsedRealtime())
+        val lifetime = DirectRelayLifetime(independentLAN, persistentDirect, directPath.lan, SystemClock.elapsedRealtime())
         directLifetime = lifetime
         if (!lifetime.survivesRelayLoss) {
             main.postDelayed(renewLegacyDirectLease, 4_000)
@@ -556,14 +566,14 @@ internal class CodexClient(
                     lanAttempt = null
                     direct = transport
                     independentLAN = true
-                    directLan = true
+                    directPath = DirectStatus.Connected(lan = true, ipVersion = frame.optInt("ipVersion"))
                     directNetworkHandle = frame.string("network").toLongOrNull() ?: 0L
                     acquireDirectWifiLock()
                     hints.edit().putString(hintKey, frame.string("host")).apply()
                     val wasOnline = online
                     online = true
                     directBecameActive()
-                    reportDirectStatus(DirectStatus.Connected(lan = true))
+                    reportDirectStatus(directPath)
                     if (!wasOnline) listener.onState(ConnectionState.ONLINE, null)
                 }
             } else if (direct === transport && independentLAN) {
@@ -696,7 +706,7 @@ internal class CodexClient(
                 if (direct != null) return
                 cancelDirectTimers()
                 directRetry.started(SystemClock.elapsedRealtime())
-                directLan = false
+                directPath = DirectStatus.Connected(lan = false, ipVersion = 0)
                 directNetworkHandle = 0L
                 val sources = collectDirectSources()
                 directSources = sources
@@ -722,8 +732,8 @@ internal class CodexClient(
                                 if (reason == DUAL_UNPREDICTABLE_NAT) suspendDirectForMapping(signalPeer = true)
                                 else dropDirect(nativeFailure(reason))
                             }
-                            message?.string("type") == "native_direct_lan" -> {
-                                directLan = true
+                            !directActive && message?.string("type") == "native_direct_path" -> {
+                                directPath = DirectStatus.Connected(message.optBoolean("lan"), message.optInt("ipVersion"))
                                 directNetworkHandle = message.string("network").toLongOrNull() ?: 0L
                             }
                             !directActive && message?.string("type") == "p2p" && outgoing?.string("id") == id -> {
@@ -749,8 +759,8 @@ internal class CodexClient(
                 directRetry.connected()
                 direct?.signal(signal)
                 acquireDirectWifiLock()
-                reportDirectStatus(DirectStatus.Connected(directLan))
-                Log.i("CodexRM-P2P", "Direct transport active (lan=$directLan)")
+                reportDirectStatus(directPath)
+                Log.i("CodexRM-P2P", "Direct transport active (lan=${directPath.lan}, ipVersion=${directPath.ipVersion})")
             }
             "lease" -> if (id == directId && directActive && !persistentDirect && SystemClock.elapsedRealtime() < legacyDirectLease) {
                 legacyDirectLease = SystemClock.elapsedRealtime() + 12_000
@@ -773,7 +783,7 @@ internal class CodexClient(
     }
 
     private fun acquireDirectWifiLock() {
-        if (!directLan || directWifiLock != null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (!directPath.lan || directWifiLock != null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         // Android only applies this mode while the app is foreground and screen on.
         // Do not hold it for cellular, Ethernet, public P2P, or the RM relay.
         runCatching {

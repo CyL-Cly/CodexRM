@@ -126,7 +126,7 @@ internal class MainActivity : ComponentActivity() {
         }
     }
     private var connectionDialog: MiuixDialog? = null
-    private var dialogShowsDirect = false
+    private var dialogDirectStatus: DirectStatus.Connected? = null
     private var updateOperation = 0
     private var pendingUpdate: UpdateChecker.VersionInfo? = null
     private var startupUpdate: UpdateChecker.VersionInfo? = null
@@ -5536,7 +5536,7 @@ internal class MainActivity : ComponentActivity() {
         connectionIcon.setIcon(if (direct) "zap" else "relay")
         connectionIcon.setColor(if (direct) Ui.GREEN else Ui.MUTED)
         val description = when (status) {
-            is DirectStatus.Connected -> if (status.lan) "局域网直连，测试延迟" else "P2P 直连，测试延迟"
+            is DirectStatus.Connected -> "${status.label}，测试延迟"
             else -> "RM 中继，查看直连状态"
         }
         button.contentDescription = description
@@ -5545,18 +5545,19 @@ internal class MainActivity : ComponentActivity() {
 
     private fun updateConnectionDialog(dialog: MiuixDialog, status: DirectStatus) {
         if (status !is DirectStatus.Connected) {
-            dialogShowsDirect = false
+            dialogDirectStatus = null
             dialog.setTitle("RM 中继")
             dialog.setMessage((status as? DirectStatus.Relay)?.reason ?: "正在尝试 P2P 直连，当前通过 RM 中继。")
             return
         }
-        if (dialogShowsDirect) return
+        if (dialogDirectStatus === status) return
         val connectedClient = client ?: return
-        dialogShowsDirect = true
-        dialog.setTitle(if (status.lan) "局域网直连" else "P2P 直连")
+        dialogDirectStatus = status
+        dialog.setTitle(status.label)
         dialog.setMessage("正在测试延迟…")
         connectedClient.measureDirectLatency { latency, error ->
-            if (client === connectedClient && connectionDialog === dialog && connectedClient.usingDirect) {
+            if (client === connectedClient && connectionDialog === dialog && connectedClient.usingDirect &&
+                activeConnectionStatus() === status) {
                 dialog.setMessage(if (latency != null) "往返延迟：$latency ms" else error?.message ?: "延迟测试失败。")
             }
         }
@@ -5570,7 +5571,7 @@ internal class MainActivity : ComponentActivity() {
             .setPositiveButton("关闭", null)
             .create()
         connectionDialog = dialog
-        dialogShowsDirect = false
+        dialogDirectStatus = null
         dialog.setOnDismissListener { if (connectionDialog === dialog) connectionDialog = null }
         updateConnectionDialog(dialog, status)
         dialog.show()

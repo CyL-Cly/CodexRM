@@ -298,30 +298,36 @@ class DirectInstrumentation : Instrumentation() {
     }
 
     private fun checkIndicator(screen: Activity, direct: Boolean, lan: Boolean): String {
-        val label = when {
-            !direct -> "RM 中继，查看直连状态"
-            lan -> "局域网直连，测试延迟"
-            else -> "P2P 直连，测试延迟"
+        val route = when {
+            !direct -> "RM 中继"
+            lan -> "局域网直连"
+            else -> "公网 P2P 直连"
         }
+        val titles = if (direct) listOf("$route · IPv4", "$route · IPv6") else listOf(route)
         val deadline = SystemClock.elapsedRealtime() + 25_000
-        var clicked = false
-        while (!clicked && SystemClock.elapsedRealtime() < deadline) {
+        var selectedTitle: String? = null
+        while (selectedTitle == null && SystemClock.elapsedRealtime() < deadline) {
             runOnMainSync {
-                val views = arrayListOf<View>()
-                screen.window.decorView.findViewsWithText(views, label, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
-                clicked = views.firstOrNull { it.isShown && it.isClickable }?.performClick() == true
+                selectedTitle = titles.firstOrNull { title ->
+                    val label = if (direct) "$title，测试延迟" else "$title，查看直连状态"
+                    val views = arrayListOf<View>()
+                    screen.window.decorView.findViewsWithText(views, label, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+                    views.firstOrNull { it.isShown && it.isClickable && it.contentDescription?.toString() == label }
+                        ?.performClick() == true
+                }
             }
-            if (!clicked) SystemClock.sleep(100)
+            if (selectedTitle == null) SystemClock.sleep(100)
         }
-        check(clicked) { "Connection indicator did not reach the expected path" }
+        val title = checkNotNull(selectedTitle) { "Connection indicator did not reach any of $titles" }
         val text = if (direct) "往返延迟：" else "未收到 RM 的 P2P 能力通知"
         val dialogDeadline = SystemClock.elapsedRealtime() + 6_000
         while (SystemClock.elapsedRealtime() < dialogDeadline) {
             val roots = listOfNotNull(uiAutomation.rootInActiveWindow) + uiAutomation.windows.mapNotNull { it.root }
-            val detail = roots.asSequence().flatMap(::nodeTexts).firstOrNull {
+            val labels = roots.asSequence().flatMap(::nodeTexts).toList()
+            val detail = labels.firstOrNull {
                 it.contains(text) && (!direct || indicatorLatency.containsMatchIn(it))
             }
-            if (detail != null) return detail
+            if (title in labels && detail != null) return "$title · $detail"
             SystemClock.sleep(100)
         }
         error("Connection detail dialog did not show the expected result")

@@ -561,7 +561,9 @@ internal class PhoneTransferUi(
         val adapter = rows ?: return
         val owner = knownOwner ?: return
         if (adapter.owner !== owner) return
-        val direct = connection()?.usingDirect == true
+        val connectedClient = connection()
+        val direct = connectedClient?.usingDirect == true
+        val directPath = connectedClient?.directStatus as? DirectStatus.Connected
         val persisted = entries ?: store.entries(owner)
         val task = active?.takeIf { it.owner === owner }
         val transient = task?.takeIf { it.share != null && !it.cancelled }?.item?.takeIf { item -> persisted.none { it.id == item.id } }
@@ -579,7 +581,7 @@ internal class PhoneTransferUi(
             }
         }
         status?.text = listOfNotNull(
-            if (direct) "P2P 直连" else "缓存管道 · 等待 P2P 直连",
+            if (direct) directPath?.label ?: "P2P 直连" else "缓存管道 · 等待 P2P 直连",
             "$pending 个待发送 · ${awaiting.size} 个待接收",
             if (connection() != null && !capabilities().optBoolean("phoneTransfer")) "需更新电脑 Agent 后同步" else null,
             if (direct && pending > 0 && !capabilities().optBoolean("desktopShare")) "请在电脑 Agent 设置中允许远程管理文件" else null,
