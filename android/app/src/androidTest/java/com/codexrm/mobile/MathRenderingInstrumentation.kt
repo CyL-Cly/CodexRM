@@ -681,13 +681,16 @@ class MathRenderingInstrumentation : Instrumentation() {
     }
 
     private var formulasOnly = false
+    private var sidebarPins = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         formulasOnly = arguments?.getString("formulasOnly") == "true"
+        sidebarPins = arguments?.getString("sidebarPins") == "true"
         start()
     }
     override fun onStart() {
+        if (sidebarPins) { SidebarPinsCheck.run(this); return }
         var error = ""
         try {
             check(targetContext.packageName.endsWith(".mathqa")) { "Use an isolated .mathqa application" }

@@ -206,6 +206,7 @@ internal class MainActivity : ComponentActivity() {
     private var pinnedThreadIds = emptySet<String>()
     private var pinnedThreads = emptyList<ThreadSummary>()
     private var pinRequestVersion = 0
+    private var pinChange: Any? = null
     private lateinit var welcome: ScrollView
     private lateinit var welcomeDescription: TextView
     private lateinit var welcomePrimary: MiuixButtonView
@@ -1601,6 +1602,7 @@ internal class MainActivity : ComponentActivity() {
     private fun disconnect() {
         quotaRequest = null
         quotaError = false
+        pinChange = null
         closeQuota()
         handler.removeCallbacks(checkPhoneBackground)
         generation++
@@ -2120,6 +2122,7 @@ internal class MainActivity : ComponentActivity() {
         modelCatalogLoaded = false
         threadList.clear()
         pinRequestVersion++
+        pinChange = null
         pinnedThreads = emptyList()
         pinnedThreadIds = emptySet()
         conversationJump = null
@@ -4259,14 +4262,13 @@ internal class MainActivity : ComponentActivity() {
             showSidebarWorkspaces -> "所有工作区"
             else -> "最近会话"
         }
-        val pinned = pinnedThreads
-        if (pinned.isNotEmpty() && !showSidebarWorkspaces) {
-            workspaceRows.addView(Ui.text(this, "已置顶", 12f, Ui.MUTED), matchWidth(top = 8))
-            pinned.forEach { thread -> workspaceRows.addView(sidebarThreadRow(threads.find { it.id == thread.id } ?: thread), matchWidth()) }
-        }
-        val matchingThreads = threads
         if (!showSidebarWorkspaces) {
-            val recent = matchingThreads.filterNot { item -> pinned.any { it.id == item.id } }.sortedWith(compareByDescending<ThreadSummary> { it.lastActivityAt }
+            val pinned = pinnedConversationRows(pinnedThreadIds, threads, pinnedThreads)
+            if (pinned.isNotEmpty()) {
+                workspaceRows.addView(Ui.text(this, "已置顶", 12f, Ui.MUTED), matchWidth(top = 8))
+                pinned.forEach { workspaceRows.addView(sidebarThreadRow(it), matchWidth()) }
+            }
+            val recent = threads.filterNot { it.id in pinnedThreadIds }.sortedWith(compareByDescending<ThreadSummary> { it.lastActivityAt }
                 .thenByDescending { it.createdAt }.thenByDescending { it.id })
             for (thread in recent.take(sidebarThreadLimit)) workspaceRows.addView(sidebarThreadRow(thread), matchWidth())
             if (recent.size > sidebarThreadLimit) workspaceRows.addView(Ui.button(this, "显示更多会话") {
@@ -6452,11 +6454,40 @@ internal class MainActivity : ComponentActivity() {
         val request = ++pinRequestVersion
         rpc("codexrm/thread/pins") { page, _ ->
             if (!active(deviceGeneration) || request != pinRequestVersion || page == null) return@rpc
-            val ids = page.arrayAt("ids")
-            pinnedThreadIds = (0 until ids.length()).map { ids.optString(it) }.toSet()
+            acceptConversationPins(page, includeSummaries = true)
+        }
+    }
+
+    private fun acceptConversationPins(page: JSONObject, includeSummaries: Boolean) {
+        val ids = page.optJSONArray("ids") ?: return
+        pinnedThreadIds = (0 until ids.length()).mapNotNull { index ->
+            (ids.opt(index) as? String)?.takeIf(String::isNotBlank)
+        }.toSet()
+        // The write response contains the ordered IDs but no summaries. Keep
+        // metadata for existing pins until a full fetch replaces it.
+        val summaries = if (includeSummaries) {
             val data = page.arrayAt("data")
-            pinnedThreads = (0 until data.length()).mapNotNull { data.optJSONObject(it)?.let(ProtocolFormatter::thread) }
-            renderWorkspaces()
+            (0 until data.length()).mapNotNull { data.optJSONObject(it)?.let(ProtocolFormatter::thread) }
+        } else pinnedThreads
+        pinnedThreads = summaries.filter { it.id in pinnedThreadIds }
+        renderWorkspaces()
+    }
+
+    private fun updateConversationPin(id: String, pinned: Boolean, ownerGeneration: Int) {
+        if (ownerGeneration != generation) return
+        if (!online) { toast("设备尚未连接"); return }
+        if (pinChange != null) { toast("正在更新置顶，请稍候"); return }
+        val change = Any()
+        pinChange = change
+        rpc("codexrm/thread/pin", JSONObject().put("threadId", id).put("pinned", pinned)) { result, error ->
+            if (pinChange !== change) return@rpc
+            pinChange = null
+            if (!active(ownerGeneration)) return@rpc
+            if (error != null) { toast(error.message); return@rpc }
+            result?.let { acceptConversationPins(it, includeSummaries = false) }
+            if (pinned && id in pinnedThreadIds && sidebarOpen && !showSidebarWorkspaces) sidebarScroll.scrollTo(0, 0)
+            // This also invalidates older reads so they cannot revert a confirmed write.
+            loadConversationPins()
         }
     }
 
@@ -6464,14 +6495,8 @@ internal class MainActivity : ComponentActivity() {
         val actions = linkedMapOf<String, () -> Unit>("重命名" to { renameThread(thread.id, thread.title) })
         if (info.optBoolean("conversationTools")) {
             val pinned = thread.id in pinnedThreadIds
-            actions[if (pinned) "取消置顶" else "置顶会话"] = {
-                val deviceGeneration = generation
-                val params = JSONObject().put("threadId", thread.id).put("pinned", !pinned)
-                rpc("codexrm/thread/pin", params) { _, error ->
-                    if (!active(deviceGeneration)) return@rpc
-                    if (error != null) toast(error.message) else loadConversationPins()
-                }
-            }
+            val ownerGeneration = generation
+            actions[if (pinned) "取消置顶" else "置顶会话"] = { updateConversationPin(thread.id, !pinned, ownerGeneration) }
             actions["关联分支"] = { showRelatedConversations(thread.id) }
         }
         if (ChatEntryPoints.canPinThread(this)) {
