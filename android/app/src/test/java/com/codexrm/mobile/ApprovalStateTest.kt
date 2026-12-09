@@ -17,6 +17,18 @@ class ApprovalStateTest {
         assertFalse(ApprovalFilter.visible(scope, "agent-a", "thread-a", "turn-b"))
     }
 
+    @Test fun `nonblocking questions remain answerable across turns only in their own chat`() {
+        val question = JSONObject().put("method", "item/tool/requestUserInput").put("params", JSONObject())
+        assertFalse(ApprovalFilter.isNonBlockingQuestion(question))
+        question.getJSONObject("params").put("isBlocking", false)
+        assertTrue(ApprovalFilter.isNonBlockingQuestion(question))
+        assertTrue(ApprovalFilter.visible(scope, "agent-a", "thread-a", "turn-b", nonBlockingQuestion = true))
+        assertFalse(ApprovalFilter.visible(scope, "agent-b", "thread-a", "turn-b", nonBlockingQuestion = true))
+        assertFalse(ApprovalFilter.visible(scope, "agent-a", "thread-b", "turn-b", nonBlockingQuestion = true))
+        question.put("method", "item/commandExecution/requestApproval")
+        assertFalse(ApprovalFilter.isNonBlockingQuestion(question))
+    }
+
     @Test fun `new chat never exposes thread approvals`() {
         assertFalse(ApprovalFilter.visible(scope, "agent-a", "", "turn-a"))
         assertFalse(ApprovalFilter.visible(scope, "agent-a", "", ""))

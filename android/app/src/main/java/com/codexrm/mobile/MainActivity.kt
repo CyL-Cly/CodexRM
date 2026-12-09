@@ -1012,7 +1012,17 @@ internal class MainActivity : ComponentActivity() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         zone.addView(outboxArea, matchWidth())
-        approvalScroll = ScrollView(this).apply { visibility = View.GONE; isFillViewport = false }
+        approvalScroll = object : ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                // Leave space for the transcript and composer when several cards are pending.
+                val maxHeight = Ui.dp(context, (resources.configuration.screenHeightDp / 3).coerceIn(144, 300))
+                val mode = View.MeasureSpec.getMode(heightMeasureSpec)
+                val bound = if (mode == View.MeasureSpec.UNSPECIFIED) maxHeight else
+                    minOf(maxHeight, View.MeasureSpec.getSize(heightMeasureSpec))
+                super.onMeasure(widthMeasureSpec, if (mode == View.MeasureSpec.EXACTLY) heightMeasureSpec else
+                    View.MeasureSpec.makeMeasureSpec(bound, View.MeasureSpec.AT_MOST))
+            }
+        }.apply { visibility = View.GONE; isFillViewport = false }
         approvalArea = Ui.column(this).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
         }
@@ -1554,6 +1564,7 @@ internal class MainActivity : ComponentActivity() {
                     if (!online && wasOnline) {
                         flushBackgroundTranscript()
                         abandonBackgroundDelivery()
+                        renderApproval()
                     }
                     updateControls()
                 }
@@ -1777,8 +1788,11 @@ internal class MainActivity : ComponentActivity() {
             saveConversationIndex()
             threadListError = ""
             threadCursor = null
-            threadListLoading = false; loaded = true
+            threadListLoading = false
+            val justLoaded = !loaded
+            loaded = true
             if (reopenCurrent) { bootstrapListVersion = 0; bootstrapping = false; bootstrapError = "" }
+            if (justLoaded) renderApproval()
             renderWorkspaces(); updateControls()
             bindNewSessionDraft()
             if (reopenCurrent) {
@@ -2516,6 +2530,7 @@ internal class MainActivity : ComponentActivity() {
         }
         historyMessageIds.clear(); historyMessageIds += merged.historyIds
         adapter.replaceSnapshot(merged.messages, messageList)
+        if (previousTurnId != activeTurnId) renderApproval()
         if (wasReadOnly != readOnly || wasRunning != running || couldContinue != (latestTurn?.canContinue == true) ||
             previousName != thread.string("name")
         ) updateControls()
@@ -3308,6 +3323,7 @@ internal class MainActivity : ComponentActivity() {
             if (latestTurn == previousTurn) {
                 latestTurn = started
                 activeTurnId = started.id
+                renderApproval()
                 running = started.status == "inProgress"
                 startedAt = System.currentTimeMillis()
                 if (running) {
@@ -3419,7 +3435,7 @@ internal class MainActivity : ComponentActivity() {
         if (message.has("id")) {
             val key = requestKey(message.opt("id"))
             val params = message.objectAt("params")
-            requests[key] = message
+            if (requests.putIfAbsent(key, message) != null) return
             requestScopes[key] = ApprovalScope(currentAgent(), params.string("threadId"), params.string("turnId"))
             renderApproval(); return
         }
@@ -3497,9 +3513,8 @@ internal class MainActivity : ComponentActivity() {
             val iterator = requests.entries.iterator()
             while (iterator.hasNext()) {
                 val entry = iterator.next(); val p = entry.value.objectAt("params")
-                val nonBlockingQuestion = entry.value.string("method") == "item/tool/requestUserInput" && !p.optBoolean("isBlocking", true)
                 if (p.string("threadId") == threadId && p.string("turnId") == turn.string("id") &&
-                    (!nonBlockingQuestion || turn.string("status") != "completed")) {
+                    (!ApprovalFilter.isNonBlockingQuestion(entry.value) || turn.string("status") != "completed")) {
                     responding.remove(entry.key); requestScopes.remove(entry.key); iterator.remove()
                 }
             }
@@ -3510,6 +3525,7 @@ internal class MainActivity : ComponentActivity() {
             "turn/started" -> if (turn != null) {
                 latestTurn = TurnProgress.from(turn)
                 activeTurnId = turn.string("id"); running = true; startedAt = System.currentTimeMillis()
+                renderApproval()
                 userMessages.started(activeTurnId)
                 val turnItems = turn.arrayAt("items"); for (index in 0 until turnItems.length()) turnItems.optJSONObject(index)?.let { upsertItem(turn.string("id"), it) }
                 updateControls(); handler.removeCallbacks(elapsedTicker); handler.post(elapsedTicker)
@@ -3831,12 +3847,18 @@ internal class MainActivity : ComponentActivity() {
         if (!readingMode && composer.requestFocus()) getSystemService(InputMethodManager::class.java)?.showSoftInput(composer, InputMethodManager.SHOW_IMPLICIT)
     }
 
+    private fun requestVisible(key: String, message: JSONObject): Boolean = ApprovalFilter.visible(
+        requestScopes[key], currentAgent(), currentThreadId, activeTurnId,
+        nonBlockingQuestion = ApprovalFilter.isNonBlockingQuestion(message),
+    )
+
+    private fun canRespond(key: String, message: JSONObject): Boolean =
+        online && loaded && key !in responding && requests[key] === message && requestVisible(key, message)
+
     private fun renderApproval() {
         if (!mainBuilt) return
         approvalArea.removeAllViews()
-        val visible = requests.keys.mapNotNull { key ->
-            if (ApprovalFilter.visible(requestScopes[key], currentAgent(), currentThreadId, activeTurnId)) requests[key] else null
-        }
+        val visible = requests.filter { (key, message) -> requestVisible(key, message) }.values
         approvalScroll.visibility = if (visible.isEmpty() && approvalRecoveryMessage.isEmpty()) View.GONE else View.VISIBLE
         if (approvalRecoveryMessage.isNotEmpty()) {
             approvalArea.addView(Ui.text(this, approvalRecoveryMessage, 12f, Ui.MUTED).apply {
@@ -3844,7 +3866,6 @@ internal class MainActivity : ComponentActivity() {
             }, matchWidth())
         }
         val permissions = visible.filter(::isPermission)
-        val firstPermission = permissions.firstOrNull()
         val permissionKeys = permissions.map { requestKey(it.opt("id")) }
         val permissionScopes = permissionKeys.map { requestScopes[it] ?: ApprovalScope("", "", "") }
         if (ApprovalFilter.canBatch(permissionScopes)) {
@@ -3864,8 +3885,6 @@ internal class MainActivity : ComponentActivity() {
         }
         for (message in visible) {
             val permission = isPermission(message)
-            // Keep the head visible until its resolution arrives, including while sending a reply.
-            if (permission && message !== firstPermission) continue
             val key = requestKey(message.opt("id"))
             val busy = key in responding
             val card = Ui.column(this).apply {
@@ -3907,9 +3926,7 @@ internal class MainActivity : ComponentActivity() {
         for (message in messages) {
             val id = message.opt("id") ?: continue
             val key = requestKey(id)
-            if (key in responding || requests[key] !== message ||
-                !ApprovalFilter.visible(requestScopes[key], currentAgent(), currentThreadId, activeTurnId) ||
-                decision !in ProtocolFormatter.permissionDecisions(message)) continue
+            if (!canRespond(key, message) || decision !in ProtocolFormatter.permissionDecisions(message)) continue
             if (!connection.respond(id, ProtocolFormatter.permissionResult(message, decision))) break
             responding.add(key)
         }
@@ -4005,36 +4022,43 @@ internal class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun showUserInput(message: JSONObject) {
+    private fun showUserInput(message: JSONObject): MiuixDialog {
         val questions = message.objectAt("params").arrayAt("questions"); val scroll = ScrollView(this)
         val column = Ui.column(this).apply { setPadding(Ui.dp(context, 22), Ui.dp(context, 8), Ui.dp(context, 22), 0) }
-        data class AnswerField(val id: String, val value: () -> String)
+        data class AnswerField(val id: String, val input: MiuixFieldView, val choices: MiuixChoicesView?) {
+            fun value() = input.text.ifBlank { choices?.value.orEmpty() }
+        }
         val fields = ArrayList<AnswerField>()
         for (index in 0 until questions.length()) {
             val question = questions.optJSONObject(index) ?: continue
             column.addView(Ui.text(this, question.string("question"), 14f, bold = true), matchWidth(top = 10))
             val options = question.arrayAt("options")
-            if (options.length() > 0) {
-                val labels = (0 until options.length()).map { options.optJSONObject(it)?.string("label").orEmpty() }
-                val choices = MiuixChoicesView(this, labels, dropdown = true)
-                column.addView(choices, matchWidth())
-                val other = MiuixFieldView(this, "也可以输入自己的回答"); column.addView(other, matchWidth())
-                fields += AnswerField(question.string("id")) { other.text.ifEmpty { choices.value } }
-            } else {
-                val secret = question.optBoolean("isSecret")
-                val input = MiuixFieldView(
-                    this, "请输入回答", keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text,
-                    secret = secret,
-                )
-                column.addView(input, matchWidth())
-                fields += AnswerField(question.string("id")) { input.text }
-            }
+            val labels = (0 until options.length()).mapNotNull { options.optJSONObject(it)?.string("label")?.takeIf(String::isNotBlank) }
+            val secret = question.optBoolean("isSecret")
+            val input = MiuixFieldView(
+                this, if (labels.isEmpty()) "请输入回答" else "也可以输入自己的回答",
+                keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text, secret = secret,
+            )
+            val choices = if (labels.isEmpty()) null else MiuixChoicesView(this, labels, dropdown = true) { input.text = "" }
+            choices?.let { column.addView(it, matchWidth()) }
+            column.addView(input, matchWidth())
+            fields += AnswerField(question.string("id"), input, choices)
         }
         scroll.addView(column)
-        styledDialog(MiuixDialog.Builder(this).setTitle("回答 Codex").setView(scroll).setPositiveButton("提交") { _, _ ->
-            val answers = JSONObject(); fields.forEach { answers.put(it.id, JSONObject().put("answers", JSONArray().put(it.value()))) }
-            respondResult(message, JSONObject().put("answers", answers))
-        }.setNegativeButton("取消", null))
+        val dialog = styledDialog(MiuixDialog.Builder(this).setTitle("回答 Codex").setView(scroll)
+            .setPositiveButton("提交", null).setNegativeButton("取消", null))
+        dialog.getButton(MiuixDialog.POSITIVE).setOnClickListener {
+            val values = fields.map { it.value() }
+            val missing = values.indexOfFirst(String::isBlank)
+            if (missing >= 0) {
+                fields[missing].input.apply { error = "请输入回答"; focusInput() }
+                return@setOnClickListener
+            }
+            val answers = JSONObject()
+            fields.zip(values).forEach { (field, value) -> answers.put(field.id, JSONObject().put("answers", JSONArray().put(value))) }
+            if (respondResult(message, JSONObject().put("answers", answers))) dialog.dismiss()
+        }
+        return dialog
     }
 
     private fun showRawResponse(message: JSONObject) {
@@ -4049,19 +4073,24 @@ internal class MainActivity : ComponentActivity() {
                 input.focusInput()
                 return@setOnClickListener
             }
-            dialog.dismiss()
-            respondResult(message, parsed)
+            if (respondResult(message, parsed)) dialog.dismiss()
         }
     }
 
-    private fun respondResult(message: JSONObject, result: Any) {
-        val id = message.opt("id") ?: return; val key = requestKey(id)
-        if (!ApprovalFilter.visible(requestScopes[key], currentAgent(), currentThreadId, activeTurnId)) return
-        if (client?.respond(id, result) == true) { responding.add(key); renderApproval() }
+    private fun respondResult(message: JSONObject, result: Any): Boolean {
+        val id = message.opt("id") ?: return false; val key = requestKey(id)
+        if (!canRespond(key, message)) {
+            toast(if (!online || !loaded) "设备尚未连接或正在同步" else "该请求已处理或不属于当前会话")
+            return false
+        }
+        if (client?.respond(id, result) != true) return false
+        responding.add(key)
+        renderApproval()
+        return true
     }
     private fun respondError(message: JSONObject) {
         val id = message.opt("id") ?: return; val key = requestKey(id)
-        if (!ApprovalFilter.visible(requestScopes[key], currentAgent(), currentThreadId, activeTurnId)) return
+        if (!canRespond(key, message)) return
         if (client?.respondError(id, "User cancelled remote interaction") == true) { responding.add(key); renderApproval() }
     }
     private fun isPermission(message: JSONObject): Boolean = message.string("method") in setOf("item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval")

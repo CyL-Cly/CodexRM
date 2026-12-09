@@ -50,8 +50,9 @@ class ImageRenderingInstrumentation : Instrumentation() {
             ClaudeUxCheck.run(this)
             return
         }
-        if (args.getString("snapshotCheck") == "true") {
-            SnapshotRenderingCheck.run(this)
+        val pendingRequestsOnly = args.getString("pendingRequestsCheck") == "true"
+        if (pendingRequestsOnly || args.getString("snapshotCheck") == "true") {
+            SnapshotRenderingCheck.run(this, pendingRequestsOnly)
             return
         }
         if (args.getString("conversationUpgrade") == "true") {

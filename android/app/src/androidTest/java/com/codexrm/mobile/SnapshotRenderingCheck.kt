@@ -9,12 +9,16 @@ import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import okhttp3.Request
+import okhttp3.WebSocket
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 
 internal object SnapshotRenderingCheck {
-    fun run(test: Instrumentation) {
+    fun run(test: Instrumentation, pendingRequestsOnly: Boolean) {
         var activity: Activity? = null
         try {
             val context = test.targetContext
@@ -54,6 +58,11 @@ internal object SnapshotRenderingCheck {
                     override fun onChanged() { notifications++ }
                 })
             }
+            if (pendingRequestsOnly) {
+                onMain { checkPendingRequests(screen) }
+                test.finish(Activity.RESULT_OK, Bundle().apply { putString("stream", "Multiple approval and question submissions passed\n") })
+                return
+            }
             onMain {
                 // Exercise the real ListView even if the device is locked and no window frame is drawn.
                 fun layoutList() {
@@ -86,10 +95,10 @@ internal object SnapshotRenderingCheck {
             onMain {
                 field("readOnly").setBoolean(screen, false)
                 checkReconnectErrors(screen, adapter)
-                checkApprovalQueue(screen)
+                checkPendingRequests(screen)
                 checkToolCardStyle(screen, list, adapter)
             }
-            test.finish(Activity.RESULT_OK, Bundle().apply { putString("stream", "Snapshot rendering, reconnect error, approval queue and chat card checks passed\n") })
+            test.finish(Activity.RESULT_OK, Bundle().apply { putString("stream", "Snapshot rendering, reconnect error, multiple approvals and questions, and chat card checks passed\n") })
         } catch (error: Throwable) {
             test.finish(Activity.RESULT_CANCELED, Bundle().apply { putString("stream", error.stackTraceToString()) })
         } finally {
@@ -194,7 +203,7 @@ internal object SnapshotRenderingCheck {
         check(errors().single().body == "Retry limit reached")
     }
 
-    private fun checkApprovalQueue(screen: Activity) {
+    private fun checkPendingRequests(screen: Activity) {
         val type = screen.javaClass
         fun field(name: String) = type.getDeclaredField(name).apply { isAccessible = true }
         val handleEvent = type.getDeclaredMethod("handleRpcEvent", JSONObject::class.java).apply { isAccessible = true }
@@ -202,16 +211,52 @@ internal object SnapshotRenderingCheck {
         val online = field("online")
         val loaded = field("loaded")
         val device = field("device")
+        val client = field("client")
+        val activeTurn = field("activeTurnId")
         val previousDevice = device.get(screen)
         val previousOnline = online.getBoolean(screen)
         val previousLoaded = loaded.getBoolean(screen)
-        device.set(screen, Device("qa-client", "", "", "qa-agent", "QA"))
+        val previousClient = client.get(screen)
+        val previousTurn = activeTurn.get(screen)
+        val qaDevice = Device("qa-client", "", "", "qa-agent", "QA")
+        val frames = mutableListOf<JSONObject>()
+        var writable = true
+        val transport = object : WebSocket {
+            override fun request() = Request.Builder().url("ws://127.0.0.1").build()
+            override fun queueSize() = 0L
+            override fun send(text: String): Boolean {
+                if (!writable) return false
+                val frame = JSONObject(text)
+                check(frame.getString("type") == "client_message")
+                frames += frame.getJSONObject("message")
+                return true
+            }
+            override fun send(bytes: ByteString) = error("Unexpected binary frame")
+            override fun close(code: Int, reason: String?) = true
+            override fun cancel() = Unit
+        }
+        val connection = CodexClient(screen, qaDevice, object : CodexClient.Listener {
+            override fun onState(state: ConnectionState, agent: JSONObject?) = Unit
+            override fun onRpcEvent(message: JSONObject) = Unit
+            override fun onFailure(message: String) = Unit
+            override fun onAuthorizationExpired() = Unit
+            override fun onDirectFallback() = Unit
+        })
+        for ((name, value) in listOf("socket" to transport, "active" to true, "online" to true)) {
+            CodexClient::class.java.getDeclaredField(name).apply { isAccessible = true }.set(connection, value)
+        }
+        device.set(screen, qaDevice)
+        client.set(screen, connection)
         online.setBoolean(screen, true)
         loaded.setBoolean(screen, true)
+        activeTurn.set(screen, "new-turn")
         fun request(id: String, thread: String = "snapshot-check") {
             handleEvent.invoke(screen, JSONObject().put("id", id).put("method", "item/commandExecution/requestApproval")
                 .put("params", JSONObject().put("threadId", thread).put("command", id)))
         }
+        fun question(id: String, turn: String, questions: JSONArray) = JSONObject().put("id", id)
+            .put("method", "item/tool/requestUserInput").put("params", JSONObject().put("threadId", "snapshot-check")
+                .put("turnId", turn).put("isBlocking", false).put("questions", questions)).also { handleEvent.invoke(screen, it) }
         fun reply(method: String, id: String) {
             handleEvent.invoke(screen, JSONObject().put("method", "codexrm/request/$method").put("params", JSONObject().put("id", id)))
         }
@@ -223,34 +268,86 @@ internal object SnapshotRenderingCheck {
         }
         fun commandCards(): List<String> = children(area).filterIsInstance<TextView>()
             .map { it.text.toString() }.filter { it.startsWith("cmd-") }.toList()
-        fun button(label: String) = children(area).filterIsInstance<MiuixButtonView>().singleOrNull { it.text == label }
-        @Suppress("UNCHECKED_CAST")
-        val responding = field("responding").get(screen) as MutableSet<String>
+        fun buttons(label: String) = children(area).filterIsInstance<MiuixButtonView>().filter { it.text == label }.toList()
+        fun answer(id: String, questionId: String): String = frames.single { it.getString("id") == id }
+            .getJSONObject("result").getJSONObject("answers").getJSONObject(questionId).getJSONArray("answers").getString(0)
+        fun dialog(message: JSONObject): MiuixDialog = type.getDeclaredMethod("showUserInput", JSONObject::class.java)
+            .apply { isAccessible = true }.invoke(screen, message) as MiuixDialog
+        fun form(dialog: MiuixDialog): View = MiuixDialog::class.java.getDeclaredField("contentView")
+            .apply { isAccessible = true }.get(dialog) as View
         try {
             request("cmd-other", "other-thread")
             request("cmd-first")
             request("cmd-second")
             request("cmd-third")
-            check(commandCards() == listOf("cmd-first"))
-            check(button("全部允许 (3)")?.isEnabled == true && button("全部拒绝")?.isEnabled == true)
+            check(commandCards() == listOf("cmd-first", "cmd-second", "cmd-third"))
+            check(buttons("全部允许 (3)").single().isEnabled)
+            val scroll = field("approvalScroll").get(screen) as ScrollView
+            scroll.measure(View.MeasureSpec.makeMeasureSpec(Ui.dp(screen, 360), View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+            check(scroll.measuredHeight in 1 until area.measuredHeight) { "Pending cards must scroll without consuming the screen" }
 
-            responding.add("String:cmd-first")
-            request("cmd-third") // A repeated delivery must not reorder the remaining approvals.
-            check(commandCards() == listOf("cmd-first"))
-            check(button("允许一次")?.isEnabled == false && button("全部拒绝")?.isEnabled == false)
-            reply("failed", "cmd-first")
-            check(commandCards() == listOf("cmd-first") && button("允许一次")?.isEnabled == true)
-
-            reply("resolved", "cmd-first")
-            check(commandCards() == listOf("cmd-second") && button("全部允许 (2)")?.isEnabled == true)
-            reply("resolved", "cmd-second")
-            check(commandCards() == listOf("cmd-third") && button("全部拒绝") == null)
+            // A busy card must not block separate decisions on the other cards.
+            check(buttons("允许一次")[1].performClick())
+            request("cmd-third") // Replay must not reorder cards or unlock a reply in flight.
+            check(commandCards() == listOf("cmd-first", "cmd-second", "cmd-third"))
+            check(buttons("允许一次").map { it.isEnabled } == listOf(true, false, true))
+            check(!buttons("全部拒绝").single().isEnabled)
+            check(buttons("拒绝")[2].performClick())
+            check(frames.map { it.getString("id") } == listOf("cmd-second", "cmd-third"))
+            check(frames.map { it.getJSONObject("result").getString("decision") } == listOf("accept", "decline"))
+            reply("failed", "cmd-second")
+            check(buttons("允许一次").map { it.isEnabled } == listOf(true, true, false))
             reply("resolved", "cmd-third")
+            check(commandCards() == listOf("cmd-first", "cmd-second"))
+            check(buttons("全部允许 (2)").single().performClick())
+            check(frames.drop(2).map { it.getString("id") } == listOf("cmd-first", "cmd-second"))
+            reply("resolved", "cmd-first")
+            reply("resolved", "cmd-second")
             check(commandCards().isEmpty())
+
+            val first = question("question-old", "completed-turn", JSONArray()
+                .put(JSONObject().put("id", "freeform").put("question", "第一题"))
+                .put(JSONObject().put("id", "choice").put("question", "第二题").put("options", JSONArray()
+                    .put(JSONObject().put("label", "A")).put(JSONObject().put("label", "B")))))
+            val second = question("question-new", "new-turn", JSONArray()
+                .put(JSONObject().put("id", "freeform").put("question", "第三题")))
+            check(buttons("提交回答").map { it.isEnabled } == listOf(true, true))
+            val firstDialog = dialog(first)
+            try {
+                val submit = firstDialog.getButton(MiuixDialog.POSITIVE)
+                val inputs = children(form(firstDialog)).filterIsInstance<MiuixFieldView>().toList()
+                val choices = children(form(firstDialog)).filterIsInstance<MiuixChoicesView>().single()
+                check(submit.performClick() && firstDialog.isShowing && frames.size == 4)
+                check(inputs.first().error != null)
+                inputs[0].text = "first reply"
+                inputs[1].text = "replace this custom answer"
+                MiuixChoicesView::class.java.getDeclaredMethod("select", Int::class.javaPrimitiveType)
+                    .apply { isAccessible = true }.invoke(choices, 1)
+                writable = false
+                check(submit.performClick() && firstDialog.isShowing && frames.size == 4)
+                writable = true
+                check(submit.performClick() && !firstDialog.isShowing)
+                check(answer("question-old", "freeform") == "first reply" && answer("question-old", "choice") == "B")
+            } finally { firstDialog.dismiss() }
+            check(buttons("提交回答").map { it.isEnabled } == listOf(false, true))
+            val secondDialog = dialog(second)
+            try {
+                children(form(secondDialog)).filterIsInstance<MiuixFieldView>().single().text = "second reply"
+                check(secondDialog.getButton(MiuixDialog.POSITIVE).performClick())
+                check(answer("question-new", "freeform") == "second reply")
+            } finally { secondDialog.dismiss() }
+            reply("resolved", "question-old")
+            check(buttons("提交回答").map { it.isEnabled } == listOf(false))
+            reply("resolved", "question-new")
+            check(buttons("提交回答").isEmpty())
         } finally {
+            reply("resolved", "cmd-other")
             device.set(screen, previousDevice)
+            client.set(screen, previousClient)
             online.setBoolean(screen, previousOnline)
             loaded.setBoolean(screen, previousLoaded)
+            activeTurn.set(screen, previousTurn)
         }
     }
 }
