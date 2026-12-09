@@ -426,6 +426,8 @@ codexrm-server --check-nat-stun --p2p-nat-stun '203.0.113.10:3478,198.51.100.10:
 
 该命令不会启动 RM。它会检查两套协议的普通 Binding、备用地址与端口，以及实际回包来源；一项不通过就返回非零退出码。若探测主机自身 NAT/防火墙阻拦换源回复，请换有合适 UDP 路径的主机复核。命令通过只代表该检查主机的路径可用。先在隔离 RM 设置 `CODEXRM_P2P_NAT_STUN`（同一逗号分隔列表，最多四个 `IPv4:UDP端口`），用实际手机蜂窝网络和 Windows Agent 在诊断弹窗中多次复测；双端都能完成分类后，再将同一配置加入生产 RM 并重启。**不要换掉 `CODEXRM_P2P_STUN`**：它仍用于业务直连，不等同于诊断端点。未配专用端点时仍可做现有的基础探测，但普通 STUN 的 Binding 回包不足以拿到完整分类。
 
+项目自有 RM 的业务 STUN 配置在 [`45-p2p-stun-pool.conf`](build/deploy/45-p2p-stun-pool.conf)。将它放入 `codexrm.service.d/` 后重新加载并重启。三个端点让直连有机会收集到足够的端口池样本，但只有同一公网出口符合条件时才调整探测顺序。更新端点时要重新验证普通 UDP Binding；不修改下面的诊断配置。
+
 项目自有 RM 的诊断配置记录在 [`50-nat-diagnostics.conf`](build/deploy/50-nat-diagnostics.conf)。2026-12-06 实测两个端点均支持两套协议的换源回包，并在 Windows 和 Android 真机 Wi‑Fi 路径上得到完整分类。它们是第三方服务，且 RM 接收的是 IPv4 地址而非域名；复用或更换端点前请重新解析、验证，不能把这次结果当成长期可用性保证。部署时把配置放入 `codexrm.service.d/`，执行 `systemctl daemon-reload` 后重启；回滚时仅移除该诊断配置并重新加载、重启，保留原有直连配置。
 
 ## 中继接口
