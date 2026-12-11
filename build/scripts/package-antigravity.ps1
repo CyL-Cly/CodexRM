@@ -24,8 +24,8 @@ try {
         if (Test-Path -LiteralPath $archive) { throw "Package already exists: $($platform.Name)" }
         $staged = "$archive.$([Guid]::NewGuid().ToString('N')).tmp"
         $pending[$archive] = $staged
-        $isLinux = $platform.OS -ceq 'linux'
-        & (Join-Path $PSScriptRoot 'build.ps1') -Target Antigravity -Linux:$isLinux
+        $targetLinux = $platform.OS -ceq 'linux'
+        & (Join-Path $PSScriptRoot 'build.ps1') -Target Antigravity -Linux:$targetLinux
         $zip = [IO.Compression.ZipFile]::Open($staged, [IO.Compression.ZipArchiveMode]::Create)
         try {
             $files = @{
@@ -33,7 +33,7 @@ try {
                 'README.md' = Join-Path $root 'docs/antigravity.md'
                 'LICENSE' = Join-Path $root 'LICENSE'
             }
-            if ($isLinux) {
+            if ($targetLinux) {
                 foreach ($asset in (Get-ChildItem -LiteralPath (Join-Path $root 'deploy/antigravity') -File)) {
                     $files['deploy/antigravity/' + $asset.Name] = $asset.FullName
                 }

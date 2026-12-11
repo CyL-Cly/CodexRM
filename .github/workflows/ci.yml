@@ -178,6 +178,18 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Verify standalone Antigravity installation bundles
+        if: inputs.build_only
+        shell: pwsh
+        run: ./build/scripts/package-antigravity.ps1
+
+      - name: Exercise Antigravity systemd units in the disposable runner
+        if: inputs.build_only
+        shell: bash
+        run: |
+          bundle=(build/dist/antigravity/*-linux-amd64-*.zip)
+          bash build/scripts/test-install-antigravity.sh "${bundle[0]}"
+
       - name: Verify Go, Web and the Linux Server installer
         shell: bash
         run: |
@@ -212,18 +224,6 @@ jobs:
           }
           & ./build/scripts/release-server.ps1 -InstallerOutput (Join-Path $out "CodexRM-$env:TAG-linux-amd64-server.tar.gz")
           "$env:GITHUB_REPOSITORY $env:SOURCE_SHA" | Set-Content -Encoding utf8NoBOM (Join-Path $out 'SOURCES.txt')
-
-      - name: Verify standalone Antigravity installation bundles
-        if: inputs.build_only
-        shell: pwsh
-        run: ./build/scripts/package-antigravity.ps1
-
-      - name: Exercise Antigravity systemd units in the disposable runner
-        if: inputs.build_only
-        shell: bash
-        run: |
-          bundle=(build/dist/antigravity/*-linux-amd64-*.zip)
-          bash build/scripts/test-install-antigravity.sh "${bundle[0]}"
 
       - uses: actions/upload-artifact@v7.0.2
         with:
