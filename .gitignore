@@ -17,6 +17,8 @@ publish.session.json
 # Build and test output
 bin/
 dist/
+/nightly-dist/
+/update-dist/
 *.exe
 *.test
 *.log
