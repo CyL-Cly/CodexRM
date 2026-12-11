@@ -1,0 +1,31 @@
+[Unit]
+Description=CodexRM Antigravity Agent
+Wants=network-online.target
+After=network-online.target codexrm-agy-acp.socket codexrm-agy-history.socket codexrm-agy-quota.socket codexrm-agy-models.socket
+Requires=codexrm-agy-acp.socket codexrm-agy-history.socket codexrm-agy-quota.socket codexrm-agy-models.socket
+
+[Service]
+User=rmagent
+Group=rmagent
+EnvironmentFile=/etc/codexrm-agy-agent/agent.env
+Environment=CODEXRM_DATA_DIR=/var/lib/codexrm-agy-agent
+Environment=AGY_WORKSPACE=/var/lib/codexrm-agy/workspace
+Environment=AGY_SOCKET=/run/codexrm-agy-agent/acp.sock
+StateDirectory=codexrm-agy-agent
+StateDirectoryMode=0700
+ExecStart=/opt/codexrm-agy-agent/codexrm-agy-agent
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

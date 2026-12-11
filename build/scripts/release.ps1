@@ -10,7 +10,7 @@ $ErrorActionPreference = 'Stop'
 if ($LocalInstallDir -and -not $TestLocalUpdate) { throw '-LocalInstallDir requires -TestLocalUpdate.' }
 $buildRoot = Split-Path -Parent $PSScriptRoot
 $projectRoot = Split-Path -Parent $buildRoot
-. (Join-Path $PSScriptRoot 'component-sources.ps1')
+. (Join-Path $PSScriptRoot 'go-build.ps1')
 . (Join-Path $PSScriptRoot 'release-update-flags.ps1')
 if (-not $Config) { $Config = Join-Path $buildRoot 'publish.config.json' }
 $Config = [IO.Path]::GetFullPath($Config)
@@ -27,7 +27,7 @@ if ($DeployServer) {
 }
 $localUpdateArguments = @{}
 if ($LocalInstallDir) { $localUpdateArguments.InstallDir = $LocalInstallDir }
-$versionPath = Join-Path (Get-CodexRMComponentDir Agent) 'internal/release/release.go'
+$versionPath = Join-Path $projectRoot 'internal/release/release.go'
 $publisher = Join-Path $buildRoot 'bin\codexrm-publish.exe'
 $builtPackage = $false
 function Assert-ReleasePackage([string]$Archive, [string]$Manifest, [long]$Code, [string]$Name) {
@@ -119,7 +119,7 @@ try {
         if ($DeployServer) { $retry += ' -DeployServer' }
         if ($TestLocalUpdate) { $retry += ' -TestLocalUpdate' }
         if ($LocalInstallDir) { $retry += ' -LocalInstallDir "' + $LocalInstallDir + '"' }
-        Write-Host "Package retained. Retry with the same pinned Agent: $retry" -ForegroundColor Yellow
+        Write-Host "Package retained. Retry with the same CodexRM revision: $retry" -ForegroundColor Yellow
     }
     throw
 } finally { Pop-Location }

@@ -1,0 +1,99 @@
+package agyhistory
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+
+	"github.com/CyL-Cly/CodexRM/internal/antigravity/acp"
+)
+
+const SocketPath = "/run/codexrm-agy-agent/history.sock"
+
+// Reader is either a direct local store (development) or a Unix-socket client
+// to a read-only store running under the isolated Antigravity account.
+type Reader interface {
+	List(context.Context) ([]acp.SessionInfo, error)
+	Read(context.Context, string) ([]acp.HistoryTurn, error)
+}
+
+type Socket string
+
+type reply struct {
+	Sessions []acp.SessionInfo `json:"sessions,omitempty"`
+	Turns    []acp.HistoryTurn `json:"turns,omitempty"`
+	Error    string            `json:"error,omitempty"`
+}
+
+func (s Socket) List(ctx context.Context) ([]acp.SessionInfo, error) {
+	r, err := s.call(ctx, "list")
+	return r.Sessions, err
+}
+
+func (s Socket) Read(ctx context.Context, id string) ([]acp.HistoryTurn, error) {
+	if !sessionID.MatchString(id) {
+		return nil, ErrNotFound
+	}
+	r, err := s.call(ctx, "read "+id)
+	return r.Turns, err
+}
+
+func (s Socket) call(ctx context.Context, cmd string) (reply, error) {
+	var out reply
+	c, err := (&net.Dialer{}).DialContext(ctx, "unix", string(s))
+	if err != nil {
+		return out, errors.New("Antigravity history socket is unavailable")
+	}
+	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = c.SetDeadline(deadline)
+	}
+	if _, err := fmt.Fprintln(c, cmd); err != nil {
+		return out, ErrUnavailable
+	}
+	if err := json.NewDecoder(io.LimitReader(c, 16<<20)).Decode(&out); err != nil {
+		return out, ErrUnavailable
+	}
+	switch out.Error {
+	case "":
+		return out, nil
+	case "not_found":
+		return out, ErrNotFound
+	default:
+		return out, ErrUnavailable
+	}
+}
+
+// Serve handles one request on a systemd-accepted connection. The caller can
+// supply only a command and UUID; the workspace and directory are never RPC inputs.
+func Serve(ctx context.Context, store Reader, r io.Reader, w io.Writer) error {
+	line, err := bufio.NewReaderSize(r, 128).ReadSlice('\n')
+	if err != nil {
+		return nil
+	}
+	var out reply
+	cmd := strings.TrimSuffix(string(line), "\n")
+	switch {
+	case cmd == "list":
+		out.Sessions, err = store.List(ctx)
+	case strings.HasPrefix(cmd, "read ") && sessionID.MatchString(cmd[5:]):
+		out.Turns, err = store.Read(ctx, cmd[5:])
+	default:
+		err = ErrNotFound
+	}
+	if err != nil {
+		code := "unavailable"
+		if errors.Is(err, ErrNotFound) {
+			code = "not_found"
+		}
+		out = reply{Error: code}
+	}
+	return json.NewEncoder(w).Encode(out)
+}

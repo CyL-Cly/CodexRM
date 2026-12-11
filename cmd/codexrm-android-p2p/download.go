@@ -12,7 +12,7 @@ import (
 	"os"
 	"unsafe"
 
-	"github.com/CyL-Cly/CodexRM-Server/protocol"
+	"github.com/CyL-Cly/CodexRM/protocol"
 )
 
 //export CRMDownload

@@ -1,0 +1,26 @@
+[Unit]
+Description=Antigravity history for CodexRM
+
+[Service]
+User=agyworker
+Group=agyworker
+Environment=HOME=/var/lib/codexrm-agy
+Environment=AGY_BIN=/opt/codexrm-agy-agent/agy
+Environment=AGY_WORKSPACE=/var/lib/codexrm-agy/workspace
+WorkingDirectory=/var/lib/codexrm-agy/workspace
+ExecStart=/opt/codexrm-agy-agent/codexrm-agy-agent -serve-history
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+RuntimeMaxSec=15s
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+UMask=0077

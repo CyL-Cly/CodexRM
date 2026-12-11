@@ -1,0 +1,15 @@
+[Unit]
+Description=Private Antigravity models socket for CodexRM
+
+[Socket]
+ListenStream=/run/codexrm-agy-agent/models.sock
+Accept=yes
+SocketUser=root
+SocketGroup=rmagent
+SocketMode=0660
+DirectoryMode=0755
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

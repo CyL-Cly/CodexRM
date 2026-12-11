@@ -1,0 +1,28 @@
+[Unit]
+Description=Antigravity quota for CodexRM
+
+[Service]
+User=agyworker
+Group=agyworker
+Environment=HOME=/var/lib/codexrm-agy
+Environment=AGY_BIN=/opt/codexrm-agy-agent/agy
+Environment=AGY_WORKSPACE=/var/lib/codexrm-agy/workspace
+WorkingDirectory=/var/lib/codexrm-agy/workspace
+ExecStart=/opt/codexrm-agy-agent/codexrm-agy-agent -serve-quota
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+StateDirectory=codexrm-agy
+StateDirectoryMode=0700
+IPAddressDeny=169.254.169.254/32 fd20:ce::254/128
+RuntimeMaxSec=43s
+TimeoutStopSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+UMask=0077

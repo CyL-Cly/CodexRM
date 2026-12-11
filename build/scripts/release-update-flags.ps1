@@ -27,7 +27,7 @@ function Get-ReleaseUpdateLinkerFlags([string]$UpdateOrigin = $env:CODEXRM_RELEA
     # The standalone Server updater can still be built without a default feed.
     if ([string]::IsNullOrWhiteSpace($UpdateOrigin)) { return '' }
     $origin = ConvertTo-ReleaseUpdateOrigin $UpdateOrigin
-    return " -X github.com/CyL-Cly/CodexRM-Server/release.updateBaseURL=$origin/"
+    return " -X github.com/CyL-Cly/CodexRM/release.updateBaseURL=$origin/"
 }
 
 function Assert-ReleaseOriginEmbedded([string]$Binary, [string]$UpdateOrigin) {

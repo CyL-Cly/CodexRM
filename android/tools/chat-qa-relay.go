@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/CyL-Cly/CodexRM-Server/securechannel"
+	"github.com/CyL-Cly/CodexRM/securechannel"
 	"github.com/gorilla/websocket"
 )
 

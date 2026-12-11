@@ -4,18 +4,14 @@ $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $testRoot = Join-Path $tempRoot ('CodexRM-release-tests-' + [Guid]::NewGuid().ToString('N'))
 $scriptDir = Join-Path $testRoot 'build\scripts'
 [void][IO.Directory]::CreateDirectory($scriptDir)
-[void][IO.Directory]::CreateDirectory((Join-Path $testRoot 'agent-module\internal\release'))
+[void][IO.Directory]::CreateDirectory((Join-Path $testRoot 'internal\release'))
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'release.ps1') -Destination (Join-Path $scriptDir 'release.ps1')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'client-install.ps1') -Destination (Join-Path $scriptDir 'client-install.ps1')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'release-update-flags.ps1') -Destination (Join-Path $scriptDir 'release-update-flags.ps1')
 . (Join-Path $scriptDir 'release-update-flags.ps1')
 @'
-function Get-CodexRMComponentDir([string]$Component) {
-    if ($Component -cne 'Agent') { throw "Unexpected source component: $Component" }
-    return Join-Path (Split-Path -Parent $env:CODEXRM_RELEASE_TEST_LOG) 'agent-module'
-}
 function Invoke-CodexRMGo { go @args }
-'@ | Set-Content -LiteralPath (Join-Path $scriptDir 'component-sources.ps1') -Encoding UTF8
+'@ | Set-Content -LiteralPath (Join-Path $scriptDir 'go-build.ps1') -Encoding UTF8
 $logPath = Join-Path $testRoot 'events.log'
 $previousLog = $env:CODEXRM_RELEASE_TEST_LOG
 $previousUpdateOrigin = $env:CODEXRM_RELEASE_UPDATE_BASE
@@ -126,7 +122,7 @@ $config = Join-Path $testRoot 'publish.config.json'
 @'
 {"cloudreve":{"base":"https://cloud.example","email":"test@example.com"},"rm":{"server":"https://rm.example/","sshTarget":"test-rm","updateDir":"/opt/codexrm/data/updates","installDir":"/opt/codexrm","service":"codexrm"}}
 '@ | Set-Content -LiteralPath $config -Encoding UTF8
-$versionPath = Join-Path $testRoot 'agent-module\internal\release\release.go'
+$versionPath = Join-Path $testRoot 'internal\release\release.go'
 $releaseScript = Join-Path $scriptDir 'release.ps1'
 function Set-ReleaseVersion([long]$Code,[string]$Name) {
     @"
@@ -157,11 +153,11 @@ try {
     & $releaseScript -Config $config -ReleaseNotes 'fixture release'
     $events = Get-ReleaseEvents
     $version = Get-Content -LiteralPath $versionPath -Raw -Encoding UTF8
-    Assert-Release ($version.Contains('VersionCode int64 = 10') -and $version.Contains('VersionName = "1.2.3"')) 'Default release changed the pinned Agent source.'
+    Assert-Release ($version.Contains('VersionCode int64 = 10') -and $version.Contains('VersionName = "1.2.3"')) 'Default release changed the Agent version source.'
     Assert-Release (@($events | Where-Object { $_ -eq 'build:False:Agent' }).Count -eq 1) 'Default release did not build the Agent.'
     Assert-Release (-not @($events | Where-Object { $_ -like 'build:True:*' -or $_ -like 'deploy:*' -or $_ -like 'web:*' -or $_ -like 'local:*' }).Count) 'Default release executed an optional step.'
     Assert-Release (($events[-2] -ceq 'publisher') -and ($events[-1] -ceq 'manifest:False')) 'Cloudreve publication and manifest publication are out of order.'
-    Write-Host 'PASS: Default release keeps the pinned Agent source immutable and leaves both optional steps disabled.'
+    Write-Host 'PASS: Default release keeps the Agent version source immutable and leaves both optional steps disabled.'
 
     Clear-Content -LiteralPath $logPath
     Set-ReleaseVersion 20 '2.0.0'

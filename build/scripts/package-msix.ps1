@@ -12,8 +12,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $buildRoot = Split-Path -Parent $PSScriptRoot
+$projectRoot = Split-Path -Parent $buildRoot
 
-. (Join-Path $PSScriptRoot 'component-sources.ps1')
 
 function Find-SdkTool([string]$Name) {
     if ($WindowsSdkBin) {
@@ -58,7 +58,7 @@ if ($CertificateThumbprint) {
     if (-not $certificate.HasPrivateKey -or $certificate.Subject -cne $Publisher) { throw 'The signing certificate must have a private key and its Subject must exactly match Publisher.' }
     if ($certificate.NotAfter -le (Get-Date) -or $certificate.NotBefore -gt (Get-Date)) { throw 'The signing certificate is not currently valid.' }
 }
-$source = Get-Content -LiteralPath (Join-Path (Get-CodexRMComponentDir Agent) 'internal/release/release.go') -Raw -Encoding UTF8
+$source = Get-Content -LiteralPath (Join-Path $projectRoot 'internal/release/release.go') -Raw -Encoding UTF8
 $versionMatch = [regex]::Match($source, 'const VersionName = "(\d+\.\d+\.\d+)"')
 if (-not $versionMatch.Success) { throw 'Cannot read the release version.' }
 $packageVersion = $versionMatch.Groups[1].Value + '.0'
@@ -75,7 +75,7 @@ $stage = Join-Path $workRoot 'package'
 & (Join-Path $PSScriptRoot 'build.ps1') -Target Agent -OutputDirectory (Join-Path $stage 'bin') -UpdateOrigin $UpdateOrigin
 
 Add-Type -AssemblyName System.Drawing
-$icon = [Drawing.Image]::FromFile((Join-Path (Get-CodexRMComponentDir Server) 'web/icons/icon-192.png'))
+$icon = [Drawing.Image]::FromFile((Join-Path $projectRoot 'web/icons/icon-192.png'))
 try {
     foreach ($size in @(44, 50, 150)) {
         $bitmap = New-Object Drawing.Bitmap $size, $size

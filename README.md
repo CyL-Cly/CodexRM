@@ -12,7 +12,7 @@ Android / Web ←── 端到端加密 ──→ CodexRM 中继 ←── 出�
 
 功能包括设备配对与切换、多工作区与远程目录浏览、按文件夹筛选历史会话和分页、新建/重命名/归档会话、流式 Markdown 回复、模型和思考强度选择、权限设置、执行输出、文件 Diff、审批与用户输入、停止任务、断线重连。未发送的输入按设备、工作区和会话保存在当前浏览器中，切换或刷新后可恢复；发送在途记录独立保存，进程或页面中断后标记为“发送状态未确认”，先同步核对，不自动重发。配对失效可直接重新配对，草稿继续保留。真实会话由本机 Codex 保存；中继仅保存设备、浏览器授权和短期配对信息，不保存对话。
 
-网页采用 DeepSeek Harness 的主题、侧栏、居中新对话页、圆角输入区、消息气泡和模型菜单布局，适配 CodexRM 的设备、工作区和 Codex 通信。模型菜单提供按供应商分组、搜索及思考强度选择。新对话沿用当前浏览器内这台设备最近选择或成功发送使用的供应商、模型和思考强度，跨工作区、刷新后保留；仅查看旧对话不会覆盖最近选择。没有最近使用的模型时，保持当前 Codex 配置，不另选一个模型。复用主题和布局样式的 MIT 许可见 [Server 仓库的 `web/dsh-LICENSE.txt`](https://github.com/CyL-Cly/CodexRM-Server/blob/main/web/dsh-LICENSE.txt)。
+网页采用 DeepSeek Harness 的主题、侧栏、居中新对话页、圆角输入区、消息气泡和模型菜单布局，适配 CodexRM 的设备、工作区和 Codex 通信。模型菜单提供按供应商分组、搜索及思考强度选择。新对话沿用当前浏览器内这台设备最近选择或成功发送使用的供应商、模型和思考强度，跨工作区、刷新后保留；仅查看旧对话不会覆盖最近选择。没有最近使用的模型时，保持当前 Codex 配置，不另选一个模型。复用主题和布局样式的 MIT 许可见 [`web/dsh-LICENSE.txt`](web/dsh-LICENSE.txt)。
 
 Android 和网页端可通过 RM 中继发送和查看对话中上传的 PNG、JPEG、GIF、WebP 图片，无需 P2P 直连。普通聊天附件、「发送到电脑」、工作区文件下载和读取远端工作区图片仍需要 Android P2P 直连。聊天附件每个最大 20 MB，每条消息最多 10 个附件、合计 50 MB；附件保存在 Agent 数据目录下，中继不保存图片文件。
 
@@ -158,7 +158,7 @@ codexrm-agent pair
 codexrm-agent pair --json
 ```
 
-`set-endpoint` 保存中继地址并让 Agent 重连，支持 `--enrollment-key-stdin`；`set-settings-password` 从标准输入读取新密码并立即生效，不会开启 LAN 监听；`pair` 使用正在运行的 Agent 生成配对码、链接和终端二维码，`--json` 供脚本使用。Windows 托盘版请在 PowerShell 中接 `| Out-Host` 或 `| ConvertFrom-Json` 来等待命令结果。完整示例见 [Agent 仓库文档](https://github.com/CyL-Cly/CodexRM-Agent)。
+`set-endpoint` 保存中继地址并让 Agent 重连，支持 `--enrollment-key-stdin`；`set-settings-password` 从标准输入读取新密码并立即生效，不会开启 LAN 监听；`pair` 使用正在运行的 Agent 生成配对码、链接和终端二维码，`--json` 供脚本使用。Windows 托盘版请在 PowerShell 中接 `| Out-Host` 或 `| ConvertFrom-Json` 来等待命令结果。完整示例见 [Agent 文档](docs/agent.md)。
 
 ## Linux Agent 专有功能
 
@@ -248,34 +248,17 @@ Agent 从供应商的 `/models` 接口获取模型。可以手动添加模型，
 
 网页和 Android 可以在原会话更换模型。第三方供应商的会话空闲时，也可以切换到另一第三方接入点，沿用已有历史。Agent 恢复会话时从本机读取对应连接配置，客户端的供应商详情不会返回已保存的 API Key。
 
-## 仓库分工与发布
+## 源码与发布
 
-| 仓库 | 职责 |
-| --- | --- |
-| **CodexRM（本仓库）** | Android App、本机运行时扩展、Android Go/JNI 桥接、集成打包；**唯一的 GitHub Releases 仓库** |
-| [CodexRM-Agent](https://github.com/CyL-Cly/CodexRM-Agent) | Windows/Linux Agent、本机设置、安装、Linux OneBot 11 与微信机器人及 Agent/Server 互操作测试 |
-| [CodexRM-Server](https://github.com/CyL-Cly/CodexRM-Server) | Relay Server、Web/PWA、Server 更新器、STUN、部署文件和共用 Go 协议/传输库 |
+Agent、Server、Android 和 Web 在同一仓库开发和构建。`protocol/`、`p2p/`、`securechannel/` 等共享 Go 包直接由各端使用；修改共享代码只需提交一次，不需要同步另两个模块的 Go 伪版本。组件文档：[Agent](docs/agent.md)、[Server](docs/server.md)、[Antigravity Agent](docs/antigravity.md)。
 
-旧提交、GitHub Releases 和下载地址都保留。两个组件仓库只跑测试，不发布 Release；Android APK 仍走已有的更新源，不上传到 GitHub Releases。
+原 Agent / Server 仓库保留旧提交与版本，后续开发在本仓库。合仓的导入基线为 Agent `4ea4a2a24caecb823ab2aa8682d0232782c5bce2`、Server `ee9adbf85a11fe5998e0921cc06eb49a10fc0707`；Antigravity 源自独立的 `bot_connacter` 项目。
 
-### 升级构建所用的组件版本
-
-1. 在对应组件仓库修改、测试并推送。如果 Server 协议或依赖变更，先在 Agent 更新 Server 依赖并跑互操作测试。
-2. 在主仓库用**完整提交 SHA**更新 `go.mod` / `go.sum`，不要锁定分支头或提交本地 `replace`：
-
-   ```powershell
-   go get github.com/CyL-Cly/CodexRM-Agent@AGENT_COMMIT github.com/CyL-Cly/CodexRM-Server@SERVER_COMMIT
-   go mod tidy
-   go test -mod=readonly ./...
-   ```
-
-3. 提交两个 Go 模块文件并 push。集中打包脚本从同一模块图取二进制和静态文件，不依赖旁边的本地检出。GitHub Actions 的 Nightly 产物附 `SOURCES.txt`，记录主仓库提交和两个模块版本；手动运行可选 `build_only`，只验证打包，不创建 Release。
-
-Windows/Linux Agent 正式更新前，在 Agent 仓库调整 `internal/release/release.go`；Server 正式更新前，在 Server 仓库调整 `release/server.go`。主仓库的发布脚本只读取锁定版本，不会修改组件源码或替你递增版本号。
+正式 Windows/Linux Agent 或 Server 更新前，分别调整 `internal/release/release.go` 或 `release/server.go`；发布工具读取源代码中的版本。GitHub Nightly 的 `SOURCES.txt` 记录构建所用的主仓库提交。可用 `build_only` 仅验证打包；提交信息带 `[skip nightly publish]` 时只构建，不发布 GitHub Release。Antigravity 手动包单独构建与上架，不使用普通 Agent 的安装或更新清单。
 
 ## 构建与测试
 
-需要 Go 1.24+。主仓库从锁定的组件模块构建 Agent、Server 与 Android，不需要额外克隆两套源码。
+需要 Go 1.24+。从本检出构建所有组件，不需要 `go.work` 或额外克隆。
 
 ```powershell
 ./build/scripts/build.ps1
@@ -315,11 +298,9 @@ Server、Agent 和客户端升级后，旧客户端配对需重新进行一次�
 ## 本地演示
 
 ```powershell
-# 在主仓库构建，然后从锁定的 Server 模块读取页面
+# 构建并从当前检出提供网页
 .\build\scripts\build.ps1
-. .\build\scripts\component-sources.ps1
-$web = Join-Path (Get-CodexRMComponentDir Server) 'web'
-.\build\bin\codexrm-server.exe --addr 127.0.0.1:8080 --data .state/demo-server --web $web
+.\build\bin\codexrm-server.exe --addr 127.0.0.1:8080 --data .state/demo-server --web ./web
 
 # 终端 2：模拟设备，在系统托盘运行
 .\build\bin\codexrm-agent.exe --server http://127.0.0.1:8080 --mock --data .state/demo-agent
@@ -416,7 +397,7 @@ CODEXRM_SERVER_UPDATE_TZ=Asia/Singapore
 
 Server 仓库的 `deploy/codexrm-nat-stun.json.example` 和 `deploy/codexrm-nat-stun.service.example` 是 Linux 自建模板：准备 STUNTMAN 的 `stunserver` 可执行文件（或在 unit 中改为实际路径），替换示例 IP，将配置放到 `/etc/codexrm/nat-stun.json`，将 unit 放到 `/etc/systemd/system/codexrm-nat-stun.service`，再 `systemctl daemon-reload` 和 `systemctl enable --now codexrm-nat-stun.service`。不在主机上直接绑定公网 IP 时，两个 `*interface` 填本机绑定地址、两个 `*advertised` 分别填公网地址。
 
-只有单公网 IPv4 的主机可以两台配对，各自监听两个 STUN UDP 端口，并通过相互认证的 UDP 通道完成换 IP 回包。参见 [两节点部署说明](https://github.com/CyL-Cly/CodexRM-Server/blob/main/deploy/codexrm-nat-stun-pair.md)。
+只有单公网 IPv4 的主机可以两台配对，各自监听两个 STUN UDP 端口，并通过相互认证的 UDP 通道完成换 IP 回包。参见 [两节点部署说明](deploy/codexrm-nat-stun-pair.md)。
 
 先从可正常收发 IPv4 UDP 的主机检查（替换示例 IPv4）：
 

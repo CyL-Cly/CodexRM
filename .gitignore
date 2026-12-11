@@ -41,6 +41,10 @@ Thumbs.db
 *.[mM][dD]
 !/README.md
 !/docs/website.md
+!/docs/agent.md
+!/docs/server.md
+!/docs/antigravity.md
+!/deploy/codexrm-nat-stun-pair.md
 
 # Local HiUI skills, generated runtime and frontend build output
 /.agents/skills/
@@ -48,6 +52,7 @@ Thumbs.db
 /src/components/hiui-design-runtime/
 /node_modules/
 /web/hiui/
+/build/chat-markdown/node_modules/
 
 # Local tool caches and task artifacts
 /artifacts/

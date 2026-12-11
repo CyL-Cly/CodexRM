@@ -7,7 +7,7 @@ param(
     [string]$OutputDirectory
 )
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'component-sources.ps1')
+. (Join-Path $PSScriptRoot 'go-build.ps1')
 . (Join-Path $PSScriptRoot 'release-update-flags.ps1')
 if ($Publish -and $PublishOnly) { throw 'Choose either -Publish or -PublishOnly.' }
 if ($PublishOnly -and $InstallerOutput) { throw '-InstallerOutput requires building the installer.' }
@@ -29,8 +29,7 @@ Push-Location $projectRoot
 try {
     try { $lock = [IO.File]::Open((Join-Path $bin '.server-release.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
     catch { throw 'Another Server release is running, or its lock cannot be opened.' }
-    $serverSource = Get-CodexRMComponentDir Server
-    $text = Get-Content -LiteralPath (Join-Path $serverSource 'release/server.go') -Raw -Encoding UTF8
+    $text = Get-Content -LiteralPath (Join-Path $projectRoot 'release/server.go') -Raw -Encoding UTF8
     $codeMatch = [regex]::Match($text, '(?m)^const ServerVersionCode int64 = ([1-9][0-9]*)\s*$')
     $nameMatch = [regex]::Match($text, '(?m)^const ServerVersionName = "(\d+\.\d+\.\d+)"\s*$')
     if (-not $codeMatch.Success -or -not $nameMatch.Success) { throw 'Unsupported Server version format.' }
@@ -50,8 +49,8 @@ try {
         $stage = Join-Path $dist ('.codexrm-server-' + [Guid]::NewGuid().ToString('N'))
         $bundle = Join-Path $stage 'bundle'
         [void][IO.Directory]::CreateDirectory($bundle)
-        $webDir = Join-Path $serverSource 'web'
-        $files = @(& (Join-Path $serverSource 'build/scripts/get-server-web-files.ps1') -WebDir $webDir)
+        $webDir = Join-Path $projectRoot 'web'
+        $files = @(& (Join-Path $projectRoot 'build/scripts/get-server-web-files.ps1') -WebDir $webDir)
         $previousOS, $previousArch, $previousCGO = $env:GOOS, $env:GOARCH, $env:CGO_ENABLED
         try {
             $env:GOOS = 'linux'; $env:GOARCH = 'amd64'; $env:CGO_ENABLED = '0'
@@ -59,7 +58,7 @@ try {
                 $ldflags = '-s -w'
                 if ($target -eq 'codexrm-server-updater') { $ldflags += (Get-ReleaseUpdateLinkerFlags $updateOrigin) }
                 $binary = Join-Path $bundle $target
-                Invoke-CodexRMGo build -mod=readonly -trimpath -ldflags $ldflags -o $binary "$($script:CodexRMComponentModules.Server)/cmd/$target"
+                Invoke-CodexRMGo build -mod=readonly -trimpath -ldflags $ldflags -o $binary "./cmd/$target"
                 if ($LASTEXITCODE) { throw "$target build failed." }
                 if ($target -eq 'codexrm-server-updater' -and -not [string]::IsNullOrWhiteSpace($updateOrigin)) {
                     Assert-ReleaseOriginEmbedded $binary $updateOrigin
@@ -88,14 +87,14 @@ try {
         $deploy = Join-Path $bundle 'deploy'
         [void][IO.Directory]::CreateDirectory($deploy)
         foreach ($unit in @('codexrm.service','codexrm-server-update.service','codexrm-server-update.timer','codexrm-server-update.env.example','nginx-location.conf')) {
-            Copy-Item -LiteralPath (Join-Path $serverSource "deploy/$unit") -Destination $deploy
+            Copy-Item -LiteralPath (Join-Path $projectRoot "deploy/$unit") -Destination $deploy
         }
-        Copy-Item -LiteralPath (Join-Path $serverSource 'build/scripts/install-server.sh') -Destination $bundle
+        Copy-Item -LiteralPath (Join-Path $projectRoot 'build/scripts/install-server.sh') -Destination $bundle
         if ($env:OS -ne 'Windows_NT') {
             chmod 0755 (Join-Path $bundle 'install-server.sh')
             if ($LASTEXITCODE) { throw 'Unable to mark the packaged Server installer executable.' }
         }
-        Copy-Item -LiteralPath (Join-Path $serverSource 'LICENSE') -Destination $bundle
+        Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination $bundle
         $installerNext = Join-Path $stage 'installer.tar.gz'
         & tar -czf $installerNext -C $bundle codexrm-server codexrm-server-updater install-server.sh web deploy LICENSE
         if ($LASTEXITCODE) { throw 'Server installer archive creation failed.' }

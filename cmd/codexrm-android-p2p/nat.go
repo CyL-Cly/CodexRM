@@ -12,7 +12,7 @@ import (
 	"encoding/json"
 	"unsafe"
 
-	"github.com/CyL-Cly/CodexRM-Server/p2p"
+	"github.com/CyL-Cly/CodexRM/p2p"
 )
 
 //export CRMDiagnoseNAT

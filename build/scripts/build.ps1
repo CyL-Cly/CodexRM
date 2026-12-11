@@ -1,7 +1,7 @@
 param(
     [switch]$Linux,
     [ValidateSet('amd64', 'arm64')][string]$Arch = 'amd64',
-    [ValidateSet('Agent', 'Server', 'All')][string]$Target = 'All',
+    [ValidateSet('Agent', 'Server', 'Antigravity', 'All')][string]$Target = 'All',
     [switch]$Interactive,
     [string]$WxBotImageLock,
     [string]$OutputDirectory,
@@ -11,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 $buildRoot = Split-Path -Parent $PSScriptRoot
 $root = Split-Path -Parent $buildRoot
 $ldflags = '-s -w'
-. (Join-Path $PSScriptRoot 'component-sources.ps1')
+. (Join-Path $PSScriptRoot 'go-build.ps1')
 . (Join-Path $PSScriptRoot 'release-update-flags.ps1')
 
 if ($Interactive) {
@@ -30,22 +30,23 @@ if ($Interactive) {
     Write-Host '1. Agent'
     Write-Host '2. Server'
     Write-Host '3. Agent + Server'
+    Write-Host '4. Antigravity Agent'
     Write-Host '0. Exit'
     do {
-        $targetChoice = (Read-Host 'Select target [1-3, 0=exit]').Trim()
+        $targetChoice = (Read-Host 'Select target [1-4, 0=exit]').Trim()
         if ($targetChoice -eq '0') { return }
-    } while ($targetChoice -notin @('1', '2', '3'))
-    $Target = switch ($targetChoice) { '1' { 'Agent' }; '2' { 'Server' }; '3' { 'All' } }
+    } while ($targetChoice -notin @('1', '2', '3', '4'))
+    $Target = switch ($targetChoice) { '1' { 'Agent' }; '2' { 'Server' }; '3' { 'All' }; '4' { 'Antigravity' } }
 }
 
-if ($Target -ne 'Server') { $UpdateOrigin = Resolve-DesktopUpdateOrigin $UpdateOrigin }
+if ($Target -in @('Agent', 'All')) { $UpdateOrigin = Resolve-DesktopUpdateOrigin $UpdateOrigin }
 
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
     throw 'Go was not found. Install Go 1.24+ and add it to PATH before building.'
 }
 if (-not $Linux -and $Arch -ne 'amd64') { throw 'Windows packages require amd64.' }
 if ($WxBotImageLock) {
-    if (-not $Linux -or $Target -eq 'Server') { throw 'The wxbot image lock requires a Linux Agent build.' }
+    if (-not $Linux -or $Target -notin @('Agent', 'All')) { throw 'The wxbot image lock requires a Linux Agent build.' }
     $lockPath = [IO.Path]::GetFullPath($WxBotImageLock)
     $lockBytes = [IO.File]::ReadAllBytes($lockPath)
     if ($lockBytes.Length -gt 32768) { throw 'The wxbot image lock is too large.' }
@@ -71,7 +72,11 @@ try {
     $env:GOARCH = $Arch
     $env:CGO_ENABLED = '0'
     $suffix = if ($Linux) { "-linux-$Arch" } else { '.exe' }
-    $targets = if ($Target -eq 'All') { @('server', 'agent') } else { @($Target.ToLowerInvariant()) }
+    $targets = switch ($Target) {
+        'All' { @('server', 'agent') }
+        'Antigravity' { 'agy-agent' }
+        default { $Target.ToLowerInvariant() }
+    }
     foreach ($component in $targets) {
         $outputPath = Join-Path $outputDir ("codexrm-$component" + $suffix)
         Write-Host ''
@@ -80,10 +85,9 @@ try {
         if ($component -eq 'agent') { $componentLdflags += (Get-ReleaseUpdateLinkerFlags $UpdateOrigin) }
         if (-not $Linux -and $component -eq 'agent') { $componentLdflags += ' -H=windowsgui' }
         if ($Linux -and $component -eq 'agent' -and $wxbotLock64) {
-            $componentLdflags += " -X github.com/CyL-Cly/CodexRM-Agent/internal/agenthost.wxReleaseImageLock=$wxbotLock64"
+            $componentLdflags += " -X github.com/CyL-Cly/CodexRM/internal/agenthost.wxReleaseImageLock=$wxbotLock64"
         }
-        $module = $script:CodexRMComponentModules[$component]
-        Invoke-CodexRMGo build -mod=readonly -trimpath -ldflags $componentLdflags -o $outputPath "$module/cmd/codexrm-$component"
+        Invoke-CodexRMGo build -mod=readonly -trimpath -ldflags $componentLdflags -o $outputPath "./cmd/codexrm-$component"
         if ($LASTEXITCODE) { throw "$component build failed for $env:GOOS/$env:GOARCH (exit code $LASTEXITCODE)." }
         if ($component -eq 'agent') { Assert-ReleaseOriginEmbedded $outputPath $UpdateOrigin }
         Write-Host "Built: $outputPath"

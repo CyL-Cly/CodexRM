@@ -19,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/CyL-Cly/CodexRM-Server/updater"
+	"github.com/CyL-Cly/CodexRM/updater"
 )
 
 type CloudreveConfig struct {

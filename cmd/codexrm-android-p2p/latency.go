@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/CyL-Cly/CodexRM-Server/protocol"
+	"github.com/CyL-Cly/CodexRM/protocol"
 )
 
 const latencyProbePrefix = "android-rtt:"

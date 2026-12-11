@@ -155,7 +155,7 @@ try {
 
     $publisher = Join-Path $binDirectory 'codexrm-publish.exe'
     if (-not $BuildOnly) {
-        . (Join-Path $PSScriptRoot 'component-sources.ps1')
+        . (Join-Path $PSScriptRoot 'go-build.ps1')
         Invoke-CodexRMGo build -mod=readonly -trimpath -ldflags '-s -w' -o $publisher ./cmd/codexrm-publish
         if ($LASTEXITCODE) { throw 'Publisher build failed.' }
     }

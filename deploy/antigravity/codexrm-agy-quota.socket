@@ -1,0 +1,15 @@
+[Unit]
+Description=Private Antigravity quota socket for CodexRM
+
+[Socket]
+ListenStream=/run/codexrm-agy-agent/quota.sock
+Accept=yes
+SocketUser=root
+SocketGroup=rmagent
+SocketMode=0660
+DirectoryMode=0755
+MaxConnections=2
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

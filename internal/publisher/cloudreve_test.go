@@ -16,7 +16,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/CyL-Cly/CodexRM-Server/updater"
+	"github.com/CyL-Cly/CodexRM/updater"
 )
 
 func TestPackageContentType(t *testing.T) {

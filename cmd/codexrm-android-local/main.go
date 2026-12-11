@@ -7,7 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/CyL-Cly/CodexRM-Agent/agent"
+	"github.com/CyL-Cly/CodexRM/agent"
 )
 
 func main() {

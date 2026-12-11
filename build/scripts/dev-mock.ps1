@@ -2,8 +2,7 @@ param([int]$Port = 8080)
 $ErrorActionPreference = 'Stop'
 $buildRoot = Split-Path -Parent $PSScriptRoot
 $root = Split-Path -Parent $buildRoot
-. (Join-Path $PSScriptRoot 'component-sources.ps1')
-$webRoot = Join-Path (Get-CodexRMComponentDir Server) 'web'
+$webRoot = Join-Path $root 'web'
 Push-Location $root
 try {
     & (Join-Path $PSScriptRoot 'build.ps1')

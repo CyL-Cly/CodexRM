@@ -22,6 +22,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GOWORK: "off"
+
 concurrency:
   group: nightly-${{ github.ref }}
   cancel-in-progress: false
@@ -33,6 +36,7 @@ jobs:
     outputs:
       sha: ${{ steps.select.outputs.sha }}
       tag: ${{ steps.select.outputs.tag }}
+      publish_allowed: ${{ steps.select.outputs.publish_allowed }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -68,7 +72,12 @@ jobs:
             # without moving that tag or replacing an already published release.
             [[ $(git rev-parse "refs/tags/$tag^{commit}") == "$sha" ]]
           fi
-          printf 'sha=%s\ntag=%s\n' "$sha" "$tag" >> "$GITHUB_OUTPUT"
+          publish_allowed=true
+          if [[ $(git show -s --format=%B "$sha") == *'[skip nightly publish]'* ]]; then
+            publish_allowed=false
+            echo 'The selected commit requests build-only Nightly validation.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          printf 'sha=%s\ntag=%s\npublish_allowed=%s\n' "$sha" "$tag" "$publish_allowed" >> "$GITHUB_OUTPUT"
 
   build-windows:
     needs: select-commit
@@ -92,6 +101,8 @@ jobs:
         run: |
           go test -mod=readonly ./...
           if ($LASTEXITCODE) { throw 'Go tests failed.' }
+          node --test internal/agenthost/settings.test.mjs
+          if ($LASTEXITCODE) { throw 'Agent settings tests failed.' }
           powershell -NoProfile -File ./build/scripts/test-release.ps1
           if ($LASTEXITCODE) { throw 'Windows release script tests failed.' }
           powershell -NoProfile -File ./build/scripts/test-release-android.ps1
@@ -167,14 +178,24 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Package Linux Agent and Server from pinned modules
+      - name: Verify Go, Web and the Linux Server installer
+        shell: bash
+        run: |
+          modules=$(go list -mod=readonly -m -f '{{.Path}}' all)
+          if grep -Exq 'github.com/CyL-Cly/CodexRM-(Agent|Server)|codexrm-agy-agent' <<< "$modules"; then
+            echo 'The main module must build without the legacy component modules.' >&2
+            exit 1
+          fi
+          go test -mod=readonly ./...
+          node --test web/*.test.mjs
+          bash build/scripts/test-install-server.sh
+
+      - name: Package Linux Agent and Server from this commit
         shell: pwsh
         env:
           CODEXRM_RELEASE_UPDATE_BASE: ${{ secrets.CODEXRM_RELEASE_UPDATE_BASE }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:CODEXRM_RELEASE_UPDATE_BASE)) { throw 'Release update origin is not configured.' }
-          . ./build/scripts/component-sources.ps1
-          $agentSource = Get-CodexRMComponentDir Agent
           $out = Join-Path $PWD 'nightly-dist'
           [void][IO.Directory]::CreateDirectory($out)
           foreach ($arch in @('amd64', 'arm64')) {
@@ -185,14 +206,24 @@ jobs:
             Copy-Item -LiteralPath $binary -Destination (Join-Path $stage 'codexrm-agent')
             chmod 0755 (Join-Path $stage 'codexrm-agent')
             if ($LASTEXITCODE) { throw "Could not mark the $arch Agent executable." }
-            Copy-Item -LiteralPath (Join-Path $agentSource 'LICENSE') -Destination $stage
+            Copy-Item -LiteralPath ./LICENSE -Destination $stage
             tar -czf (Join-Path $out "CodexRM-$env:TAG-linux-$arch-agent.tar.gz") -C $stage .
             if ($LASTEXITCODE) { throw "Could not package $arch Agent." }
           }
           & ./build/scripts/release-server.ps1 -InstallerOutput (Join-Path $out "CodexRM-$env:TAG-linux-amd64-server.tar.gz")
-          $pins = Invoke-CodexRMGo list -mod=readonly -m -f '{{.Path}} {{.Version}}' $script:CodexRMComponentModules.Agent $script:CodexRMComponentModules.Server
-          if ($LASTEXITCODE) { throw 'Could not record the pinned source versions.' }
-          @("$env:GITHUB_REPOSITORY $env:SOURCE_SHA") + $pins | Set-Content -Encoding utf8NoBOM (Join-Path $out 'SOURCES.txt')
+          "$env:GITHUB_REPOSITORY $env:SOURCE_SHA" | Set-Content -Encoding utf8NoBOM (Join-Path $out 'SOURCES.txt')
+
+      - name: Verify standalone Antigravity installation bundles
+        if: inputs.build_only
+        shell: pwsh
+        run: ./build/scripts/package-antigravity.ps1
+
+      - name: Exercise Antigravity systemd units in the disposable runner
+        if: inputs.build_only
+        shell: bash
+        run: |
+          bundle=(build/dist/antigravity/*-linux-amd64-*.zip)
+          bash build/scripts/test-install-antigravity.sh "${bundle[0]}"
 
       - uses: actions/upload-artifact@v7.0.2
         with:
@@ -301,6 +332,7 @@ jobs:
   publish:
     if: >-
       ${{ !cancelled() && github.repository == 'CyL-Cly/CodexRM' && !inputs.build_only && !inputs.release_artifacts &&
+      needs.select-commit.outputs.publish_allowed == 'true' &&
       needs.build-windows.result == 'success' && needs.build-linux.result == 'success' &&
       (!inputs.include_android || needs.build-android.result == 'success') }}
     needs: [select-commit, build-windows, build-linux, build-android]
@@ -333,7 +365,7 @@ jobs:
           if [[ "$INCLUDE_ANDROID" == true ]]; then
             assets+=("CodexRM-$TAG-android-arm64-v8a-release.apk")
           fi
-          notes="Manual installation packages from commit $SOURCE_SHA; see SOURCES.txt for the Agent and Server module versions. Update packages and manifests are distributed separately by the update site."
+          notes="Manual installation packages from commit $SOURCE_SHA; see SOURCES.txt for the source revision. Update packages and manifests are distributed separately by the update site."
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           assets+=(SHA256SUMS.txt)
           if existing=$(gh release view "$TAG" --json isDraft,targetCommitish --jq '[.isDraft, .targetCommitish] | @tsv'); then

@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Mandatory=$true)][string]$HostApk,
     [Parameter(Mandatory=$true)][string]$Keystore,
     [Parameter(Mandatory=$true)][string]$Alias,
@@ -7,7 +7,7 @@
     [switch]$Publish
 )
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'component-sources.ps1')
+. (Join-Path $PSScriptRoot 'go-build.ps1')
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 Push-Location $root
 try {

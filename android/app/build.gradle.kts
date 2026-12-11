@@ -179,8 +179,9 @@ androidComponents {
         emulatorAbi.set(emulatorQa)
         ndk.set(sdkComponents.ndkDirectory)
         repo.set(repoDir)
-        // Shared transport comes from the Server revision pinned by go.mod and go.sum.
-        sources.from(repoDir.files("go.mod", "go.sum"), repoDir.dir("cmd/codexrm-android-p2p"))
+        // Invalidate the native library when either the bridge or its shared Go transport changes.
+        sources.from(repoDir.files("go.mod", "go.sum"), repoDir.dir("cmd/codexrm-android-p2p"),
+            repoDir.dir("p2p"), repoDir.dir("protocol"), repoDir.dir("securechannel"))
         destination.set(layout.buildDirectory.dir("generated/direct-libs/${if (emulatorQa) "x86_64" else "arm64-v8a"}"))
     }
     onVariants { variant ->

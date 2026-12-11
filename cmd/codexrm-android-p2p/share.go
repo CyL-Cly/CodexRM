@@ -13,8 +13,8 @@ import (
 	"os"
 	"unsafe"
 
-	"github.com/CyL-Cly/CodexRM-Server/p2p"
-	"github.com/CyL-Cly/CodexRM-Server/protocol"
+	"github.com/CyL-Cly/CodexRM/p2p"
+	"github.com/CyL-Cly/CodexRM/protocol"
 	"golang.org/x/sys/unix"
 )
 

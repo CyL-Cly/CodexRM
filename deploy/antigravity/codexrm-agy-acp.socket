@@ -1,0 +1,15 @@
+[Unit]
+Description=Private Antigravity acp socket for CodexRM
+
+[Socket]
+ListenStream=/run/codexrm-agy-agent/acp.sock
+Accept=yes
+SocketUser=root
+SocketGroup=rmagent
+SocketMode=0660
+DirectoryMode=0755
+MaxConnections=12
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -25,9 +25,9 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/CyL-Cly/CodexRM-Server/p2p"
-	"github.com/CyL-Cly/CodexRM-Server/protocol"
-	"github.com/CyL-Cly/CodexRM-Server/securechannel"
+	"github.com/CyL-Cly/CodexRM/p2p"
+	"github.com/CyL-Cly/CodexRM/protocol"
+	"github.com/CyL-Cly/CodexRM/securechannel"
 )
 
 type mobileSession struct {
