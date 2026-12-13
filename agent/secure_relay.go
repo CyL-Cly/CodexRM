@@ -92,6 +92,10 @@ func (a *Agent) removeSecureDevice(client string) error {
 			direct.cancel()
 			delete(a.direct, client)
 		}
+		if pending := a.pendingDirect[client]; pending != nil {
+			pending.cancel()
+			delete(a.pendingDirect, client)
+		}
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

@@ -129,6 +129,7 @@ type Agent struct {
 	writeMu        sync.Mutex
 	eventMu        sync.Mutex
 	direct         map[string]*directSession
+	pendingDirect  map[string]*directSession
 	lanAuth        atomic.Pointer[lanAuthorization]
 	eventClients   map[string]bool  // nil until this RM supplies a routing snapshot
 	relayEvents    *relayEventQueue // protected by eventMu

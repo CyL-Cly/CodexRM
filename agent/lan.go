@@ -133,6 +133,12 @@ func (a *Agent) updateDirectRoster(auth *lanAuthorization, requestedAt time.Time
 			delete(a.direct, client)
 		}
 	}
+	for client, d := range a.pendingDirect {
+		if d.persistent && !d.created.After(requestedAt) && !roster.clients[client] {
+			d.cancel()
+			delete(a.pendingDirect, client)
+		}
+	}
 }
 
 func (a *Agent) serveLAN(ctx context.Context, app *appserver.Client, slots chan struct{}, auth *lanAuthorization, client string, link *p2p.Link) {
@@ -147,6 +153,10 @@ func (a *Agent) serveLAN(ctx context.Context, app *appserver.Client, slots chan 
 	}
 	d := &directSession{id: uuid.NewString(), client: client, ctx: life, cancel: cancel, active: true,
 		persistent: true, created: time.Now(), secureKey: &key, lanAuth: auth, out: make(chan []byte, 8)}
+	if pending := a.pendingDirect[client]; pending != nil {
+		pending.cancel()
+		delete(a.pendingDirect, client)
+	}
 	if old := a.direct[client]; old != nil {
 		old.cancel()
 	} else if len(a.direct) >= protocol.P2PMaxSessions {

@@ -258,18 +258,30 @@ func (a *Agent) directSignalWithKey(ctx, appCtx context.Context, app *appserver.
 	}
 	d := a.direct[env.ClientID]
 	if sig.Kind == protocol.P2PKindStart {
-		if (d != nil && d.persistent && d.live(time.Now())) ||
+		livePersistent := d != nil && d.persistent && d.live(time.Now())
+		if (livePersistent && !sig.Persistent) ||
 			(sig.Persistent && (key == nil || !a.pairedKeyMatches(env.ClientID, *key))) {
 			_ = a.write(conn, protocol.Envelope{Type: protocol.TypeP2P, ClientID: env.ClientID, P2P: protocol.P2P(protocol.P2PKindStop, sig.ID)})
 			return
 		}
-		if d != nil {
-			d.cancel()
-			delete(a.direct, env.ClientID)
-		}
-		if len(a.direct) >= protocol.P2PMaxSessions {
-			_ = a.write(conn, protocol.Envelope{Type: protocol.TypeP2P, ClientID: env.ClientID, P2P: protocol.P2P(protocol.P2PKindStop, sig.ID)})
-			return
+		if livePersistent {
+			if pending := a.pendingDirect[env.ClientID]; pending != nil {
+				pending.cancel()
+				delete(a.pendingDirect, env.ClientID)
+			}
+		} else {
+			if d != nil {
+				d.cancel()
+				delete(a.direct, env.ClientID)
+			}
+			if pending := a.pendingDirect[env.ClientID]; pending != nil {
+				pending.cancel()
+				delete(a.pendingDirect, env.ClientID)
+			}
+			if len(a.direct) >= protocol.P2PMaxSessions {
+				_ = a.write(conn, protocol.Envelope{Type: protocol.TypeP2P, ClientID: env.ClientID, P2P: protocol.P2P(protocol.P2PKindStop, sig.ID)})
+				return
+			}
 		}
 		parent := ctx
 		if sig.Persistent {
@@ -278,14 +290,25 @@ func (a *Agent) directSignalWithKey(ctx, appCtx context.Context, app *appserver.
 		life, cancel := context.WithCancel(parent)
 		d = &directSession{id: sig.ID, client: env.ClientID, secureKey: key, persistent: sig.Persistent, created: time.Now(),
 			ctx: life, cancel: cancel, offer: make(chan protocol.P2PSignal, 1), ready: make(chan struct{}, 1), activate: make(chan struct{}, 1), out: make(chan []byte, 8)}
-		if a.direct == nil {
-			a.direct = map[string]*directSession{}
+		if livePersistent {
+			if a.pendingDirect == nil {
+				a.pendingDirect = map[string]*directSession{}
+			}
+			a.pendingDirect[env.ClientID] = d
+		} else {
+			if a.direct == nil {
+				a.direct = map[string]*directSession{}
+			}
+			a.direct[env.ClientID] = d
 		}
-		a.direct[env.ClientID] = d
 		go a.runDirect(ctx, app, conn, slots, d, *sig)
 		return
 	}
-	if d == nil || d.lanAuth != nil || d.id != sig.ID {
+	isPending := false
+	if pending := a.pendingDirect[env.ClientID]; pending != nil && pending.lanAuth == nil && pending.id == sig.ID {
+		d = pending
+		isPending = true
+	} else if d == nil || d.lanAuth != nil || d.id != sig.ID {
 		return
 	}
 	switch sig.Kind {
@@ -313,6 +336,11 @@ func (a *Agent) directSignalWithKey(ctx, appCtx context.Context, app *appserver.
 			d.lease = time.Now().Add(protocol.P2PLease)
 		}
 	case protocol.P2PKindStop:
+		if isPending {
+			delete(a.pendingDirect, d.client)
+			d.cancel()
+			return
+		}
 		if d.persistent && d.active {
 			return
 		}
@@ -383,13 +411,11 @@ func (a *Agent) runDirect(relayCtx context.Context, app *appserver.Client, conn 
 	case <-d.activate:
 	}
 	a.eventMu.Lock()
-	if a.direct[d.client] != d || attempt.Err() != nil || relayCtx.Err() != nil || signal(protocol.P2P(protocol.P2PKindActive, d.id)) != nil {
+	if !a.activateDirectLocked(d, attempt.Err() != nil || relayCtx.Err() != nil, func() error {
+		return signal(protocol.P2P(protocol.P2PKindActive, d.id))
+	}) {
 		a.eventMu.Unlock()
 		return
-	}
-	d.active = true
-	if !d.persistent {
-		d.lease = time.Now().Add(protocol.P2PLease)
 	}
 	a.eventMu.Unlock()
 	stopRelayWatch()
@@ -397,6 +423,30 @@ func (a *Agent) runDirect(relayCtx context.Context, app *appserver.Client, conn 
 	path := link.Path()
 	log.Printf("p2p direct active state=%s lan=%t ipv6=%t bound=%t channel=%s network=%s adapter=%s", prepared.State(), link.IsLAN(), link.IsIPv6(), link.UsesBoundSource(), path.Channel, path.Network, path.Adapter)
 	a.serveDirectLink(app, slots, d, link, prepared.MarkRelay)
+}
+
+// Caller holds a.eventMu.
+func (a *Agent) activateDirectLocked(d *directSession, canceled bool, sendActive func() error) bool {
+	inDirect := a.direct[d.client] == d
+	inPending := a.pendingDirect[d.client] == d
+	if (!inDirect && !inPending) || canceled || (d.persistent && (d.secureKey == nil || !a.pairedKeyMatches(d.client, *d.secureKey))) || sendActive() != nil {
+		return false
+	}
+	if inPending {
+		delete(a.pendingDirect, d.client)
+		if old := a.direct[d.client]; old != nil && old != d {
+			old.cancel()
+		}
+		if a.direct == nil {
+			a.direct = map[string]*directSession{}
+		}
+		a.direct[d.client] = d
+	}
+	d.active = true
+	if !d.persistent {
+		d.lease = time.Now().Add(protocol.P2PLease)
+	}
+	return true
 }
 
 func (a *Agent) cleanupDirect(d *directSession) {
@@ -408,6 +458,9 @@ func (a *Agent) cleanupDirect(d *directSession) {
 	defer a.eventMu.Unlock()
 	if a.direct[d.client] == d {
 		delete(a.direct, d.client)
+	}
+	if a.pendingDirect[d.client] == d {
+		delete(a.pendingDirect, d.client)
 	}
 }
 
