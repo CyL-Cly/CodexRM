@@ -36,8 +36,8 @@ import org.commonmark.node.FencedCodeBlock
 internal class Markdown(
     context: Context,
     images: MessageImageLoader,
-    download: (ArtifactCard) -> Unit = {},
     onImageFailed: (String) -> Unit = {},
+    download: (ArtifactCard) -> Unit = {},
 ) {
     private var streaming = false
     private var allowVisualizations = false

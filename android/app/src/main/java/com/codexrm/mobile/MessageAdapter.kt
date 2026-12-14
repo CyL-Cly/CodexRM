@@ -40,7 +40,9 @@ internal class MessageAdapter(
     private val expandedGroupMessageIds = HashSet<String>()
     private val failedImageMessages = HashSet<String>()
     private val failedMarkdownImageMessages = HashSet<String>()
-    private fun markdownRenderer() = lazy { Markdown(context, images, download) { failedMarkdownImageMessages.add(it) } }
+    private fun markdownRenderer() = lazy {
+        Markdown(context, images, onImageFailed = { failedMarkdownImageMessages.add(it) }, download = download)
+    }
     private var markdown = markdownRenderer()
     private var streamMarkdown = markdownRenderer()
     private val handler = Handler(Looper.getMainLooper())
