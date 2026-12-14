@@ -60,6 +60,7 @@ internal class PhoneTransferUi(
     private var knownOwner: Device? = null
     private var remote = emptyList<TransferEntry>()
     private var remoteClient: CodexClient? = null
+    private var lastDirectClient: CodexClient? = null
     private var listRequest: Any? = null
     private var finishingBatch = false
     private var active: Active? = null
@@ -311,8 +312,17 @@ internal class PhoneTransferUi(
             if (owner !== knownOwner) error = ""
             knownOwner = owner
             remoteClient = client
+            lastDirectClient = null
             remote = emptyList()
             listRequest = null
+        }
+        val directClient = client?.takeIf { it.usingDirect }
+        if (directClient !== lastDirectClient) {
+            lastDirectClient = directClient
+            if (directClient != null) {
+                retryAfter.evictAll()
+                if (active == null) error = ""
+            }
         }
         render()
         if (!resumed) return

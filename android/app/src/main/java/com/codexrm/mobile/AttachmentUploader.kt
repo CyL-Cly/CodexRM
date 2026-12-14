@@ -7,6 +7,13 @@ import java.io.InputStream
 
 internal const val CHAT_IMAGE_RPC = "codexrm/chatImage/"
 
+internal fun shouldUseRelayChatImage(
+    relayImages: Boolean,
+    usingDirect: Boolean,
+    name: String,
+    mimeType: String,
+): Boolean = relayImages && !usingDirect && AttachmentStore.isRelayImage(name, mimeType)
+
 internal class AttachmentUploader(
     private val store: AttachmentStore,
     private val client: CodexClient,
@@ -21,7 +28,7 @@ internal class AttachmentUploader(
                 JSONObject().put("name", file.string("name")).put("size", file.optLong("size")),
                 { store.localFile(file)?.inputStream() ?: throw IOException("附件已丢失，请重新选择") },
                 { percent -> progress(file, percent) },
-                relayImage = relayImages && AttachmentStore.isRelayImage(file.string("name"), file.string("mimeType")),
+                relayImage = shouldUseRelayChatImage(relayImages, client.usingDirect, file.string("name"), file.string("mimeType")),
             ) { result, error ->
                 if (error != null || result == null) { complete(error ?: IOException("附件上传失败")); return@uploadAttachment }
                 for (field in listOf("id", "name", "size", "path", "mimeType")) file.put(field, result.opt(field))

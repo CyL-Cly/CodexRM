@@ -38,7 +38,9 @@ internal class MessageAdapter(
     private val expanded = HashSet<String>()
     // Any member can keep a group open while streaming or paging changes its boundaries.
     private val expandedGroupMessageIds = HashSet<String>()
-    private fun markdownRenderer() = lazy { Markdown(context, images, download) }
+    private val failedImageMessages = HashSet<String>()
+    private val failedMarkdownImageMessages = HashSet<String>()
+    private fun markdownRenderer() = lazy { Markdown(context, images, download) { failedMarkdownImageMessages.add(it) } }
     private var markdown = markdownRenderer()
     private var streamMarkdown = markdownRenderer()
     private val handler = Handler(Looper.getMainLooper())
@@ -178,6 +180,32 @@ internal class MessageAdapter(
         notifyDataSetChanged()
     }
 
+    fun refreshFailedImages() {
+        if (failedImageMessages.isEmpty() && failedMarkdownImageMessages.isEmpty()) return
+        val imageIds = failedImageMessages.toSet()
+        val markdownIds = failedMarkdownImageMessages.toSet()
+        failedImageMessages.clear()
+        failedMarkdownImageMessages.clear()
+        var changed = false
+        var rerenderStream = false
+        for (message in messages) {
+            if (message.id in markdownIds) {
+                message.rendered = null
+                message.dirty = true
+                streamRows[message.id]?.let {
+                    it.submitted = null
+                    rerenderStream = true
+                }
+                changed = true
+            } else if (message.id in imageIds) {
+                message.dirty = true
+                changed = true
+            }
+        }
+        if (rerenderStream) renderNext()
+        if (changed) notifyDataSetChanged()
+    }
+
     private fun rebuildDisplayRows() {
         val rows = MessageDisplayGrouping.rows(messages, expandedGroupMessageIds)
         displayRows.clear()
@@ -198,6 +226,8 @@ internal class MessageAdapter(
     }
 
     fun replace(values: List<ChatMessage>) {
+        failedImageMessages.clear()
+        failedMarkdownImageMessages.clear()
         values.forEach { it.dirty = true; it.rendered = null }
         setMessages(values)
     }
@@ -218,6 +248,8 @@ internal class MessageAdapter(
     }
     fun add(message: ChatMessage) { messages += message; changed() }
     fun replaceMessage(id: String, message: ChatMessage) {
+        failedImageMessages.remove(id)
+        failedMarkdownImageMessages.remove(id)
         streamRows.remove(id)
         messages.replaceMessage(id, message)
         changed()
@@ -235,14 +267,28 @@ internal class MessageAdapter(
     }
     fun remove(id: String) {
         val index = messages.indexOfFirst { it.id == id }
-        if (index >= 0) { streamRows.remove(id); messages.removeAt(index); changed() }
+        if (index >= 0) {
+            failedImageMessages.remove(id)
+            failedMarkdownImageMessages.remove(id)
+            streamRows.remove(id)
+            messages.removeAt(index)
+            changed()
+        }
     }
     fun setPendingRows(rows: List<ChatMessage>) {
         if (rows == pendingRows) return
         pendingRows = rows
         changed()
     }
-    fun clear() { handler.removeCallbacks(renderTick); streamRows.clear(); messages.clear(); pendingRows = emptyList(); changed() }
+    fun clear() {
+        handler.removeCallbacks(renderTick)
+        failedImageMessages.clear()
+        failedMarkdownImageMessages.clear()
+        streamRows.clear()
+        messages.clear()
+        pendingRows = emptyList()
+        changed()
+    }
     fun message(id: String): ChatMessage? = messages.firstOrNull { it.id == id }
     fun snapshot(): List<ChatMessage> = ArrayList(messages)
     override fun getCount(): Int = displayRows.size
@@ -400,6 +446,7 @@ internal class MessageAdapter(
                         status.visibility = View.GONE
                         preview.setOnClickListener { showImagePreview(context, images, image, bitmap) }
                     }, onFailure = { error ->
+                        failedImageMessages.add(message.id)
                         status.text = "${image.name} · ${error.message.orEmpty()} · 点击重试"
                         media.setOnClickListener { load() }
                     })

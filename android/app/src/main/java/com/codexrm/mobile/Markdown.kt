@@ -37,10 +37,11 @@ internal class Markdown(
     context: Context,
     images: MessageImageLoader,
     download: (ArtifactCard) -> Unit = {},
+    onImageFailed: (String) -> Unit = {},
 ) {
     private var streaming = false
     private var allowVisualizations = false
-    private val imagePlugin = MessageImagesPlugin(context, images)
+    private val imagePlugin = MessageImagesPlugin(context, images, onImageFailed)
     private val markwon = Markwon.builder(context)
         .usePlugin(imagePlugin)
         .usePlugin(VisualizationLinks({ allowVisualizations }, { streaming }))

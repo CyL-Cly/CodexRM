@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -171,4 +172,72 @@ func TestRelayHistoryImageScope(t *testing.T) {
 			t.Fatal("relayed a symlink")
 		}
 	})
+}
+
+func TestRemoteImageAllowsStructuredAndSandboxImagesWithoutFileManagement(t *testing.T) {
+	workspace, artifacts, outside := t.TempDir(), t.TempDir(), t.TempDir()
+	artifacts, err := filepath.EvalSymlinks(artifacts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := filepath.Join(workspace, "agent-state")
+	if err := os.Mkdir(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const png64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII="
+	png, _ := base64.StdEncoding.DecodeString(png64)
+	sandboxImg := filepath.Join(artifacts, "chart.png")
+	unrelated := filepath.Join(outside, "outside.png")
+	for _, path := range []string{
+		filepath.Join(workspace, "viewed.png"),
+		filepath.Join(workspace, "generated.png"),
+		filepath.Join(workspace, "unlisted.png"),
+		sandboxImg,
+		unrelated,
+	} {
+		if err := os.WriteFile(path, png, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mock, err := appserver.StartMock("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mock.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	app, err := appserver.Dial(ctx, "ws://"+mock.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	raw, err := app.Call(ctx, "thread/start", map[string]any{"cwd": workspace})
+	var started struct{ Thread struct{ ID string } }
+	if err != nil || json.Unmarshal(raw, &started) != nil || started.Thread.ID == "" {
+		t.Fatalf("thread/start: %s, %v", raw, err)
+	}
+	thread := started.Thread.ID
+	a := &Agent{cfg: Config{Cwd: workspace, DataDir: private, AllowFileManagement: false}}
+	a.mentionedFiles.addItem(thread, assistantFileItem{Type: "imageView", Path: "viewed.png"})
+	a.mentionedFiles.addItem(thread, assistantFileItem{Type: "imageGeneration", SavedPath: "generated.png"})
+	a.mentionedFiles.addItem(thread, assistantFileItem{Type: "agentMessage", Text: "![chart](<sandbox:" + filepath.ToSlash(sandboxImg) + ">)"})
+
+	for _, path := range []string{"viewed.png", "generated.png"} {
+		got, err := a.remoteImage(ctx, app, map[string]any{"threadId": thread, "path": path, "offset": float64(0)})
+		if err != nil || got.(map[string]any)["data"] != png64 {
+			t.Fatalf("remoteImage(%q) = %v, %v", path, got, err)
+		}
+	}
+	if got, err := a.readMentionedImage(ctx, app, map[string]any{"threadId": thread, "path": sandboxImg, "offset": float64(0)}, artifacts); err != nil || got.(map[string]any)["data"] != png64 {
+		t.Fatalf("readMentionedImage(sandbox) = %v, %v", got, err)
+	}
+	for _, params := range []map[string]any{
+		{"threadId": thread, "path": "unlisted.png", "offset": float64(0)},
+		{"threadId": thread, "path": "viewed.png", "scope": "computer", "offset": float64(0)},
+		{"threadId": thread, "path": unrelated, "offset": float64(0)},
+	} {
+		if _, err := a.remoteImage(ctx, app, params); !errors.Is(err, errFileNotMentioned) {
+			t.Fatalf("remoteImage(%v) = %v, want errFileNotMentioned", params, err)
+		}
+	}
 }

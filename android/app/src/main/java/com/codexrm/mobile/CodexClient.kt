@@ -573,8 +573,8 @@ internal class CodexClient(
                     val wasOnline = online
                     online = true
                     directBecameActive()
-                    reportDirectStatus(directPath)
                     if (!wasOnline) listener.onState(ConnectionState.ONLINE, null)
+                    reportDirectStatus(directPath)
                 }
             } else if (direct === transport && independentLAN) {
                 handle(text, onDirect = true)
@@ -825,7 +825,14 @@ internal class CodexClient(
                 resetDirectStatus()
             }
             main.postDelayed(retryLAN, 1_000)
-        } else if (failure != null) retryAfterDirectFailure(failure, wasActive)
+        } else if (failure != null) {
+            if (survivedRelayLoss && !relayOnline && active && socket != null) {
+                listener.onState(ConnectionState.RECONNECTING, null)
+                resetDirectStatus()
+            } else {
+                retryAfterDirectFailure(failure, wasActive)
+            }
+        }
         if (wasActive && failure != null && online) listener.onDirectFallback()
         if (survivedRelayLoss && failure != null && active && socket == null) scheduleReconnect()
     }

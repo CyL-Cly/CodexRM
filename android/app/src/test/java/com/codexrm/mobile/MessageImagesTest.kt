@@ -121,4 +121,22 @@ class MessageImagesTest {
         assertTrue(MessageImage("https://example.test/preview.png").allowsEarlyCache)
         assertTrue(MessageImage("data:image/png;base64,YQ==").allowsEarlyCache)
     }
+
+    @Test fun imageReadMethodPrefersDirectWhenConnectedAndRelayHistoryWhenRelayed() {
+        assertEquals("codexrm/attachment/read", imageReadMethod(true, usingDirect = true, relayImages = true, relayHistoryImages = true, threadId = "t1"))
+        assertEquals("codexrm/chatImage/read", imageReadMethod(true, usingDirect = false, relayImages = true, relayHistoryImages = true, threadId = "t1"))
+        assertEquals("codexrm/attachment/read", imageReadMethod(true, usingDirect = false, relayImages = false, relayHistoryImages = true, threadId = "t1"))
+
+        assertEquals("codexrm/image/read", imageReadMethod(false, usingDirect = true, relayImages = true, relayHistoryImages = true, threadId = "t1"))
+        assertEquals("codexrm/chatImage/readHistory", imageReadMethod(false, usingDirect = false, relayImages = true, relayHistoryImages = true, threadId = "t1"))
+        assertEquals("codexrm/image/read", imageReadMethod(false, usingDirect = false, relayImages = true, relayHistoryImages = false, threadId = "t1"))
+        assertEquals("codexrm/image/read", imageReadMethod(false, usingDirect = false, relayImages = true, relayHistoryImages = true, threadId = ""))
+    }
+
+    @Test fun chatImageUploadUsesDirectAttachmentRpcWhenP2PActive() {
+        assertTrue(shouldUseRelayChatImage(relayImages = true, usingDirect = false, name = "photo.png", mimeType = "image/png"))
+        assertFalse(shouldUseRelayChatImage(relayImages = true, usingDirect = true, name = "photo.png", mimeType = "image/png"))
+        assertFalse(shouldUseRelayChatImage(relayImages = false, usingDirect = false, name = "photo.png", mimeType = "image/png"))
+        assertFalse(shouldUseRelayChatImage(relayImages = true, usingDirect = false, name = "report.pdf", mimeType = "application/pdf"))
+    }
 }

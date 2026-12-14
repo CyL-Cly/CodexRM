@@ -23,7 +23,21 @@ internal data class ImageEnvironment(
     val localImages: Boolean,
     val relayImages: Boolean = false,
     val threadId: String = "",
+    val relayHistoryImages: Boolean = false,
 )
+
+internal fun imageReadMethod(
+    hasAttachmentId: Boolean,
+    usingDirect: Boolean,
+    relayImages: Boolean,
+    relayHistoryImages: Boolean,
+    threadId: String,
+): String = when {
+    hasAttachmentId -> if (relayImages && !usingDirect) "${CHAT_IMAGE_RPC}read" else "codexrm/attachment/read"
+    usingDirect -> "codexrm/image/read"
+    relayHistoryImages && threadId.isNotEmpty() -> "${CHAT_IMAGE_RPC}readHistory"
+    else -> "codexrm/image/read"
+}
 
 internal class MessageImageLoader(context: Context, private val environment: () -> ImageEnvironment) {
     private val disk = ImageFileCache(File(context.filesDir, "message-images"))
@@ -85,7 +99,8 @@ internal class MessageImageLoader(context: Context, private val environment: () 
                     main.post { finish(result) }
                 } else main.post {
                     if (closed) return@post
-                    readAgent(image, env) { result ->
+                    val currentEnv = environment().takeIf { it.scope == env.scope } ?: env
+                    readAgent(image, currentEnv) { result ->
                         worker.execute {
                             val decoded = result.mapCatching { bytes -> decode(disk.write(key) { it.write(bytes) }) }
                             if (decoded.isFailure) disk.remove(key)
@@ -126,19 +141,27 @@ internal class MessageImageLoader(context: Context, private val environment: () 
     private fun readAgent(image: MessageImage, env: ImageEnvironment, complete: (Result<ByteArray>) -> Unit) {
         val client = env.client
         if (client == null) { complete(Result.failure(IOException("设备未连接"))); return }
-        if (image.attachmentId.isEmpty() && !env.localImages) { complete(Result.failure(IOException("请更新电脑端 Agent 以显示本地图片"))); return }
+        if (image.attachmentId.isEmpty() && !env.localImages && !env.relayHistoryImages) {
+            complete(Result.failure(IOException("请更新电脑端 Agent 以显示本地图片"))); return
+        }
         val output = ByteArrayOutputStream()
         var offset = 0L
         var expectedSize = -1L
         var version = ""
-        val attachmentRead = if (env.relayImages && !client.usingDirect) "${CHAT_IMAGE_RPC}read" else "codexrm/attachment/read"
+        val method = imageReadMethod(
+            hasAttachmentId = image.attachmentId.isNotEmpty(),
+            usingDirect = client.usingDirect,
+            relayImages = env.relayImages,
+            relayHistoryImages = env.relayHistoryImages,
+            threadId = env.threadId,
+        )
         fun chunk() {
             if (closed) return
             val params = JSONObject().put("offset", offset)
-            val method = if (image.attachmentId.isNotEmpty()) {
-                params.put("id", image.attachmentId); attachmentRead
+            if (image.attachmentId.isNotEmpty()) {
+                params.put("id", image.attachmentId)
             } else {
-                params.put("path", image.source).put("cwd", env.cwd).put("threadId", env.threadId).put("version", version); "codexrm/image/read"
+                params.put("path", image.source).put("cwd", env.cwd).put("threadId", env.threadId).put("version", version)
             }
             client.request(method, params) { result, error ->
                 if (closed) return@request

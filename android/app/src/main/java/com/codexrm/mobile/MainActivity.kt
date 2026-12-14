@@ -127,6 +127,8 @@ internal class MainActivity : ComponentActivity() {
     }
     private var connectionDialog: MiuixDialog? = null
     private var dialogDirectStatus: DirectStatus.Connected? = null
+    private var directImagesReady = false
+    private var infoImagesReady = false
     private var updateOperation = 0
     private var pendingUpdate: UpdateChecker.VersionInfo? = null
     private var startupUpdate: UpdateChecker.VersionInfo? = null
@@ -389,9 +391,13 @@ internal class MainActivity : ComponentActivity() {
         attachmentStore = AttachmentStore(this)
         attachmentStore.cleanupStaleFiles()
         imageLoader = MessageImageLoader(this) {
+            val attachments = info.optJSONObject("attachments")
             ImageEnvironment(
                 "${device?.serverUrl.orEmpty().trimEnd('/')}\n${currentAgent()}", currentCwd, client,
-                info.optBoolean("images"), info.optJSONObject("attachments")?.optBoolean("relayImages") == true, currentThreadId,
+                info.optBoolean("images"),
+                attachments?.optBoolean("relayImages") == true,
+                currentThreadId,
+                attachments?.optBoolean("relayHistoryImages") == true,
             )
         }
         workspaceFiles = WorkspaceFileUi(this, { client }, { device }, { supportsFileDownloads() }) {
@@ -1631,6 +1637,8 @@ internal class MainActivity : ComponentActivity() {
         conversationResults.values.forEach { it.dismiss() }
         conversationResults.clear()
         client?.stop(); client = null
+        directImagesReady = false
+        infoImagesReady = false
         updateDirectFiles()
         connectionDialog?.dismiss()
         invalidateSnapshots()
@@ -2129,6 +2137,7 @@ internal class MainActivity : ComponentActivity() {
         generation++; openGeneration++; invalidateSnapshots()
         currentThread = null; currentThreadId = ""; openingThreadId = ""
         currentCwd = store.selectedWorkspace(currentAgent()); info = JSONObject(); workspaceReplyButtonsSupported = false
+        infoImagesReady = false
         workspaceReplyButtonsUpdating = false
         workspaceReplyButtonsChange++
         modelCatalog = ModelCatalog(); selectedModelOption = null
@@ -6908,9 +6917,15 @@ internal class MainActivity : ComponentActivity() {
         if (!management) workspaceFiles.closeManager()
         if (::workspaceFilesButton.isInitialized) workspaceFilesButton.visibility = if (management) View.VISIBLE else View.GONE
         if (::workspaceButton.isInitialized) workspaceButton.isLongClickable = management
+        val directReady = client?.usingDirect == true
+        val imagesReady = online && (info.optBoolean("images") || info.optJSONObject("attachments")?.optBoolean("relayHistoryImages") == true)
+        val retryImages = (directReady && !directImagesReady) || (imagesReady && !infoImagesReady)
+        directImagesReady = directReady
+        infoImagesReady = imagesReady
         if (::adapter.isInitialized) {
             adapter.showUnlinkedFileCards = directFilesAvailable()
-            adapter.showFileCards = client?.usingDirect == true && supportsFileDownloads()
+            adapter.showFileCards = directReady && supportsFileDownloads()
+            if (retryImages) adapter.refreshFailedImages()
         }
     }
     private fun loadVisualization(ref: VisualizationRef, done: (String?, String?) -> Unit) {

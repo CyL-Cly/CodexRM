@@ -52,11 +52,33 @@ func (a *Agent) remoteImage(ctx context.Context, app *appserver.Client, params m
 	if a.allowsFileManagement() {
 		return a.readImage(params)
 	}
-	base, path, err := a.mentionedFileLocation(ctx, app, params)
+	return a.readMentionedImage(ctx, app, params, sandboxImageRoot)
+}
+
+func (a *Agent) readMentionedImage(ctx context.Context, app *appserver.Client, params map[string]any, artifacts string) (any, error) {
+	thread, _ := params["threadId"].(string)
+	path, _ := params["path"].(string)
+	path = mentionedPathKey(path)
+	if app == nil || !a.supportsDirectFiles() || params["scope"] == "computer" || path == "" || !a.mentionedFiles.containsImage(thread, path) {
+		return nil, errFileNotMentioned
+	}
+	if filepath.IsAbs(artifacts) && filepath.IsAbs(path) && pathInside(artifacts, path) {
+		// Do not let a symlink reconfigure the allowed output root.
+		base, err := filepath.EvalSymlinks(artifacts)
+		if err != nil || base != artifacts {
+			return nil, fmt.Errorf("无法打开图片输出目录")
+		}
+		rel, err := localDirectFilePath(base, path)
+		if err != nil || rel == "." {
+			return nil, fmt.Errorf("无效的图片路径")
+		}
+		return a.readRootedImage(base, rel, params)
+	}
+	base, rel, err := threadWorkspaceFile(ctx, app, thread, path)
 	if err != nil {
 		return nil, err
 	}
-	return a.readRootedImage(base, path, params)
+	return a.readRootedImage(base, rel, params)
 }
 
 func (a *Agent) readRootedImage(base, path string, params map[string]any) (any, error) {

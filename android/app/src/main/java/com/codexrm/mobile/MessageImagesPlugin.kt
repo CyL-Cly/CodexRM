@@ -27,7 +27,11 @@ import org.commonmark.node.Link
 import java.util.Collections
 import java.util.WeakHashMap
 
-internal class MessageImagesPlugin(private val context: Context, private val images: MessageImageLoader) : AbstractMarkwonPlugin() {
+internal class MessageImagesPlugin(
+    private val context: Context,
+    private val images: MessageImageLoader,
+    private val onImageFailed: (String) -> Unit = {},
+) : AbstractMarkwonPlugin() {
     var messageId = ""
     private val sources = Collections.synchronizedMap(WeakHashMap<AsyncDrawable, MessageImage>())
     private val requests = WeakHashMap<AsyncDrawable, Any>()
@@ -45,7 +49,10 @@ internal class MessageImagesPlugin(private val context: Context, private val ima
                         // Empty bounds otherwise collapse an already decoded image.
                         setBounds(0, 0, intrinsicWidth, intrinsicHeight)
                     } },
-                    onFailure = { label("图片无法显示，点击查看详情") },
+                    onFailure = {
+                        if (image.messageId.isNotEmpty()) onImageFailed(image.messageId)
+                        label("图片无法显示，点击查看详情")
+                    },
                 ))
             }
         }
