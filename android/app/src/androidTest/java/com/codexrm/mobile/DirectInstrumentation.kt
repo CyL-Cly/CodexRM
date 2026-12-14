@@ -94,15 +94,19 @@ class DirectInstrumentation : Instrumentation() {
             val code = requireNotNull(args.getString("pair"))
             val rounds = (args.getString("rounds")?.toIntOrNull() ?: 20).coerceIn(1, 200)
             val expectedDirect = args.getString("expect") != "relay"
-            val request = Request.Builder().url(url.trimEnd('/') + "/api/v1/client/claim")
-                .post(JSONObject().put("code", code).put("deviceType", "android")
-                    .put("clientName", "P2P QA").toString().toRequestBody("application/json".toMediaType())).build()
-            val claim = OkHttpClient().newCall(request).execute().use {
-                check(it.isSuccessful) { "Pairing error: HTTP " + it.code }
-                JSONObject(it.body?.string().orEmpty())
+            val device = if (code.startsWith("rm2.")) {
+                SecureRelayCheck.pair(args)
+            } else {
+                val request = Request.Builder().url(url.trimEnd('/') + "/api/v1/client/claim")
+                    .post(JSONObject().put("code", code).put("deviceType", "android")
+                        .put("clientName", "P2P QA").toString().toRequestBody("application/json".toMediaType())).build()
+                val claim = OkHttpClient().newCall(request).execute().use {
+                    check(it.isSuccessful) { "Pairing error: HTTP " + it.code }
+                    JSONObject(it.body?.string().orEmpty())
+                }
+                val agent = claim.getJSONObject("agent")
+                Device(claim.getString("clientId"), claim.getString("token"), url, agent.getString("agentId"), agent.optString("serverName", "P2P QA"))
             }
-            val agent = claim.getJSONObject("agent")
-            val device = Device(claim.getString("clientId"), claim.getString("token"), url, agent.getString("agentId"), agent.optString("serverName", "P2P QA"))
             if (transferMode == "seed") {
                 DeviceStore(targetContext).apply { save(listOf(device)); selectedId = device.agentId; legacySystemWarningShown = true }
                 for (pref in listOf("secure_devices", "ui_state")) {
