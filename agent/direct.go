@@ -121,13 +121,33 @@ func (q *relayEventQueue) enqueue(env protocol.Envelope) {
 		return
 	}
 	if len(env.Message) > protocol.MaxEnvelopeSize {
-		log.Print("discarded relay event exceeding the wire limit")
+		if relayStreamingPreview(env) {
+			log.Print("discarded streaming preview exceeding the wire limit")
+			return
+		}
+		q.overflowed = true
+		log.Print("critical relay event exceeds the wire limit: reconnecting to resync")
+		if q.conn != nil {
+			_ = q.conn.Close()
+		}
 		return
 	}
 	env.Message, _ = protocol.WithoutInlineFiles(env.Message)
 	frame, err := json.Marshal(env)
-	if err != nil || len(frame) > protocol.MaxEnvelopeSize {
-		log.Print("discarded relay event exceeding the wire limit")
+	if err != nil {
+		log.Printf("discarded invalid relay event: %v", err)
+		return
+	}
+	if len(frame) > protocol.MaxEnvelopeSize {
+		if relayStreamingPreview(env) {
+			log.Print("discarded streaming preview exceeding the wire limit")
+			return
+		}
+		q.overflowed = true
+		log.Print("critical relay event exceeds the wire limit: reconnecting to resync")
+		if q.conn != nil {
+			_ = q.conn.Close()
+		}
 		return
 	}
 	size := int64(len(frame))
@@ -166,12 +186,17 @@ func (a *Agent) writeEncryptedRelayEvents(ctx context.Context, queue *relayEvent
 		case frame := <-queue.frames:
 			var err error
 			if secured != nil {
-				secured.publish(frame)
+				err = secured.publish(frame)
 			} else {
 				err = a.writeRelayFrame(queue.conn, frame)
 			}
 			queue.bytes.Add(-int64(len(frame)))
 			if err != nil {
+				// A critical event may not fit the secure channel. Force the RM
+				// session to reconnect so clients recover from a fresh snapshot.
+				if queue.conn != nil {
+					_ = queue.conn.Close()
+				}
 				return
 			}
 		}

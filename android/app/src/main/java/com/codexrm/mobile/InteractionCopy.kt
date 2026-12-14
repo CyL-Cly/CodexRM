@@ -27,6 +27,8 @@ internal data class SendUiState(
 )
 
 internal object InteractionCopy {
+    const val DEVICE_ACTIONS_LABEL = "管理设备"
+
     fun home(online: Boolean, syncing: Boolean, cwd: String): HomeGuidance = when {
         !online -> HomeGuidance(
             "设备未连接。选择工作设备，或重试当前连接。",

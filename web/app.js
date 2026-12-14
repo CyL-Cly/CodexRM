@@ -145,9 +145,11 @@ function workspaceView() {
   view.collapsed ||= {};
   return view;
 }
+function windowsWorkspace() {
+  return (state.info?.os || currentDevice()?.agent?.os) === "windows";
+}
 function pathKey(path = "") {
-  const windows = state.info?.os === "windows";
-  let value = windows ? path.replaceAll("\\", "/").toLowerCase() : path;
+  let value = windowsWorkspace() ? path.replaceAll("\\", "/").toLowerCase() : path;
   return value.replace(/\/+$/, "") || "/";
 }
 function selectedCwd() {
@@ -159,21 +161,37 @@ function draftKey() {
     ? `${state.selected}:thread:${state.current.id}`
     : `${state.selected}:workspace:${pathKey(selectedCwd())}`;
 }
+function legacyWorkspaceDraftKey() {
+  if (!state.selected || state.current?.id || !windowsWorkspace()) return "";
+  const path = selectedCwd();
+  const legacy = `${state.selected}:workspace:${path.replace(/\/+$/, "") || "/"}`;
+  return legacy === `${state.selected}:workspace:${pathKey(path)}` ? "" : legacy;
+}
+function persistDrafts() {
+  try { localStorage.setItem("codexrm.drafts.v1", JSON.stringify(state.drafts)); } catch {}
+}
 function writeDraft(key, value) {
   if (!key) return;
+  const legacy = key === draftKey() ? legacyWorkspaceDraftKey() : "";
   delete state.drafts[key];
+  if (legacy) delete state.drafts[legacy];
   if (value) state.drafts[key] = value;
   const keys = Object.keys(state.drafts);
   for (const old of keys.slice(0, Math.max(0, keys.length - 50))) delete state.drafts[old];
-  try {
-    localStorage.setItem("codexrm.drafts.v1", JSON.stringify(state.drafts));
-  } catch {}
+  persistDrafts();
 }
 function saveDraft() {
   writeDraft(draftKey(), $("prompt").value);
 }
 function restoreDraft() {
-  $("prompt").value = state.drafts[draftKey()] || "";
+  const key = draftKey();
+  const legacy = legacyWorkspaceDraftKey();
+  if (legacy && state.drafts[legacy] !== undefined) {
+    if (state.drafts[key] === undefined) state.drafts[key] = state.drafts[legacy];
+    delete state.drafts[legacy];
+    persistDrafts();
+  }
+  $("prompt").value = state.drafts[key] || "";
   renderAttachments();
   resizePrompt();
 }
@@ -3147,13 +3165,13 @@ function renderMessages() {
     return block;
   };
   if (state.historyCursor)
-    addBlock("history", '<button class="text-button" id="older-turns" data-focus-id="older-turns">???????</button>');
+    addBlock("history", '<button class="text-button" id="older-turns" data-focus-id="older-turns">加载更早的消息</button>');
   if (state.readOnly)
-    addBlock("notice", '<div class="turn-status">??????? Codex ??????????????????????????????' +
-      (canCloseCodexDesktop() ? ' <button class="text-button" id="close-codex-from-thread" data-focus-id="close-codex-from-thread">???? Codex</button>' : '') +
+    addBlock("notice", '<div class="turn-status">此会话由另一个 Codex 实例运行，请先结束原会话或新建会话' +
+      (canCloseCodexDesktop() ? ' <button class="text-button" id="close-codex-from-thread" data-focus-id="close-codex-from-thread">关闭桌面 Codex</button>' : '') +
       '</div>');
   else if (state.detached)
-    addBlock("notice", '<div class="turn-status">?????????????????</div>');
+    addBlock("notice", '<div class="turn-status">会话已分离，正在同步最新状态</div>');
   const rendered = new Map();
   for (const turn of state.turns) {
     const turnItems = turn.items || [];
@@ -3172,15 +3190,15 @@ function renderMessages() {
       }
     }
     if (turn.codexrmHistoryOmitted)
-      addBlock(`omitted:${turn.id}`, '<div class="turn-status">?????????? Codex ??????????</div>');
+      addBlock(`omitted:${turn.id}`, '<div class="turn-status">部分历史记录已被 Codex 省略，无法完整显示</div>');
     if (turn.error)
       addBlock(`error:${turn.id}`, `<div class="error-message">${escapeHTML(turn.error.message || JSON.stringify(turn.error))}</div>`);
     if (status === "interrupted")
-      addBlock(`status:${turn.id}`, '<div class="turn-status">?????</div>');
+      addBlock(`status:${turn.id}`, '<div class="turn-status">任务已中断</div>');
     else if (state.readOnly && status === "inProgress")
-      addBlock(`status:${turn.id}`, '<div class="turn-status">?????????? ? ?????</div>');
+      addBlock(`status:${turn.id}`, '<div class="turn-status">任务正在运行 · 只读模式</div>');
     else if (state.readOnly && status === "unknown")
-      addBlock(`status:${turn.id}`, '<div class="turn-status">????????? ? ?????</div>');
+      addBlock(`status:${turn.id}`, '<div class="turn-status">任务状态未知 · 只读模式</div>');
   }
   if (!sameThread) root.replaceChildren();
   syncMessageBlocks(root, blocks, messageRender.blocks);
@@ -3686,8 +3704,8 @@ async function submit(event, mode = "auto") {
   const originalKey = draftKey();
   const original = continuing ? text : $("prompt").value;
   const creating = !state.current;
-  const operation = creating ? { originalKey, original, files, cancelled: false, restored: false, turnStarted: false } : null;
   const pendingSend = stageOutbox(original, files, mode, interrupted?.id);
+  const operation = creating ? { originalKey, original, files, pendingSend, cancelled: false, restored: false, turnStarted: false } : null;
   state.sending = true;
   if (creating) {
     state.creating = operation;
@@ -3780,10 +3798,7 @@ async function submit(event, mode = "auto") {
       throw error;
     }
   } catch (error) {
-    if (operation?.cancelled) {
-      clearOutbox(pendingSend);
-      restoreCreatingDraft(operation);
-    } else if (!error.uncertain) {
+    if (!error.uncertain) {
       clearOutbox(pendingSend);
       if (creating) restoreCreatingDraft(operation);
     }

@@ -295,13 +295,16 @@ func (r *encryptedRelay) directKey(client string) *securechannel.Key {
 	return &key
 }
 
-func (r *encryptedRelay) publish(plain []byte) {
+func (r *encryptedRelay) publish(plain []byte) error {
+	if len(plain) > securechannel.MaxPlaintext {
+		return errors.New("secure relay payload too large")
+	}
 	var e struct {
 		ClientID   string
 		SkipDirect []string
 	}
-	if json.Unmarshal(plain, &e) != nil {
-		return
+	if err := json.Unmarshal(plain, &e); err != nil {
+		return err
 	}
 	skip := make(map[string]bool)
 	if len(e.SkipDirect) > 0 {
@@ -319,7 +322,10 @@ func (r *encryptedRelay) publish(plain []byte) {
 	defer r.mu.Unlock()
 	for client, s := range r.active {
 		if !skip[client] && (e.ClientID == "" || e.ClientID == client) {
-			_ = r.writeData(client, s, plain)
+			if err := r.writeData(client, s, plain); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }

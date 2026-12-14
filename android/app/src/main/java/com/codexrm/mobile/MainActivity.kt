@@ -4553,7 +4553,7 @@ internal class MainActivity : ComponentActivity() {
                     endActions = { RadioButton(selected = selected, onClick = null) },
                     modifier = Modifier.combinedClickable(
                         onClick = { close(); selectDevice(item, closeSidebarAfter = false) },
-                        onLongClickLabel = "管理设备",
+                        onLongClickLabel = InteractionCopy.DEVICE_ACTIONS_LABEL,
                         onLongClick = { scheduleDeviceActions(item) },
                     ),
                 )
@@ -4562,7 +4562,7 @@ internal class MainActivity : ComponentActivity() {
                 endActions = { RadioButton(selected = device?.agentId == LocalCodex.AGENT, onClick = null) },
                 modifier = Modifier.combinedClickable(
                     onClick = { close(); chooseLocalCodex() },
-                    onLongClickLabel = "????",
+                    onLongClickLabel = InteractionCopy.DEVICE_ACTIONS_LABEL,
                     onLongClick = { scheduleDeviceActions(localCodexDevice) },
                 ))
             BasicComponent(title = "添加新设备", onClick = { close(); showPair() })

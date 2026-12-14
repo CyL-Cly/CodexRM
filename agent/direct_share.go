@@ -113,6 +113,9 @@ func (a *Agent) clearDirectShares(d *directSession) {
 	defer a.attachmentMu.Unlock()
 	for id, upload := range a.uploads {
 		if upload.Owner == d.client && upload.DirectID == d.id && !upload.Receiving {
+			if upload.Saved != nil && upload.TransferID != "" {
+				continue
+			}
 			a.removeDirectShare(id, upload)
 		}
 	}

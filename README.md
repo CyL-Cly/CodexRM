@@ -440,7 +440,7 @@ Agent 还提供 `codexrm/workspace/list`、`codexrm/workspace/add`、`codexrm/wo
 
 ## 贡献与安全
 
-欢迎通过 Issue 和 Pull Request 参与。安全漏洞请使用 GitHub 仓库的私密漏洞报告渠道，避免公开凭据或未修复的漏洞细节。仓库只跟踪根目录的 `README.md`，其余 Markdown 文档保存在本地。
+欢迎通过 Issue 和 Pull Request 参与。安全漏洞请使用 GitHub 仓库的私密漏洞报告渠道，避免公开凭据或未修复的漏洞细节。仓库跟踪根目录的 `README.md` 以及 `.gitignore` 显式放行的文档；当前还包括 `docs/agent.md`、`docs/server.md`、`docs/website.md`、`docs/antigravity.md` 和 `deploy/codexrm-nat-stun-pair.md`，其余 Markdown 文档默认保存在本地。
 
 ## 许可证
 

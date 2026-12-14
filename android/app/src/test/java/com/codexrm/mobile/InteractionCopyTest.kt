@@ -6,6 +6,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InteractionCopyTest {
+    @Test fun `paired and local devices expose a readable long press action`() {
+        assertEquals("管理设备", InteractionCopy.DEVICE_ACTIONS_LABEL)
+        assertTrue(!InteractionCopy.DEVICE_ACTIONS_LABEL.contains("?"))
+    }
+
     @Test fun `home guidance exposes the next useful action`() {
         val offline = InteractionCopy.home(online = false, syncing = false, cwd = "")
         assertEquals(HomeAction.CHOOSE_DEVICE, offline.primaryAction)

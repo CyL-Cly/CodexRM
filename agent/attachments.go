@@ -33,18 +33,20 @@ type attachment struct {
 }
 
 type attachmentUpload struct {
-	File         attachment
-	Owner        string
-	Offset       int64
-	Updated      time.Time
-	Downloads    string
-	Sender       string
-	DirectID     string
-	Streamed     bool
-	Receiving    bool
-	ChatImage    bool
-	TransferID   string
-	BatchID      string
+	File       attachment
+	Owner      string
+	Offset     int64
+	Updated    time.Time
+	Downloads  string
+	Sender     string
+	DirectID   string
+	Streamed   bool
+	Receiving  bool
+	ChatImage  bool
+	TransferID string
+	BatchID    string
+	// Saved retains the final destination until its retry receipt is durable.
+	Saved        *attachment
 	AbortReceive func()
 	Aborted      bool
 }
@@ -149,6 +151,9 @@ func (a *Agent) attachmentRPC(owner, method string, params map[string]any, direc
 		}
 	}
 	for id, upload := range a.uploads {
+		if upload.Saved != nil && upload.TransferID != "" {
+			continue
+		}
 		if !upload.Receiving && time.Since(upload.Updated) > 30*time.Minute {
 			_ = os.Remove(upload.File.Path + ".part")
 			_ = os.Remove(filepath.Dir(upload.File.Path))
@@ -185,10 +190,18 @@ func (a *Agent) attachmentRPC(owner, method string, params map[string]any, direc
 				if !errors.Is(err, os.ErrNotExist) {
 					return nil, err
 				}
-				for _, pending := range a.uploads {
-					if pending.Owner == owner && pending.TransferID == transferID {
+				for uploadID, pending := range a.uploads {
+					if pending.Owner != owner || pending.TransferID != transferID {
+						continue
+					}
+					if pending.Saved == nil {
 						return nil, errors.New("文件仍在发送，请稍后重试")
 					}
+					file, err := a.commitDesktopShare(owner, uploadID, pending)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]any{"alreadySaved": true, "name": file.Name, "size": file.Size}, nil
 				}
 			}
 
@@ -309,6 +322,11 @@ func (a *Agent) attachmentRPC(owner, method string, params map[string]any, direc
 	upload.Updated = time.Now()
 	switch method {
 	case "codexrm/attachment/abort":
+		if upload.Saved != nil && upload.TransferID != "" {
+			// The phone aborts after any finish error. The file is already in
+			// Downloads, so retain it for a receipt retry instead of reuploading.
+			return map[string]any{}, nil
+		}
 		if err := os.Remove(upload.File.Path + ".part"); err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
@@ -350,23 +368,10 @@ func (a *Agent) attachmentRPC(owner, method string, params map[string]any, direc
 			return nil, fmt.Errorf("附件尚未上传完成")
 		}
 		if upload.Downloads != "" {
-			file, err := finishDesktopShare(upload)
+			file, err := a.commitDesktopShare(owner, id, upload)
 			if err != nil {
 				return nil, err
 			}
-			delete(a.uploads, id)
-			if err := a.recordReceivedPhoneFile(file, upload.Sender); err != nil {
-				log.Printf("保存文件接收记录: %v", err)
-			}
-			if upload.TransferID != "" {
-				if err := a.savePhoneReceipt(owner, upload.TransferID, file); err != nil {
-					return nil, fmt.Errorf("文件仍在发送，请稍后重试????%w", err)
-				}
-			}
-
-			a.receiveBatches.record(receiveBatchKey{owner, upload.BatchID}, upload.Sender,
-				desktop.ReceivedFile{Name: file.Name, Path: file.Path, Size: file.Size}, receiveBatchIdle, desktop.ShowReceivedFiles)
-			file.Path = ""
 			return file, nil
 		}
 		f, err := os.Open(upload.File.Path + ".part")
@@ -403,6 +408,35 @@ func (a *Agent) attachmentRPC(owner, method string, params map[string]any, direc
 	default:
 		return nil, fmt.Errorf("unknown attachment method: %s", method)
 	}
+}
+
+// commitDesktopShare keeps a moved file associated with its transfer ID until
+// the receipt is durable. Both finish and begin can then retry without moving
+// the same bytes to a second conflict-suffixed destination.
+func (a *Agent) commitDesktopShare(owner, id string, upload *attachmentUpload) (attachment, error) {
+	file := upload.Saved
+	if file == nil {
+		saved, err := finishDesktopShare(upload)
+		if err != nil {
+			return attachment{}, err
+		}
+		upload.Saved = &saved
+		file = &saved
+	}
+	if upload.TransferID != "" {
+		if err := a.savePhoneReceipt(owner, upload.TransferID, *file); err != nil {
+			return attachment{}, fmt.Errorf("保存接收回执: %w", err)
+		}
+	}
+	if err := a.recordReceivedPhoneFile(*file, upload.Sender); err != nil {
+		log.Printf("保存文件接收记录: %v", err)
+	}
+	a.receiveBatches.record(receiveBatchKey{owner, upload.BatchID}, upload.Sender,
+		desktop.ReceivedFile{Name: file.Name, Path: file.Path, Size: file.Size}, receiveBatchIdle, desktop.ShowReceivedFiles)
+	delete(a.uploads, id)
+	result := *file
+	result.Path = ""
+	return result, nil
 }
 
 func finishDesktopShare(upload *attachmentUpload) (attachment, error) {

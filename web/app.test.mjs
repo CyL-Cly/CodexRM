@@ -320,6 +320,39 @@ test("operation events and history pagination patch blocks without remounting ex
   assert.equal(olderButton.parentNode, null);
 });
 
+test("history, detached, read-only and interrupted states use readable Chinese copy", () => {
+  const { app, elements } = newThreadApp();
+  Object.assign(app.state, {
+    current: { id: "thread", codexrmTurnStates: { stopped: "interrupted", running: "inProgress" } }, historyCursor: "earlier", readOnly: true,
+    info: { cwd: "/project", closeCodexDesktop: true },
+    turns: [
+      { id: "omitted", status: "completed", codexrmHistoryOmitted: true, items: [] },
+      { id: "stopped", status: "interrupted", items: [] },
+      { id: "running", status: "inProgress", items: [] },
+      { id: "unknown", status: "unknown", items: [] },
+    ],
+  });
+  app.renderMessages();
+  const readOnly = elements.get("messages").innerHTML;
+  for (const text of [
+    "加载更早的消息",
+    "此会话由另一个 Codex 实例运行，请先结束原会话或新建会话",
+    "关闭桌面 Codex",
+    "部分历史记录已被 Codex 省略，无法完整显示",
+    "任务已中断",
+    "任务正在运行 · 只读模式",
+    "任务状态未知 · 只读模式",
+  ]) assert.ok(readOnly.includes(text), `missing status copy: ${text}`);
+  assert.doesNotMatch(readOnly, /\?\?\?/);
+
+  app.state.readOnly = false;
+  app.state.detached = true;
+  app.renderMessages();
+  const detached = elements.get("messages").innerHTML;
+  assert.match(detached, /会话已分离，正在同步最新状态/);
+  assert.doesNotMatch(detached, /\?\?\?/);
+});
+
 test("429 exhaustion enables Continue in the same thread and suppresses duplicate clicks", async () => {
   const { app, context, elements } = newThreadApp();
   const thread = { id: "existing-thread", cwd: "/project", turns: [{ id: "original-turn", status: "inProgress", items: [] }] };
@@ -1923,6 +1956,58 @@ test("drafts survive workspace switches and reloads without crossing threads", a
   assert.equal(JSON.parse(storage.get("codexrm.drafts.v1"))["device:thread:thread-one"], undefined);
 });
 
+test("Windows offline drafts keep one workspace key and migrate legacy raw paths", () => {
+  const rawPath = String.raw`D:\Work\Proj`;
+  const canonicalKey = "device:workspace:d:/work/proj";
+  const legacyKey = `device:workspace:${rawPath}`;
+  const storage = new Map();
+  const { app, elements } = loadApp(storage);
+  Object.assign(app.state, {
+    selected: "device",
+    devices: [{ token: "token", agent: { agentId: "device", os: "windows" } }],
+    info: null,
+    workspaceViews: { device: { selected: rawPath } },
+  });
+  elements.get("prompt").value = "offline draft";
+  app.resizePrompt();
+  assert.deepEqual(Object.keys(JSON.parse(storage.get("codexrm.drafts.v1"))), [canonicalKey]);
+  app.state.info = { os: "windows", cwd: rawPath };
+  app.restoreDraft();
+  assert.equal(elements.get("prompt").value, "offline draft");
+  app.resizePrompt();
+  assert.deepEqual(Object.keys(JSON.parse(storage.get("codexrm.drafts.v1"))), [canonicalKey]);
+
+  const legacyStorage = new Map([["codexrm.drafts.v1", JSON.stringify({ [legacyKey]: "legacy offline draft" })]]);
+  const migrated = loadApp(legacyStorage);
+  Object.assign(migrated.app.state, {
+    selected: "device",
+    devices: [{ token: "token", agent: { agentId: "device", os: "windows" } }],
+    info: null,
+    workspaceViews: { device: { selected: rawPath } },
+  });
+  migrated.app.restoreDraft();
+  assert.equal(migrated.elements.get("prompt").value, "legacy offline draft");
+  migrated.app.state.info = { os: "windows", cwd: rawPath };
+  migrated.app.restoreDraft();
+  assert.equal(migrated.elements.get("prompt").value, "legacy offline draft");
+  const migratedDrafts = JSON.parse(legacyStorage.get("codexrm.drafts.v1"));
+  assert.equal(migratedDrafts[canonicalKey], "legacy offline draft");
+  assert.equal(migratedDrafts[legacyKey], undefined);
+
+  const linux = loadApp(new Map());
+  Object.assign(linux.app.state, {
+    selected: "device",
+    devices: [{ token: "token", agent: { agentId: "device", os: "linux" } }],
+    info: null,
+    workspaceViews: { device: { selected: "/Work/Proj" } },
+  });
+  linux.elements.get("prompt").value = "case sensitive";
+  linux.app.resizePrompt();
+  const linuxDrafts = JSON.parse(linux.context.localStorage.getItem("codexrm.drafts.v1"));
+  assert.equal(linuxDrafts["device:workspace:/Work/Proj"], "case sensitive");
+  assert.equal(linuxDrafts["device:workspace:/work/proj"], undefined);
+});
+
 test("failed sends restore drafts and successful sends clear them", async () => {
   const storage = new Map();
   const { app, context, elements } = loadApp(storage);
@@ -1968,6 +2053,52 @@ test("an uncertain send keeps the outbox record and never restores an ambiguous 
   assert.equal(prompt.value, "", "ambiguous text must not be restored into the composer");
   assert.equal(elements.get("connection-notice").hidden, false);
   assert.match(elements.get("connection-notice-text").textContent, /发送状态未确认/);
+});
+
+test("disconnect during thread/start keeps the unconfirmed outbox and never restores the original", async () => {
+  const { app, elements, sockets } = connectionApp();
+  const socket = sockets[0];
+  socket.open();
+  socket.receive({ type: "welcome", status: "connected" });
+  Object.assign(app.state, { online: true, loaded: true, info: { cwd: "/project" }, current: null });
+  const prompt = elements.get("prompt");
+  prompt.value = "possibly created";
+  app.resizePrompt();
+  const sending = app.submit();
+  const request = socket.sent.find((envelope) => envelope.message?.method === "thread/start");
+  assert.ok(request, "thread/start must still be in flight");
+  prompt.value = "newer draft";
+  app.resizePrompt();
+  app.disconnectSocket();
+  await sending;
+  assert.equal(app.state.outbox.length, 1);
+  assert.equal(app.state.outbox[0].text, "possibly created");
+  assert.equal(app.state.outbox[0].threadId, null);
+  assert.equal(prompt.value, "newer draft");
+  assert.doesNotMatch(prompt.value, /possibly created/);
+  assert.equal(elements.get("connection-notice").hidden, false);
+  assert.match(elements.get("connection-notice-text").textContent, /发送状态未确认.*不会自动重发/);
+});
+
+test("a late thread/start result after disconnect only binds the outbox", async () => {
+  const { app, context, elements } = newThreadApp();
+  const started = deferred();
+  const calls = [];
+  context.rpc = (method) => { calls.push(method); return started.promise; };
+  elements.get("prompt").value = "possibly created";
+  app.resizePrompt();
+  const sending = app.submit();
+  elements.get("prompt").value = "newer draft";
+  app.resizePrompt();
+  app.disconnectSocket();
+  started.resolve({ thread: { id: "created", cwd: "/project", turns: [] } });
+  await sending;
+  assert.deepEqual(calls, ["thread/start"], "a late result must not start the first turn");
+  assert.equal(app.state.outbox.length, 1);
+  assert.equal(app.state.outbox[0].threadId, "created");
+  assert.equal(app.state.outbox[0].draftKey, "device:thread:created");
+  assert.equal(elements.get("prompt").value, "newer draft");
+  assert.equal(app.state.drafts["device:workspace:/project"], "newer draft");
 });
 
 test("the Agent's unknown-outcome response preserves the outbox while a rejection restores the draft", async () => {
@@ -2611,7 +2742,7 @@ test("thread/start and first-turn failures restore both the original and newer d
   }
 });
 
-test("opening another thread cancels only the pending creation and ignores its late result", async () => {
+test("opening another thread preserves the pending creation and ignores its late result", async () => {
   const { app, context, elements } = newThreadApp();
   const started = deferred();
   const calls = [];
@@ -2633,7 +2764,9 @@ test("opening another thread cancels only the pending creation and ignores its l
   await sending;
   assert.equal(app.state.current.id, "other");
   assert.equal(calls.includes("turn/start"), false);
-  assert.equal(app.state.drafts["device:workspace:/project"], "original message\n\nnew draft");
+  assert.equal(app.state.outbox.length, 1);
+  assert.equal(app.state.outbox[0].threadId, "created");
+  assert.equal(app.state.drafts["device:workspace:/project"], "new draft");
   assert.equal(app.state.drafts["device:thread:other"], undefined);
 });
 
