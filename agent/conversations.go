@@ -118,7 +118,7 @@ func (a *Agent) emptyForks(method, id string, raw json.RawMessage) map[string]co
 		}
 		fork.Archived = method == "thread/archive"
 		forks[id] = fork
-	case "turn/start":
+	case "turn/start", "thread/delete":
 		if _, ok := forks[id]; !ok {
 			return forks
 		}

@@ -5,7 +5,7 @@ if [ "$(id -u)" -ne 0 ] || [ "$#" -ne 2 ] || [ ! -f "$1" ] || [ ! -f "$2" ]; the
   exit 2
 fi
 base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-units='codexrm-agy-agent.service codexrm-agy-acp.socket codexrm-agy-acp@.service codexrm-agy-history.socket codexrm-agy-history@.service codexrm-agy-quota.socket codexrm-agy-quota@.service codexrm-agy-models.socket codexrm-agy-models@.service'
+units='codexrm-agy-agent.service codexrm-agy-acp.socket codexrm-agy-acp@.service codexrm-agy-history.socket codexrm-agy-history@.service codexrm-agy-delete.socket codexrm-agy-delete@.service codexrm-agy-quota.socket codexrm-agy-quota@.service codexrm-agy-models.socket codexrm-agy-models@.service'
 opt=/opt/codexrm-agy-agent
 etc=/etc/codexrm-agy-agent
 state=/var/lib/codexrm-agy-agent

@@ -86,9 +86,14 @@ func (cfg Config) connect(ctx context.Context) (*Client, error) {
 	}
 	c := newClient(stream, cfg.SkipPermissions, wait)
 	var initialized struct {
+		AgentInfo         struct{ Name string }
 		ProtocolVersion   int `json:"protocolVersion"`
 		AgentCapabilities struct {
+			LoadSession         bool
+			Meta                forkMeta `json:"_meta"`
 			SessionCapabilities struct {
+				Close  *struct{}
+				Fork   *struct{}
 				Resume *struct{} `json:"resume"`
 			} `json:"sessionCapabilities"`
 			PromptCapabilities struct {
@@ -108,6 +113,14 @@ func (cfg Config) connect(ctx context.Context) (*Client, error) {
 		return nil, errors.New("agy did not negotiate ACP v1")
 	}
 	c.imagePrompts = initialized.AgentCapabilities.PromptCapabilities.Image
+	caps := initialized.AgentCapabilities
+	c.canFork = caps.SessionCapabilities.Fork != nil
+	c.canLoad = caps.LoadSession
+	fork := caps.Meta.JetBrains.Air.Fork
+	// AGY 1.6 accepts JetBrains message points without advertising
+	// the optional _meta capability. Verify the native child before returning it.
+	c.canForkMessage = fork.Version == 1 && fork.Inclusive || initialized.AgentInfo.Name == "Antigravity ACP Server"
+	c.canClose = caps.SessionCapabilities.Close != nil
 	c.canResume = initialized.AgentCapabilities.SessionCapabilities.Resume != nil
 	return c, nil
 }
@@ -163,10 +176,15 @@ type turn struct {
 }
 
 type Client struct {
-	stream       io.ReadWriteCloser
-	autoApprove  bool
-	canResume    bool
-	imagePrompts bool
+	stream         io.ReadWriteCloser
+	autoApprove    bool
+	canResume      bool
+	canLoad        bool
+	canFork        bool
+	canForkMessage bool
+	canClose       bool
+	replay         *forkReplay
+	imagePrompts   bool
 
 	done          chan struct{}
 	stopped       chan struct{}
@@ -374,15 +392,17 @@ func (c *Client) update(raw json.RawMessage) {
 		c.mu.Unlock()
 		return
 	}
-	if p.Update.Content.Type != "text" {
-		return
-	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.sessionID != p.SessionID {
 		return
 	}
-	if c.active == nil {
+	if c.replay != nil {
+		c.replay.record(p.Update.Kind, p.Update.MessageID, p.Update.Content.Type, p.Update.Content.Text)
+		return
+	}
+	if c.active == nil || p.Update.Content.Type != "text" {
 		return
 	}
 	switch p.Update.Kind {

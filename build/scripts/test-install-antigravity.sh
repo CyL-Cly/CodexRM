@@ -14,14 +14,14 @@ printf '#!/bin/sh\nexit 99\n' > "$work/agy-fixture"
 chmod +x "$work/agy-fixture"
 sudo sh "$work/deploy/antigravity/install-debian.sh" "$work/codexrm-agy-agent" "$work/agy-fixture"
 units=()
-for kind in acp history models quota; do
+for kind in acp history delete models quota; do
     units+=("codexrm-agy-$kind.socket")
     [[ $(systemctl show -p User --value "codexrm-agy-$kind@test.service") == agyworker ]]
 done
 [[ $(systemctl show -p User --value codexrm-agy-agent.service) == rmagent ]]
 if systemctl is-active --quiet codexrm-agy-agent.service; then exit 1; fi
 sudo systemctl start "${units[@]}"
-for kind in acp history models quota; do
+for kind in acp history delete models quota; do
     [[ $(stat -c '%U:%G:%a' "/run/codexrm-agy-agent/$kind.sock") == root:rmagent:660 ]]
 done
 sudo -u rmagent test -w /run/codexrm-agy-agent/acp.sock

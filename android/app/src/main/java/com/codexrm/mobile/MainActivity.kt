@@ -5398,8 +5398,9 @@ internal class MainActivity : ComponentActivity() {
     private fun confirmDeleteThread(id: String, title: String, archived: Boolean = false, onDeleted: () -> Unit = {}) {
         threadRemovalReason(id, archived)?.let { toast(it); return }
         val ownerGeneration = generation
+        val agentName = if (device?.let(::isAgyDevice) == true) "Antigravity" else "Codex"
         styledDialog(MiuixDialog.Builder(this).setTitle("删除对话？")
-            .setMessage("将从运行 Codex 的设备永久删除“$title”及其会话记录，可能同时删除由它启动的子会话。此操作无法撤销，不会删除工作区文件。")
+            .setMessage("将从运行 $agentName 的设备永久删除“$title”及其会话记录，可能同时删除由它启动的子会话。此操作无法撤销，不会删除工作区文件。")
             .setPositiveButton("永久删除") { _, _ ->
                 if (ownerGeneration != generation) return@setPositiveButton
                 threadRemovalReason(id, archived)?.let { toast(it); return@setPositiveButton }
@@ -6391,6 +6392,11 @@ internal class MainActivity : ComponentActivity() {
             actions["查看改动"] = ::showConversationDiff
             val id = currentThreadId
             val title = currentThread?.let(ProtocolFormatter::thread)?.title ?: "当前对话"
+            if (info.optBoolean("threadFork")) {
+                actions["从当前进度创建分支"] = {
+                    if (currentThreadId == id) createBranch(JSONObject().put("threadId", id).put("excludeTurns", true))
+                }
+            }
             actions["删除对话"] = { confirmDeleteThread(id, title, id == archivedThreadId) }
         }
         if (info.optBoolean("conversationTools")) {
@@ -6790,7 +6796,6 @@ internal class MainActivity : ComponentActivity() {
         if (currentThreadId.isEmpty() || running || loading || sending || !online) return
         val draft = branchDraft(message)
         val source = currentThreadId
-        val currentGeneration = generation
         val params = JSONObject().put("threadId", source).put("excludeTurns", true)
         if (info.optBoolean("conversationTools")) params.put("beforeTurnId", message.turnId)
         else {
@@ -6805,6 +6810,13 @@ internal class MainActivity : ComponentActivity() {
             }
             params.put("lastTurnId", turns[index - 1])
         }
+        createBranch(params, draft, edit)
+    }
+
+    private fun createBranch(params: JSONObject, draft: BranchDraft? = null, edit: Boolean = false) {
+        if (running || loading || sending || !online) { toast("请在连接正常且任务结束后创建分支"); return }
+        val source = params.string("threadId")
+        val currentGeneration = generation
         loading = true
         updateControls()
         rpc("thread/fork", params) { result, error ->
@@ -6816,10 +6828,15 @@ internal class MainActivity : ComponentActivity() {
                 updateControls()
                 return@rpc
             }
-            pendingBranchDraft = draft.copy(thread = id)
+            if (currentThreadId != source) {
+                updateControls()
+                loadThreads(generation)
+                return@rpc
+            }
+            pendingBranchDraft = draft?.copy(thread = id)
             openThread(id)
             loadThreads(generation)
-            if (!edit) toast("原指令已放入新分支草稿")
+            if (draft != null && !edit) toast("原指令已放入新分支草稿")
         }
     }
 

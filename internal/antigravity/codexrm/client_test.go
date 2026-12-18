@@ -138,7 +138,22 @@ func TestSecureRelayEndToEnd(t *testing.T) {
 			return []acp.SessionInfo{{ID: "durable-seed", Title: "Stored ACP session", UpdatedAt: time.Unix(10, 0)}}, nil
 		}
 		backend.Resume = func(_ context.Context, id string) (Session, error) { return &fakeSession{id: id}, nil }
+		backend.Fork = func(_ context.Context, id string, point *acp.ForkPoint) (Session, error) {
+			if id == "" || point != nil {
+				return nil, agyhistory.ErrNotFound
+			}
+			return &fakeSession{id: "native-branch"}, nil
+		}
+		backend.Delete = func(_ context.Context, id string) error {
+			if id != "native-branch" {
+				return agyhistory.ErrNotFound
+			}
+			return nil
+		}
 		backend.Read = func(_ context.Context, id string) ([]acp.HistoryTurn, error) {
+			if id == "native-branch" {
+				return []acp.HistoryTurn{{User: "Reply with the exact word OREGON.", Assistant: "ACP: Reply with the exact word OREGON."}, {User: "What was that exact word? Repeat it.", Assistant: "ACP: What was that exact word? Repeat it."}}, nil
+			}
 			if id != "durable-seed" {
 				return nil, agyhistory.ErrNotFound
 			}

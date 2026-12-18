@@ -91,6 +91,44 @@ internal object AgyQuotaCheck {
             await("quota refreshed on reconnect without opening card") {
                 prefs.getString(key, null)?.contains("0.65") == true
             }
+            if (args.containsKey("branch")) {
+                val source = requireNotNull(args.getString("source"))
+                val branch = requireNotNull(args.getString("branch"))
+                fun field(name: String) = activity.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(activity)
+                fun tools() = ui { activity.javaClass.getDeclaredMethod("showTools").apply { isAccessible = true }.invoke(activity) }
+                fun click(label: String) {
+                    test.waitForIdleSync()
+                    var clicked = false
+                    fun match(node: android.view.accessibility.AccessibilityNodeInfo?): android.view.accessibility.AccessibilityNodeInfo? {
+                        if (node == null || node.packageName?.toString() != context.packageName) return null
+                        if (node.text?.toString() == label || node.contentDescription?.toString() == label) return node
+                        return (0 until node.childCount).firstNotNullOfOrNull { match(node.getChild(it)) }
+                    }
+                    await(label) {
+                        if (!clicked) {
+                            var node = match(test.uiAutomation.rootInActiveWindow)
+                            while (node != null && !node.isClickable) node = node.parent
+                            clicked = node?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true
+                        }
+                        clicked
+                    }
+                }
+                await("connected") { ui { field("loaded") == true } }
+                ui {
+                    activity.javaClass.declaredMethods.single { it.name == "openThread" && it.parameterCount == 4 }
+                        .apply { isAccessible = true }.invoke(activity, source, false, false, null)
+                }
+                await("QA parent") { ui { field("currentThreadId") == source && field("loading") == false } }
+                ui { check((field("info") as org.json.JSONObject).optBoolean("threadFork")) { "missing threadFork capability" } }
+                tools()
+                click("从当前进度创建分支")
+                await("QA branch") { ui { field("currentThreadId") == branch && field("loading") == false } }
+                tools()
+                click("删除对话")
+                click("永久删除")
+                await("removed branch") { ui { field("currentThreadId") != branch } }
+                return "AGY quota, create branch, open branch, confirm deletion OK"
+            }
             return "AGY quota: immediate card, swipe anchor, outside dismissal, cache-first refresh, connection refresh OK"
         } finally { ui { activity.finish() } }
     }

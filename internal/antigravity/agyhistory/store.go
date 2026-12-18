@@ -45,6 +45,7 @@ const (
 	inspectList inspectMode = iota
 	inspectRead
 	inspectEmptyProbe
+	inspectIdentity
 )
 
 var errNotEmpty = errors.New("conversation has a title or steps")
@@ -67,6 +68,13 @@ func New(dir, workspace string) (*Store, error) {
 }
 
 func (s *Store) List(ctx context.Context) ([]acp.SessionInfo, error) {
+	return s.list(ctx, false)
+}
+
+// Catalog includes verified empty roots so the adapter can restore first-turn drafts.
+func (s *Store) Catalog(ctx context.Context) ([]acp.SessionInfo, error) { return s.list(ctx, true) }
+
+func (s *Store) list(ctx context.Context, includeEmpty bool) ([]acp.SessionInfo, error) {
 	entries := []acp.SessionInfo{}
 	if err := s.checkDir(); errors.Is(err, os.ErrNotExist) {
 		return entries, nil
@@ -103,7 +111,9 @@ func (s *Store) List(ctx context.Context) ([]acp.SessionInfo, error) {
 			switch {
 			case err == nil:
 				recognized++
-				entries = append(entries, v)
+				if !v.Empty || includeEmpty {
+					entries = append(entries, v)
+				}
 			case errors.Is(err, ErrNotFound): // Another workspace, unfinished or deleted.
 			default:
 				unreadable++
@@ -199,6 +209,9 @@ func (s *Store) inspect(ctx context.Context, id string, mode inspectMode) (out a
 		return v, nil, err
 	}
 	v = acp.SessionInfo{ID: id, Cwd: s.workspace, UpdatedAt: modified, Title: title}
+	if mode == inspectIdentity {
+		return v, nil, nil
+	}
 	if mode != inspectRead {
 		if title != "" {
 			if mode == inspectEmptyProbe {
@@ -217,7 +230,8 @@ func (s *Store) inspect(ctx context.Context, id string, mode inspectMode) (out a
 			return v, nil, nil
 		}
 		if !hasSteps {
-			return v, nil, ErrNotFound // No title and no steps: not a conversation to show.
+			v.Empty = true
+			return v, nil, nil
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT idx, step_type, status, step_format, CASE WHEN length(step_payload) <= ? THEN step_payload END, coalesce(length(step_payload),0) FROM steps WHERE step_type = 14 AND status = 3 AND NOT has_subtrajectory ORDER BY idx LIMIT 16`, maxPayload)
 		if err != nil {

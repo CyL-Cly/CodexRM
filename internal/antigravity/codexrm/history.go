@@ -26,6 +26,7 @@ func historyID(sessionID string) string {
 }
 
 type annotation struct {
+	Parent   string `json:"forkedFromId,omitempty"`
 	Title    string `json:"title,omitempty"`
 	Archived bool   `json:"archived,omitempty"`
 	Model    string `json:"model,omitempty"`
@@ -51,7 +52,7 @@ func (s *appServer) readAnnotations() error {
 	return nil
 }
 
-// Save only local title and archive preferences, not chat contents.
+// Save only local conversation metadata, not chat contents.
 // The app-server dispatcher holds s.mu.
 func (s *appServer) annotate(id string, update func(*annotation)) error {
 	prev, found := s.annotations[id]
@@ -126,11 +127,14 @@ func (s *appServer) refreshCatalog() error {
 	seen := make(map[string]bool, len(entries))
 	for _, entry := range entries {
 		id := historyID(entry.ID)
+		if entry.Empty && s.annotations[id].Parent == "" {
+			continue
+		}
 		seen[id] = true
 		t := s.threads[id]
 		if t == nil {
 			a := s.annotations[id]
-			t = &thread{id: id, sessionID: entry.ID, model: a.Model, effort: a.Effort}
+			t = &thread{id: id, sessionID: entry.ID, parent: a.Parent, model: a.Model, effort: a.Effort}
 			s.threads[id] = t
 		}
 		t.local = false // known to the native file catalog
@@ -344,6 +348,7 @@ func (s *appServer) setHistory(t *thread, history []acp.HistoryTurn) {
 		oldest.historyAt = time.Time{}
 		oldest.turns = nil
 	}
+	previous := t.turns
 	t.turns = make([]turn, 0, len(history))
 	for i, h := range history {
 		key := h.StepID
@@ -357,6 +362,17 @@ func (s *appServer) setHistory(t *thread, history []acp.HistoryTurn) {
 		}
 		if h.Assistant != "" {
 			v.Items = append(v.Items, item{ID: id + "_agent", Type: "agentMessage", Text: h.Assistant})
+		}
+		// A background history refresh may race the user's branch action.
+		// Accept an old live ID only for an exact matching turn at the same
+		// position from the tail, or a previously associated stable step.
+		if j := len(previous) - len(history) + i; j >= 0 {
+			old := previous[j]
+			if old.ID == id {
+				v.liveID = old.liveID
+			} else if strings.HasPrefix(old.ID, "turn_") && len(old.Items) == 2 && len(old.Items[0].Content) == 1 && old.Items[0].Content[0].Text == h.User && strings.TrimSpace(old.Items[1].Text) == h.Assistant {
+				v.liveID = old.ID
+			}
 		}
 		t.turns = append(t.turns, v)
 		if t.preview == "" {

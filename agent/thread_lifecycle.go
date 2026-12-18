@@ -60,6 +60,14 @@ func (a *Agent) callThread(ctx context.Context, app *appserver.Client, owner, me
 			}
 		}()
 	}
+	if method == "thread/delete" && q != nil {
+		a.queueMu.Lock()
+		busy := q.Starting || len(q.Entries) > 0 || q.ActiveTurn != ""
+		a.queueMu.Unlock()
+		if busy {
+			return nil, errors.New("请先停止任务并清空待发送消息，再删除对话")
+		}
+	}
 	if method == switchProviderMethod {
 		return a.switchThreadProvider(ctx, app, id, q, params)
 	}
@@ -129,6 +137,21 @@ func (a *Agent) callThread(ctx context.Context, app *appserver.Client, owner, me
 	}
 	if err == nil {
 		switch method {
+		case "thread/delete":
+			if q != nil {
+				a.queueMu.Lock()
+				q.Loaded, q.Detached, q.Known = false, false, false
+				q.ResumeParams = nil
+				a.queueMu.Unlock()
+				a.mu.Lock()
+				delete(a.owners, id)
+				a.mu.Unlock()
+				pinned := false
+				if _, err := a.conversationPins(id, &pinned); err != nil {
+					log.Printf("clear deleted conversation pin: %v", err)
+				}
+				a.emptyForks(method, id, raw)
+			}
 		case "thread/fork", "thread/archive", "thread/unarchive", "turn/start":
 			threadID, _ := params["threadId"].(string)
 			a.emptyForks(method, threadID, raw)

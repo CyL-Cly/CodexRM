@@ -24,6 +24,7 @@ func run() error {
 	pair := flag.Bool("pair", false, "print a private, short-lived CodexRM pairing invitation")
 	check := flag.Bool("check-agent", false, "check the Antigravity model catalog without sending a prompt")
 	serveModels := flag.Bool("serve-models", false, "serve one model catalog probe on stdout")
+	serveDelete := flag.Bool("serve-delete", false, "serve one workspace-scoped Antigravity deletion")
 	serveHistory := flag.Bool("serve-history", false, "serve one read-only history request on stdin/stdout")
 	checkHistory := flag.Bool("check-history", false, "count workspace conversations from local files")
 	serveQuota := flag.Bool("serve-quota", false, "serve one read-only quota request on stdin/stdout")
@@ -63,6 +64,18 @@ func run() error {
 	cfg, err := agentConfig()
 	if err != nil {
 		return err
+	}
+	if *serveDelete {
+		if cfg.Socket != "" {
+			return errors.New("deletion worker requires direct mode")
+		}
+		store, err := historyStore(cfg.Workspace)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		return agyhistory.ServeDelete(ctx, store.Deleter(cfg.Binary), os.Stdin, os.Stdout)
 	}
 	quota := agyquota.Command(cfg.Binary, cfg.Workspace)
 	if *serveQuota || *checkQuota {
@@ -106,25 +119,41 @@ func run() error {
 		return nil
 	}
 	var history agyhistory.Reader
+	var remove agyhistory.Deleter
 	if cfg.Socket != "" {
 		path, err := socketPath("CODEXRM_HISTORY_SOCKET", agyhistory.SocketPath)
 		if err != nil {
 			return err
 		}
 		history = agyhistory.Socket(path)
+		path, err = socketPath("CODEXRM_DELETE_SOCKET", agyhistory.DeleteSocketPath)
+		if err != nil {
+			return err
+		}
+		remove = agyhistory.DeleteSocket(path)
 		path, err = socketPath("CODEXRM_QUOTA_SOCKET", agyquota.SocketPath)
 		if err != nil {
 			return err
 		}
 		quota = agyquota.Socket(path)
 	} else {
-		history, err = historyStore(cfg.Workspace)
+		store, err := historyStore(cfg.Workspace)
 		if err != nil {
 			return err
 		}
+		history = store
+		remove = store.Deleter(cfg.Binary)
 	}
 	rm, err := codexrm.New(dataDir, relay, codexrm.Backend{
-		Start: start, List: history.List, Read: history.Read, Quota: quota, ModelCatalog: modelReader,
+		Start: start, Delete: remove, List: history.Catalog, Read: history.Read, Quota: quota, ModelCatalog: modelReader,
+		Fork: func(ctx context.Context, id string, point *acp.ForkPoint) (codexrm.Session, error) {
+			// Re-check the source against the worker's current workspace. The
+			// adapter catalog may have been cached before a move or deletion.
+			if _, err := history.Read(ctx, id); err != nil {
+				return nil, err
+			}
+			return cfg.Fork(ctx, id, point)
+		},
 		Resume: func(ctx context.Context, id string) (codexrm.Session, error) {
 			c, err := cfg.Resume(ctx, id)
 			if err != nil {

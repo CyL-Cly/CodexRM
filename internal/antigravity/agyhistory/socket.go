@@ -18,6 +18,7 @@ const SocketPath = "/run/codexrm-agy-agent/history.sock"
 // Reader is either a direct local store (development) or a Unix-socket client
 // to a read-only store running under the isolated Antigravity account.
 type Reader interface {
+	Catalog(context.Context) ([]acp.SessionInfo, error)
 	List(context.Context) ([]acp.SessionInfo, error)
 	Read(context.Context, string) ([]acp.HistoryTurn, error)
 }
@@ -25,9 +26,15 @@ type Reader interface {
 type Socket string
 
 type reply struct {
+	Deleted  bool              `json:"deleted,omitempty"`
 	Sessions []acp.SessionInfo `json:"sessions,omitempty"`
 	Turns    []acp.HistoryTurn `json:"turns,omitempty"`
 	Error    string            `json:"error,omitempty"`
+}
+
+func (s Socket) Catalog(ctx context.Context) ([]acp.SessionInfo, error) {
+	r, err := s.call(ctx, "catalog")
+	return r.Sessions, err
 }
 
 func (s Socket) List(ctx context.Context) ([]acp.SessionInfo, error) {
@@ -81,6 +88,8 @@ func Serve(ctx context.Context, store Reader, r io.Reader, w io.Writer) error {
 	var out reply
 	cmd := strings.TrimSuffix(string(line), "\n")
 	switch {
+	case cmd == "catalog":
+		out.Sessions, err = store.Catalog(ctx)
 	case cmd == "list":
 		out.Sessions, err = store.List(ctx)
 	case strings.HasPrefix(cmd, "read ") && sessionID.MatchString(cmd[5:]):

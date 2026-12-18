@@ -6,7 +6,15 @@
 - **Android 额度**：连接 Antigravity 设备后，聊天主界面任意非横向滚动区域向左滑，在起手位置弹出卡片（靠边时卡片内移）。先显示上次的设备缓存，没有缓存时显示加载状态。每次重连和左滑都会刷新；失败时保留上次数据。点卡片外或按返回关闭。
 - **额度来源**：用同一 AGY 账号执行 `agy -p /usage --output-format json`，只转发模型组、时间窗口、剩余比例、重置时间和读取时间；不读取或上传登录令牌。AGY 版本必须支持只读的非交互 `/usage`。
 - **图片**：Android 和网页可以单独发送图片，也可以附上文字。支持 PNG、JPEG、GIF、WebP，每条消息最多 10 张、合计 20 MiB。使用 CodexRM 现有的加密聊天图片上传；Agent 只读取已上传完成的图片，并将图片内容传给 AGY。需要 AGY 通过 ACP 声明支持图片输入；不支持时会报错，不会只发文字。
-- **历史**：只读扫描 AGY 的 SQLite 会话文件，限制在固定工作区，支持活动 WAL 和分页；无标题且没有任何步骤的条目不会显示，也不会批量删除旧会话；打开历史不启动 ACP，发消息续聊才恢复原会话。旧版加密 `.pb` 不支持。图片在已加载的会话中可预览；从 AGY 历史重载时目前只还原文本。不提供远程文件管理或交互审批。
+- **历史**：只读扫描 AGY 的 SQLite 会话文件，限制在固定工作区，支持活动 WAL 和分页；无标题且没有任何步骤的条目默认隐藏，保留已创建的空白分支，也不会批量删除旧会话；打开历史不启动 ACP，续聊或按消息分支时才连接原会话。旧版加密 `.pb` 不支持。图片在已加载的会话中可预览；从 AGY 历史重载时目前只还原文本。不提供远程文件管理或交互审批。
+
+## 对话管理
+
+建议使用支持 ACP `session/load`、`session/fork` 和 `agy conversations clean` 的 AGY。连接后可搜索历史、置顶、重命名、归档、恢复和查看关联分支。置顶、标题、归档、分支关系及模型偏好保存在 CodexRM 本地。网页和 Android 的功能入口有所不同。
+
+- Android 在「工具」中选择「从当前进度创建分支」。长按用户消息可编辑原指令或重试，分支只继承该消息之前的历史，指令进入草稿，确认后才发送。选择首条消息时创建空白分支。
+- 网页在「会话设置」中从当前进度创建分支，也可在回复下方选择「从此处创建分支」，保留该条回复。新分支复用工作区，可独立续聊。按消息分支时，Agent 会通过 ACP 回放定位原生消息并核对分支历史，无法确认时会报错。若创建后校验或连接失败，刷新列表确认结果再重试。
+- Android 在对话菜单或「工具」里删除，网页在对话列表菜单中删除。永久删除前请先停止任务、处理排队消息，并关闭其他占用该会话的 AGY 客户端。Agent 在固定工作区校验根会话，按完整 ID 调用 AGY 清理并检查删除结果。原生清理会一并处理该会话的子任务和压缩前备份。独立分支和工作区文件保留。只想暂时隐藏对话时请选择归档。
 
 ## 直接运行
 
@@ -28,12 +36,16 @@ $env:CODEXRM_DATA_DIR = "$env:LOCALAPPDATA\codexrm-agy-agent"
 
 1. 将 Linux 构建产物和官方 `agy` 上传，用 root 运行 `sh deploy/antigravity/install-debian.sh /path/to/codexrm-agy-agent /path/to/agy`。安装器拒绝覆盖已有安装，不会自动启动服务。
 2. 切换到 `/var/lib/codexrm-agy/workspace`，以 `agyworker` 身份登录 AGY，例如 `runuser -u agyworker -- env HOME=/var/lib/codexrm-agy /opt/codexrm-agy-agent/agy`。如需更换中继，先改 `/etc/codexrm-agy-agent/agent.env`。
-3. 运行 `systemctl enable --now codexrm-agy-agent.service`。该服务以 `rmagent` 身份运行，只通过私有 Unix socket 访问 ACP、历史、模型列表和额度；登录数据留在 `agyworker` 的私有目录。
+3. 运行 `systemctl enable --now codexrm-agy-agent.service`。该服务以 `rmagent` 身份运行，只通过私有 Unix socket 访问 ACP、历史、删除服务、模型列表和额度；登录数据留在 `agyworker` 的私有目录。
 4. 常驻服务就绪后，以 `rmagent` 身份，用服务相同的环境执行 `-pair`。默认中继示例：`runuser -u rmagent -- env CODEXRM_DATA_DIR=/var/lib/codexrm-agy-agent /opt/codexrm-agy-agent/codexrm-agy-agent -pair`。使用自定义中继时也传入相同的 `CODEXRM_SERVER_URL`。
+
+### 已安装的 Linux 服务升级
+
+更新 Agent 二进制和历史读取进程后，安装同包的 `codexrm-agy-delete.socket` 和 `codexrm-agy-delete@.service` 到 `/etc/systemd/system/`，将 `codexrm-agy-agent.service` 中的 `After` 和 `Requires` 同步到新版。自定义部署要保持 worker 的用户、HOME、工作区、历史目录和 AGY 路径一致，删除 worker 的 `ReadWritePaths` 需覆盖对应的 AGY 数据目录。运行 `systemctl daemon-reload` 并重启 `codexrm-agy-agent.service`。自定义删除 socket 可设置 `CODEXRM_DELETE_SOCKET`。原有历史 socket 继续只读，缺少删除服务时永久删除会失败。
 
 ### 从原 QQ 桥接部署迁移
 
-已有同名 systemd 服务时不需要重装：保留现有环境和数据目录，停止服务，只替换 `/opt/codexrm-agy-agent/codexrm-agy-agent`，再启动服务。ZIP 解压后请恢复 Linux 二进制的执行权限（`chmod +x codexrm-agy-agent`）。
+已有同名 systemd 服务时不需要重装：保留现有环境和数据目录，停止服务，替换 Agent 二进制并按上面的升级步骤配置删除服务后再启动。ZIP 解压后请恢复 Linux 二进制的执行权限（`chmod +x codexrm-agy-agent`）。
 
 先停止旧桥接服务，避免新旧进程共用同一 Agent 身份或同时写 AGY 会话。不要覆盖或删除旧的 CodexRM 状态、AGY 登录和会话文件。保留原来的 `CODEXRM_DATA_DIR`（含 `agent.json`、加密授权和工作区元数据）和中继地址，已有配对才可继续使用。历史筛选按绝对工作区路径匹配，迁移时保留实际 `AGY_WORKSPACE`；旧 systemd 部署升级时需要新增 `codexrm-agy-models.socket` 和 `codexrm-agy-models@.service`，并让 Agent 依赖模型 socket。保留原服务账号和目录时，需在新单元中同步调整用户、路径和 socket 权限，也可通过 `AGY_SOCKET`、`CODEXRM_HISTORY_SOCKET`、`CODEXRM_MODELS_SOCKET`、`CODEXRM_QUOTA_SOCKET` 使用自定义 socket。独立额度 socket 必须与 ACP 使用同一个已登录 AGY 账号。
 

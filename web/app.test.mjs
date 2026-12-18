@@ -163,7 +163,7 @@ function loadApp(storage = new Map(), hash = "", { hidden = false, webgl = null,
   return { context, elements, claims, profiles, contextRequests, history, document, documentListeners, windowListeners, timers,
     advance,
     profile: vm.runInContext("({browserClientProfile, syncClientProfile})", context),
-    app: vm.runInContext("({state, workspaceGroups, renderThreads, renderWorkspacePath, setHome, displayedTurnStatus, loadThreads, onEvent, renderApprovals, sandboxPolicy, answerRequest, newChat, selectWorkspace, restoreDraft, resizePrompt, submit, stopTurn, acceptMessageQueue, loadMessageQueue, connect, disconnectSocket, toast, loadModels, selectThreadModel, selectedModel, threadProviderId, modelKey, turnParams, makeOutboxEntry, stageOutbox, bindOutbox, clearOutbox, syncOutbox, keepOutboxDraft, renderPersistentNotice, addAttachments, currentAttachments, userContent, messageInput, readAttachment, itemHTML, groupOperationItems, operationGroupHTML, rememberDisclosure, disclosureOpen, renderMessages, requestThreadDeletion, archiveThread, openThread, olderTurns, scheduleSnapshot, bootstrap, resetView, selectDevice, settings, updateAgent, closeCodexDesktop, createDeviceButton})", context) };
+    app: vm.runInContext("({state, workspaceGroups, renderThreads, renderWorkspacePath, setHome, displayedTurnStatus, loadThreads, onEvent, renderApprovals, sandboxPolicy, answerRequest, newChat, selectWorkspace, restoreDraft, resizePrompt, submit, stopTurn, acceptMessageQueue, loadMessageQueue, connect, disconnectSocket, toast, loadModels, selectThreadModel, selectedModel, threadProviderId, modelKey, turnParams, makeOutboxEntry, stageOutbox, bindOutbox, clearOutbox, syncOutbox, keepOutboxDraft, renderPersistentNotice, addAttachments, currentAttachments, userContent, messageInput, readAttachment, itemHTML, groupOperationItems, operationGroupHTML, rememberDisclosure, disclosureOpen, renderMessages, requestThreadDeletion, removeThread, openThread, olderTurns, scheduleSnapshot, bootstrap, resetView, selectDevice, settings, updateAgent, closeCodexDesktop, createDeviceButton})", context) };
 }
 
 const deferred = () => {
@@ -1397,6 +1397,46 @@ test("right-click targets the listed conversation without opening it and confirm
   assert.equal(elements.get("delete-thread-dialog").open, false);
 });
 
+test("Antigravity separates permanent deletion from archive and honors deletion events", async () => {
+  const {app, elements, context} = deletionApp();
+  app.state.info = {threadDelete: true};
+  app.state.drafts["device:thread:other"] = "forgotten";
+  app.state.drafts["device:thread:current"] = "keep";
+  app.state.attachmentDrafts["device:thread:other"] = [];
+  const calls = [];
+  context.rpc = async (method, {threadId}) => { calls.push([method, threadId]); return {}; };
+  app.requestThreadDeletion("other");
+  assert.match(elements.get("delete-thread-description").textContent, /无法撤销/);
+  assert.equal(elements.get("confirm-delete-thread").textContent, "永久删除");
+  await elements.get("confirm-delete-thread").onclick();
+  await elements.get("archive-thread").onclick();
+  assert.deepEqual(calls, [["thread/delete","other"],["thread/archive","current"]]);
+  assert.equal(app.state.drafts["device:thread:other"], undefined);
+  assert.equal(app.state.attachmentDrafts["device:thread:other"], undefined);
+  assert.equal(app.state.drafts["device:thread:current"], "keep");
+  app.state.threads.push({id:"elsewhere"});
+  app.onEvent({method:"thread/deleted",params:{threadId:"elsewhere"}});
+  assert.equal(app.state.threads.length, 0);
+});
+
+test("Antigravity branches from a selected reply or the whole conversation", async () => {
+  const {app, elements, context} = deletionApp();
+  const item = {type:"agentMessage",id:"reply",text:"answer"};
+  assert.doesNotMatch(app.itemHTML(item), /data-fork-item/);
+  app.state.info = {threadFork:true,name:"Antigravity"};
+  assert.match(app.itemHTML(item), /data-fork-item="reply"/);
+  const calls = [], opened = [];
+  context.rpc = async (method, params) => {
+    calls.push([method, params.threadId, params.lastTurnId, params.excludeTurns]);
+    return {thread:{id:"branch",name:"Branch",cwd:"/project"}};
+  };
+  context.openThread = async id => opened.push(id);
+  await context.forkThread("turn-1");
+  await elements.get("fork-thread").onclick();
+  assert.deepEqual(calls, [["thread/fork","current","turn-1",true],["thread/fork","current",undefined,true]]);
+  assert.deepEqual(opened, ["branch","branch"]);
+});
+
 test("cancelling deletion makes no request; failures keep the conversation and allow a retry", async () => {
   const { app, elements, context } = deletionApp();
   let calls = 0;
@@ -1458,7 +1498,7 @@ test("late archive results preserve a newly selected conversation or device", as
     const { app, context } = deletionApp();
     let resolve;
     context.rpc = () => new Promise(r => resolve = r);
-    const pending = app.archiveThread("current");
+    const pending = app.removeThread("current");
     app.state.current = { id: "other" };
     if (switchDevice) {
       app.state.generation++;

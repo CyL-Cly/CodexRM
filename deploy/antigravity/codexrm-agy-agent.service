@@ -1,8 +1,8 @@
 [Unit]
 Description=CodexRM Antigravity Agent
 Wants=network-online.target
-After=network-online.target codexrm-agy-acp.socket codexrm-agy-history.socket codexrm-agy-quota.socket codexrm-agy-models.socket
-Requires=codexrm-agy-acp.socket codexrm-agy-history.socket codexrm-agy-quota.socket codexrm-agy-models.socket
+After=network-online.target codexrm-agy-acp.socket codexrm-agy-history.socket codexrm-agy-delete.socket codexrm-agy-quota.socket codexrm-agy-models.socket
+Requires=codexrm-agy-acp.socket codexrm-agy-history.socket codexrm-agy-delete.socket codexrm-agy-quota.socket codexrm-agy-models.socket
 
 [Service]
 User=rmagent

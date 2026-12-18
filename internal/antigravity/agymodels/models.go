@@ -9,9 +9,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"os"
-	"os/exec"
-	"strings"
 	"time"
 
 	"github.com/CyL-Cly/CodexRM/internal/antigravity/acp"
@@ -44,18 +41,7 @@ func Probe(cfg acp.Config, store *agyhistory.Store) Reader {
 		}
 		return probe(ctx, func(ctx context.Context) (probeSession, error) {
 			return cfg.Start(ctx)
-		}, store.EmptyProbe, func(ctx context.Context, id string) error {
-			cmd := exec.CommandContext(ctx, cfg.Binary, "conversations", "clean", "--yes", id)
-			cmd.Dir = cfg.Workspace
-			cmd.WaitDelay = time.Second
-			cmd.Env = []string{}
-			for _, v := range os.Environ() {
-				if !strings.HasPrefix(strings.ToUpper(v), "CODEXRM_") {
-					cmd.Env = append(cmd.Env, v)
-				}
-			}
-			return cmd.Run()
-		})
+		}, store.EmptyProbe, store.Deleter(cfg.Binary))
 	}
 }
 

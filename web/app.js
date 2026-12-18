@@ -1,4 +1,4 @@
-import { renderChatMarkdown } from "./chat-markdown.js?v=20261209-1";
+import { renderChatMarkdown } from "./chat-markdown.js?v=20261218-1";
 
 const $ = (id) => document.getElementById(id);
 const paths = {
@@ -1259,7 +1259,7 @@ function clientSocketURL() {
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   return url;
 }
-const secureRelayModule = () => import("./secure-relay.js?v=20261209-1");
+const secureRelayModule = () => import("./secure-relay.js?v=20261218-1");
 function connect({ reconnect = false } = {}) {
   if (state.backgroundSuspended && document.visibilityState === "hidden") return;
   state.backgroundSuspended = false;
@@ -1711,14 +1711,24 @@ function requestThreadDeletion(id) {
   const reason = archiveThreadReason(thread);
   closeThreadMenu();
   if (reason) return toast(reason);
-  deleteThreadTarget = { id, generation: state.generation, device: state.selected, saving: false };
+  const permanent = state.info?.threadDelete === true;
+  deleteThreadTarget = { id, generation: state.generation, device: state.selected, permanent, saving: false };
+  $("delete-thread-description").textContent = permanent
+    ? "将从设备永久删除这段对话及其子任务记录，无法撤销。工作区文件会保留。"
+    : "对话将从列表移除，历史记录仍保留在电脑的本地归档中。";
   $("delete-thread-name").textContent = title(thread);
   $("delete-thread-error").hidden = true;
   $("confirm-delete-thread").disabled = false;
-  $("confirm-delete-thread").textContent = "删除对话";
+  $("confirm-delete-thread").textContent = deleteThreadTarget.permanent ? "永久删除" : "删除对话";
   $("delete-thread-dialog").showModal();
 }
-function removeArchivedThread(id) {
+function removeArchivedThread(id, deleted = false) {
+  if (deleted) {
+    const key = `${state.selected}:thread:${id}`;
+    writeDraft(key, "");
+    delete state.attachmentDrafts[key];
+    persistAttachments();
+  }
   state.archivedThreads.add(id);
   if (threadMenuTarget?.id === id) closeThreadMenu();
   if (deleteThreadTarget?.id === id) $("delete-thread-dialog").close();
@@ -1736,7 +1746,7 @@ function removeArchivedThread(id) {
   renderThreads();
   renderApprovals();
 }
-async function archiveThread(id) {
+async function removeThread(id, permanent = false) {
   const thread = state.threads.find((t) => t.id === id) || (state.current?.id === id ? state.current : null);
   const reason = archiveThreadReason(thread);
   if (reason) throw new Error(reason);
@@ -1745,9 +1755,9 @@ async function archiveThread(id) {
   const active = () => state.generation === generation && state.selected === device;
   state.archivingThreads.add(id);
   try {
-    await rpc("thread/archive", { threadId: id });
+    await rpc(permanent ? "thread/delete" : "thread/archive", { threadId: id });
     if (!active()) return false;
-    removeArchivedThread(id);
+    removeArchivedThread(id, permanent);
     return true;
   } finally {
     if (active()) state.archivingThreads.delete(id);
@@ -1765,9 +1775,9 @@ async function confirmThreadDeletion() {
   $("confirm-delete-thread").textContent = "正在删除…";
   $("delete-thread-error").hidden = true;
   try {
-    if (await archiveThread(target.id)) {
+    if (await removeThread(target.id, target.permanent)) {
       if (deleteThreadTarget === target) $("delete-thread-dialog").close();
-      toast("对话已删除，历史已保留在本地归档");
+      toast(target.permanent ? "对话已永久删除" : "对话已删除，历史已保留在本地归档");
     }
   } catch (error) {
     if (deleteThreadTarget === target) {
@@ -1778,7 +1788,7 @@ async function confirmThreadDeletion() {
     target.saving = false;
     if (deleteThreadTarget === target) {
       $("confirm-delete-thread").disabled = false;
-      $("confirm-delete-thread").textContent = "删除对话";
+      $("confirm-delete-thread").textContent = deleteThreadTarget.permanent ? "永久删除" : "删除对话";
     }
   }
 }
@@ -2661,8 +2671,8 @@ function onEvent(msg) {
     renderThreads();
     return;
   }
-  if (method === "thread/archived") {
-    removeArchivedThread(p.threadId);
+  if (method === "thread/archived" || method === "thread/deleted") {
+    removeArchivedThread(p.threadId, method === "thread/deleted");
     return;
   }
   if (method === "codexrm/thread/providerChanged") {
@@ -2982,7 +2992,9 @@ function itemHTML(item, questionStatus, active = false) {
     const answer = asyncQuestions(item).length
       ? `<button type="button" data-answer-question="${escapeHTML(item.id)}" data-focus-id="answer:${escapeHTML(item.id)}" ${questionStatus ? "disabled" : ""}>${questionStatus || "回答问题"}</button>`
       : "";
-    return `<article class="message assistant"><div class="message-label"><span class="mini-mark">${icon("terminal")}</span>Codex</div><div class="markdown"${item.imagePreviewPending ? " data-image-preview-pending" : ""}>${markdown(item.text || "", item.id)}</div><div class="message-tools">${answer}<button data-copy="${escapeHTML(item.id)}" data-focus-id="copy:${escapeHTML(item.id)}" aria-label="复制回复">复制回复</button></div></article>`;
+    const fork = state.info?.threadFork && !active && !state.readOnly
+      ? `<button type="button" data-fork-item="${escapeHTML(item.id)}" data-focus-id="fork:${escapeHTML(item.id)}">从此处创建分支</button>` : "";
+    return `<article class="message assistant"><div class="message-label"><span class="mini-mark">${icon("terminal")}</span>${state.info?.name === "Antigravity" ? "Antigravity" : "Codex"}</div><div class="markdown"${item.imagePreviewPending ? " data-image-preview-pending" : ""}>${markdown(item.text || "", item.id)}</div><div class="message-tools">${answer}${fork}<button data-copy="${escapeHTML(item.id)}" data-focus-id="copy:${escapeHTML(item.id)}" aria-label="复制回复">复制回复</button></div></article>`;
   }
   if (type === "reasoning") {
     const text =
@@ -3244,6 +3256,12 @@ $("messages").addEventListener("click", async (event) => {
   }
   if (event.target.closest("#older-turns")) {
     olderTurns().catch(showError);
+    return;
+  }
+  const forkButton = event.target.closest("[data-fork-item]");
+  if (forkButton) {
+    const turn = state.turns.find(t => t.items?.some(i => i.type === "agentMessage" && i.id === forkButton.dataset.forkItem));
+    if (turn?.id) await forkThread(turn.id);
     return;
   }
   const answerButton = event.target.closest("[data-answer-question]");
@@ -4225,11 +4243,30 @@ $("rename-form").onsubmit = async (event) => {
     showError(e);
   }
 };
+async function forkThread(lastTurnId) {
+  const source = state.current?.id;
+  if (!source || !state.info?.threadFork) return;
+  const reason = archiveThreadReason(state.current);
+  if (reason) return toast("请在设备在线且任务结束后创建分支");
+  const params = { excludeTurns: true };
+  if (lastTurnId) params.lastTurnId = lastTurnId;
+  let branch;
+  await runThreadAction("thread/fork", params, result => {
+    branch = result?.thread;
+    if (!branch?.id || branch.id === source) throw new Error("无法创建独立分支");
+    upsertThread(branch);
+  });
+  if (branch?.id && branch.id !== source && state.current?.id === source) {
+    $("thread-dialog").close();
+    await openThread(branch.id);
+  }
+}
+$("fork-thread").onclick = () => forkThread();
 $("archive-thread").onclick = async () => {
   if (!state.current) return;
   const id = state.current.id;
   try {
-    if (await archiveThread(id)) {
+    if (await removeThread(id)) {
       $("thread-dialog").close();
       toast("会话已归档");
     }
@@ -4240,6 +4277,8 @@ $("archive-thread").onclick = async () => {
 $("thread-actions").onclick = () => {
   if (!state.current) return;
   closeHeaderActions();
+  $("fork-thread").hidden = !state.info?.threadFork;
+  $("fork-thread").disabled = !!archiveThreadReason(state.current) || state.readOnly;
   $("thread-name").value = title(state.current);
   $("thread-dialog").showModal();
 };

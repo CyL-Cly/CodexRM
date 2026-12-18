@@ -3,13 +3,13 @@ package acp
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 )
 
 const HistoryMaxTurns = 128
 
 type SessionInfo struct {
+	Empty     bool      `json:"empty,omitempty"`
 	ID        string    `json:"sessionId"`
 	Cwd       string    `json:"cwd"`
 	Title     string    `json:"title"`
@@ -21,7 +21,7 @@ type HistoryTurn struct{ StepID, User, Assistant string }
 // Resume only reattaches to the existing native context; history is read from
 // files independently. Never create a new session if reattachment fails.
 func (cfg Config) Resume(ctx context.Context, id string) (*Client, error) {
-	if id == "" || len(id) > 256 || strings.ContainsAny(id, "/\\\x00\r\n\t ") || id == "." || id == ".." {
+	if !validSessionID(id) {
 		return nil, errors.New("invalid Antigravity session ID")
 	}
 	c, err := cfg.connect(ctx)

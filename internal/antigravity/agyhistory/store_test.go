@@ -179,6 +179,15 @@ func TestListSkipsOnlyUntitledConversationsWithoutSteps(t *testing.T) {
 	if err != nil || len(entries) != 1 || entries[0].ID != other {
 		t.Fatalf("unexpected history catalog: %v %v", entries, err)
 	}
+	all, err := store.Catalog(ctx)
+	if err != nil || len(all) != 2 {
+		t.Fatal("wrong catalog", all, err)
+	}
+	for _, entry := range all {
+		if entry.Empty != (entry.ID == first) {
+			t.Fatal("draft marker mismatch", entry)
+		}
+	}
 	if empty, err := store.EmptyProbe(ctx, first); !empty || err != nil {
 		t.Fatalf("probe session not recognized: %v %v", empty, err)
 	}

@@ -37,6 +37,8 @@ type Session interface {
 	Close()
 }
 type Backend struct {
+	Delete       func(context.Context, string) error
+	Fork         func(context.Context, string, *acp.ForkPoint) (Session, error)
 	ModelCatalog agymodels.Reader
 	Start        func(context.Context) (Session, error)
 	List         func(context.Context) ([]acp.SessionInfo, error)
@@ -80,6 +82,9 @@ type request struct {
 	ID     json.RawMessage `json:"id"`
 	Method string          `json:"method"`
 	Params struct {
+		BeforeTurnID      string
+		LastTurnID        string
+		ExcludeTurns      bool
 		ThreadID          string `json:"threadId"`
 		TurnID            string `json:"turnId"`
 		Name              string `json:"name"`
@@ -114,13 +119,14 @@ type item struct {
 	Content []input `json:"content,omitempty"`
 }
 type turn struct {
+	liveID string         // previous live ID retained when a matching disk step replaces it
 	ID     string         `json:"id"`
 	Status string         `json:"status"`
 	Items  []item         `json:"items"`
 	Error  map[string]any `json:"error"`
 }
 type thread struct {
-	id, name, preview                  string
+	id, name, preview, parent          string
 	sessionID, model, effort           string
 	lastUsed, historyAt, fileUpdatedAt time.Time
 	local                              bool
@@ -252,6 +258,9 @@ func (s *appServer) dispatch(p *peer, req request) bool {
 
 func (s *appServer) snapshot(t *thread, include bool) map[string]any {
 	v := map[string]any{"id": t.id, "name": t.name, "preview": t.preview, "cwd": s.workspace, "createdAt": t.createdAt, "updatedAt": t.updatedAt, "model": t.model, "modelProvider": defaultModel, "archived": t.archived, "historyMode": "paginated"}
+	if t.parent != "" {
+		v["forkedFromId"] = t.parent
+	}
 	if t.effort != "" {
 		v["codexrmReasoningEffort"] = t.effort
 	}
@@ -312,6 +321,12 @@ func (s *appServer) call(req request) (any, func(), error) {
 	t, err := s.prepareThread(req)
 	if err != nil {
 		return nil, nil, err
+	}
+	switch req.Method {
+	case "thread/delete":
+		return s.deleteThread(t)
+	case "thread/fork":
+		return s.forkThread(t, req)
 	}
 	if req.Method == "turn/start" || (req.Method == "thread/resume" && req.hasSelection()) {
 		if err := s.selectThreadModel(t, req); err != nil {
