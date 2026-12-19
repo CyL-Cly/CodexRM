@@ -17,3 +17,4 @@ func hide(*exec.Cmd)                            {}
 func waitStopped(context.Context, string) error { return nil }
 func register(string, Options) error            { return errors.New("安装器仅支持 Windows") }
 func unregister(string) error                   { return errors.New("安装器仅支持 Windows") }
+func SyncInstalledVersion(string, string) error { return nil }

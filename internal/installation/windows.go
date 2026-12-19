@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -25,6 +26,7 @@ import (
 )
 
 const uninstallKey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexRM`
+const setupUninstallKey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexRM.Agent_is1`
 const runKey = `Software\Microsoft\Windows\CurrentVersion\Run`
 
 func decodeJSON(b []byte, v any) error {
@@ -171,6 +173,61 @@ func register(root string, opts Options) error {
 		return err
 	}
 	return key.SetDWordValue("NoRepair", 1)
+}
+
+// SyncInstalledVersion keeps the Windows "Installed apps" entry in step with
+// the executable that self-update put in place. Existing entries only are
+// touched: the Inno Setup key carries the version in DisplayName as well, the
+// legacy installer key stores it in DisplayVersion alone.
+func SyncInstalledVersion(root, version string) error {
+	version = strings.TrimSpace(version)
+	if version == "" || os.Getenv("CODEXRM_INSTALL_TEST_ROOT") != "" {
+		return nil
+	}
+	var failures []error
+	for _, path := range []string{setupUninstallKey, uninstallKey} {
+		key, err := registry.OpenKey(registry.CURRENT_USER, path, registry.SET_VALUE|registry.QUERY_VALUE)
+		if errors.Is(err, registry.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", path, err))
+			continue
+		}
+		if err := writeInstalledVersion(key, version); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", path, err))
+		}
+		_ = key.Close()
+	}
+	return errors.Join(failures...)
+}
+
+func writeInstalledVersion(key registry.Key, version string) error {
+	if err := key.SetStringValue("DisplayVersion", version); err != nil {
+		return err
+	}
+	if name, _, err := key.GetStringValue("DisplayName"); err == nil && strings.HasPrefix(name, "CodexRM ") {
+		if err := key.SetStringValue("DisplayName", "CodexRM "+version); err != nil {
+			return err
+		}
+	}
+	parts := strings.SplitN(version, ".", 3)
+	if len(parts) < 2 {
+		return nil
+	}
+	major, majorErr := strconv.ParseUint(parts[0], 10, 32)
+	minor, minorErr := strconv.ParseUint(parts[1], 10, 32)
+	if majorErr != nil || minorErr != nil {
+		return nil
+	}
+	for name, value := range map[string]uint64{"MajorVersion": major, "MinorVersion": minor, "VersionMajor": major, "VersionMinor": minor} {
+		if _, _, err := key.GetIntegerValue(name); err == nil {
+			if err := key.SetDWordValue(name, uint32(value)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func removeLegacyShortcuts() error {

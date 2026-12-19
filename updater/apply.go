@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/CyL-Cly/CodexRM/internal/installation"
 )
 
 const readyEnv = "CODEXRM_UPDATE_READY"
@@ -76,6 +78,7 @@ func (p *Plan) InstallStopped(ctx context.Context) error {
 	}
 	_, err = p.replaceFiles()
 	if err == nil {
+		p.syncInstalledVersion()
 		p.complete()
 	}
 	return err
@@ -132,9 +135,18 @@ func Apply(planPath string) error {
 		p.complete()
 		return fmt.Errorf("new client failed; restored previous version: %w", err)
 	}
+	p.syncInstalledVersion()
 	p.complete()
 	log.Printf("updated Windows client to %s (%d)", p.Manifest.VersionName, p.Manifest.VersionCode)
 	return nil
+}
+
+// syncInstalledVersion updates the Windows "Installed apps" entry after a
+// replacement succeeds; the registry is cosmetic and must not fail an update.
+func (p *Plan) syncInstalledVersion() {
+	if err := installation.SyncInstalledVersion(p.InstallDir, p.Manifest.VersionName); err != nil {
+		log.Printf("sync installed version: %v", err)
+	}
 }
 
 func (p *Plan) complete() {

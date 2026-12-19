@@ -308,6 +308,14 @@ func main() {
 		if err := installation.MigrateLegacy(installDir); err != nil {
 			log.Printf("迁移原生启动入口: %v", err)
 		}
+		// An update applied by the previous build's helper cannot refresh the
+		// installed-apps entry, so the updated agent reconciles it on startup.
+		if executable, err := os.Executable(); err == nil &&
+			strings.EqualFold(filepath.Clean(executable), filepath.Join(installDir, "bin", "codexrm-agent.exe")) {
+			if err := installation.SyncInstalledVersion(installDir, release.VersionName); err != nil {
+				log.Printf("同步已安装版本号: %v", err)
+			}
+		}
 	}
 	if installDir != "" {
 		if err := installation.RegisterPhoneMenu(filepath.Join(installDir, "bin", "codexrm-agent.exe")); err != nil {
