@@ -93,7 +93,7 @@
       "id": "agent",
       "kind": "desktop",
       "image": "docs/screenshots/agent-settings.png",
-      "narration": "电脑端 Agent 管理连接、配对和更新。Linux 还支持 QQ 和微信机器人。",
+      "narration": "电脑端 Agent 管理连接、配对和更新。Linux 还支持微信机器人。",
       "heading": "电脑端 Agent",
       "lead": 0.5,
       "tail": 0.9

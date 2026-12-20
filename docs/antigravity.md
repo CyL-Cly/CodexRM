@@ -1,6 +1,6 @@
 # CodexRM Antigravity Agent
 
-将已登录的 Google Antigravity CLI（`agy`）接入 CodexRM。Android 和网页通过 CodexRM 加密配对连接，不需要 QQ 账号、机器人凭据或 QQ 网关。
+将已登录的 Google Antigravity CLI（`agy`）接入 CodexRM。Android 客户端和网页通过 CodexRM 与 Agent 加密配对。
 
 - **模型和强度**：模型列表来自 AGY 当前账号的 ACP 选择器。Agent 将列表持久化缓存，无缓存时启动即查询，此后每 12 小时在后台刷新；刷新失败保留上次的列表并延后重试。探测不发送消息，结束后只用 AGY 原生命令删除本次创建、经核实无标题且没有任何步骤的会话。新建会话、续聊和同一会话换模型时，Agent 会在发送前应用并确认模型/强度。不可用的选择会报错，不会偷偷改用默认模型发送。成功的选择按会话保存。
 - **Android 额度**：连接 Antigravity 设备后，聊天主界面任意非横向滚动区域向左滑，在起手位置弹出卡片（靠边时卡片内移）。先显示上次的设备缓存，没有缓存时显示加载状态。每次重连和左滑都会刷新；失败时保留上次数据。点卡片外或按返回关闭。
@@ -43,11 +43,11 @@ $env:CODEXRM_DATA_DIR = "$env:LOCALAPPDATA\codexrm-agy-agent"
 
 更新 Agent 二进制和历史读取进程后，安装同包的 `codexrm-agy-delete.socket` 和 `codexrm-agy-delete@.service` 到 `/etc/systemd/system/`，将 `codexrm-agy-agent.service` 中的 `After` 和 `Requires` 同步到新版。自定义部署要保持 worker 的用户、HOME、工作区、历史目录和 AGY 路径一致，删除 worker 的 `ReadWritePaths` 需覆盖对应的 AGY 数据目录。运行 `systemctl daemon-reload` 并重启 `codexrm-agy-agent.service`。自定义删除 socket 可设置 `CODEXRM_DELETE_SOCKET`。原有历史 socket 继续只读，缺少删除服务时永久删除会失败。
 
-### 从原 QQ 桥接部署迁移
+### 迁移旧版 Linux 服务
 
 已有同名 systemd 服务时不需要重装：保留现有环境和数据目录，停止服务，替换 Agent 二进制并按上面的升级步骤配置删除服务后再启动。ZIP 解压后请恢复 Linux 二进制的执行权限（`chmod +x codexrm-agy-agent`）。
 
-先停止旧桥接服务，避免新旧进程共用同一 Agent 身份或同时写 AGY 会话。不要覆盖或删除旧的 CodexRM 状态、AGY 登录和会话文件。保留原来的 `CODEXRM_DATA_DIR`（含 `agent.json`、加密授权和工作区元数据）和中继地址，已有配对才可继续使用。历史筛选按绝对工作区路径匹配，迁移时保留实际 `AGY_WORKSPACE`；旧 systemd 部署升级时需要新增 `codexrm-agy-models.socket` 和 `codexrm-agy-models@.service`，并让 Agent 依赖模型 socket。保留原服务账号和目录时，需在新单元中同步调整用户、路径和 socket 权限，也可通过 `AGY_SOCKET`、`CODEXRM_HISTORY_SOCKET`、`CODEXRM_MODELS_SOCKET`、`CODEXRM_QUOTA_SOCKET` 使用自定义 socket。独立额度 socket 必须与 ACP 使用同一个已登录 AGY 账号。
+先停止旧服务，避免新旧进程共用同一 Agent 身份或同时写 AGY 会话。不要覆盖或删除旧的 CodexRM 状态、AGY 登录和会话文件。保留原来的 `CODEXRM_DATA_DIR`（含 `agent.json`、加密授权和工作区元数据）和中继地址，已有配对才可继续使用。历史筛选按绝对工作区路径匹配，迁移时保留实际 `AGY_WORKSPACE`。旧 systemd 部署升级时需要新增 `codexrm-agy-models.socket` 和 `codexrm-agy-models@.service`，并让 Agent 依赖模型 socket。保留原服务账号和目录时，需在新单元中同步调整用户、路径和 socket 权限，也可通过 `AGY_SOCKET`、`CODEXRM_HISTORY_SOCKET`、`CODEXRM_MODELS_SOCKET`、`CODEXRM_QUOTA_SOCKET` 使用自定义 socket。独立额度 socket 必须与 ACP 使用同一个已登录 AGY 账号。
 
 ## 开发验证
 

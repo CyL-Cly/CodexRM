@@ -408,7 +408,7 @@ func (c *Client) update(raw json.RawMessage) {
 	switch p.Update.Kind {
 	case "agent_message_chunk":
 		appendBounded(&c.active.text, p.Update.Content.Text, &c.active.truncated)
-		// Coalesce updates. Never block the ACP reader on the bridge or the QQ API.
+		// Coalesce updates so a slow consumer cannot block the ACP reader.
 		select {
 		case c.active.updates <- struct{}{}:
 		default:
