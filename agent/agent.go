@@ -95,7 +95,6 @@ type Config struct {
 	ServerURL, AppServerURL, AppServerToken, Name, DataDir, InstallationID, EnrollmentKey, CodexPath, Cwd, MockAddr string
 	CCSwitchDB                                                                                                      string
 	ProviderDir                                                                                                     string // Directory for Agent-managed model providers.
-	OneBotSettingsPath                                                                                              string // Optional OneBot 11 configuration; empty disables the local adapter.
 	Mock                                                                                                            bool
 	SecureRelay                                                                                                     bool
 	NoAutoPair                                                                                                      bool
@@ -148,10 +147,6 @@ type Agent struct {
 	conversationMu sync.Mutex
 	uploads        map[string]*attachmentUpload
 	providerApp    atomic.Pointer[appserver.Client]
-	oneBotMu       sync.RWMutex
-	oneBotOpMu     sync.Mutex
-	oneBot         *oneBotRuntime
-	oneBotErr      string
 
 	textMu           sync.Mutex
 	textApp          *appserver.Client
@@ -472,10 +467,6 @@ func (a *Agent) Run(ctx context.Context) error {
 			go a.pollLANAuthorization(appCtx, auth)
 			go a.runLAN(appCtx, app, auth)
 		}
-		if e = a.startConfiguredOneBot(appCtx, app); e != nil {
-			// A local bot configuration must not take down browser access to Codex.
-			log.Printf("OneBot startup failed; continuing without OneBot: %v", e)
-		}
 		go func() {
 			select {
 			case <-app.Done():
@@ -517,7 +508,6 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 		}
 		a.providerApp.Store(nil)
-		a.stopOneBot()
 		stop()
 		_ = app.Close()
 		a.clearWxRecordApp(app)
@@ -562,7 +552,6 @@ func (a *Agent) writeRelayFrame(conn *websocket.Conn, frame []byte) error {
 }
 
 func (a *Agent) forward(raw json.RawMessage) {
-	a.notifyOneBot(raw)
 	var m map[string]json.RawMessage
 	if json.Unmarshal(raw, &m) != nil {
 		return

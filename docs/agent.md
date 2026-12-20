@@ -1,6 +1,6 @@
 # CodexRM Agent
 
-Windows / Linux 连接器：负责连接 Codex、本机设置页、安装和更新，以及 Linux 的 OneBot 11 与微信机器人。Android 本机 Codex 通过 `agent/` 包复用同一实现。
+Windows / Linux 连接器：负责连接 Codex、本机设置页、安装和更新，以及 Linux 的微信机器人。Android 本机 Codex 通过 `agent/` 包复用同一实现。
 
 ## Agent CLI（Windows / Linux）
 

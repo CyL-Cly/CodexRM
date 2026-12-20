@@ -246,13 +246,76 @@ func (a *Agent) phoneReceipt(owner, id string) string {
 	return filepath.Join(a.phoneTransferDir(owner, "receipts"), id+".json")
 }
 
+type pendingReceipt struct {
+	File     attachment `json:"file"`
+	Source   string     `json:"source"`
+	Identity string     `json:"fileIdentity"`
+	Sender   string     `json:"sender"`
+	BatchID  string     `json:"batchId"`
+}
+
+func (a *Agent) pendingPhoneReceipt(owner, id string) string {
+	return filepath.Join(a.phoneTransferDir(owner, "pending"), id+".json")
+}
+
+// The attachment mutex serializes this lookup with finish. After a restart,
+// only a destination matching the staged file proves that the move completed.
+func (a *Agent) pendingDesktopShare(owner, id string) (*attachmentUpload, error) {
+	for _, upload := range a.uploads {
+		if upload.Owner == owner && upload.TransferID == id {
+			return upload, nil
+		}
+	}
+	path := a.pendingPhoneReceipt(owner, id)
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var pending pendingReceipt
+	if err := json.Unmarshal(raw, &pending); err != nil {
+		return nil, err
+	}
+	file := pending.File
+	if !canonicalTransferID(file.ID) || !validReceivedPhoneName(file.Name) ||
+		filepath.Base(file.Path) != file.Name || !filepath.IsAbs(file.Path) || !filepath.IsAbs(pending.Source) || pending.Identity == "" {
+		return nil, errors.New("无效的待确认接收回执")
+	}
+	// A same-volume move consumes the .part. Some volumes identify files
+	// only by size and timestamp, which can collide with a concurrent writer.
+	if _, err := os.Lstat(pending.Source); err == nil {
+		_ = os.Remove(path)
+		return nil, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if _, err := os.Lstat(file.Path); errors.Is(err, os.ErrNotExist) {
+		_ = os.Remove(path)
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	identity, err := desktop.ReceivedFileIdentity(file.Path)
+	if err != nil {
+		return nil, err
+	}
+	if identity != pending.Identity {
+		_ = os.Remove(path)
+		return nil, nil
+	}
+	return &attachmentUpload{Owner: owner, TransferID: id, Saved: &file, Sender: pending.Sender, BatchID: pending.BatchID}, nil
+}
+
 func (a *Agent) savePhoneReceipt(owner, id string, file attachment) error {
 	dir := a.phoneTransferDir(owner, "receipts")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 	// Bound local receipt growth to the retry window; the phone keeps history.
-	if entries, err := os.ReadDir(dir); err == nil {
+	for _, dir := range []string{dir, a.phoneTransferDir(owner, "pending")} {
+		entries, _ := os.ReadDir(dir)
 		for _, e := range entries {
 			if info, err := e.Info(); err == nil && !info.IsDir() && time.Since(info.ModTime()) > 90*24*time.Hour {
 				_ = os.Remove(filepath.Join(dir, e.Name()))

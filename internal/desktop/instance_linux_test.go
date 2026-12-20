@@ -11,7 +11,8 @@ import (
 )
 
 func TestLinuxSingleInstanceOpenAndStop(t *testing.T) {
-	dir := t.TempDir()
+	root := t.TempDir()
+	dir := filepath.Join(root, "StateA")
 	first, err := Acquire(dir, false)
 	if err != nil {
 		t.Fatalf("first acquire: %v", err)
@@ -41,8 +42,8 @@ func TestLinuxSingleInstanceOpenAndStop(t *testing.T) {
 		t.Fatal("open event was not delivered to the primary")
 	}
 
-	// A different state directory is independent.
-	other, err := Acquire(filepath.Join(dir, "other"), false)
+	// Even a case-only difference must not replace the first listener.
+	other, err := Acquire(filepath.Join(root, "statea"), false)
 	if err != nil {
 		t.Fatalf("other acquire: %v", err)
 	}
@@ -50,6 +51,9 @@ func TestLinuxSingleInstanceOpenAndStop(t *testing.T) {
 		t.Fatal("independent state directory must get its own instance")
 	}
 	other.Close()
+	if other.socket == first.socket {
+		t.Fatal("case-distinct state directories shared an instance socket")
+	}
 
 	if err := Stop(dir); err != nil {
 		t.Fatalf("stop: %v", err)

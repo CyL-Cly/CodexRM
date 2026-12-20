@@ -151,13 +151,13 @@ func (a *Agent) attachmentRPC(owner, method string, params map[string]any, direc
 		}
 	}
 	for id, upload := range a.uploads {
-		if upload.Saved != nil && upload.TransferID != "" {
-			continue
-		}
 		if !upload.Receiving && time.Since(upload.Updated) > 30*time.Minute {
-			_ = os.Remove(upload.File.Path + ".part")
-			_ = os.Remove(filepath.Dir(upload.File.Path))
-			delete(a.uploads, id)
+			// Moved files can be recovered from disk after the upload expires.
+			if upload.Saved != nil {
+				delete(a.uploads, id)
+			} else {
+				a.removeDirectShare(id, upload)
+			}
 		}
 	}
 	if method == "codexrm/attachment/begin" {
@@ -190,14 +190,15 @@ func (a *Agent) attachmentRPC(owner, method string, params map[string]any, direc
 				if !errors.Is(err, os.ErrNotExist) {
 					return nil, err
 				}
-				for uploadID, pending := range a.uploads {
-					if pending.Owner != owner || pending.TransferID != transferID {
-						continue
-					}
+				pending, err := a.pendingDesktopShare(owner, transferID)
+				if err != nil {
+					return nil, err
+				}
+				if pending != nil {
 					if pending.Saved == nil {
 						return nil, errors.New("文件仍在发送，请稍后重试")
 					}
-					file, err := a.commitDesktopShare(owner, uploadID, pending)
+					file, err := a.commitDesktopShare(owner, pending.Saved.ID, pending)
 					if err != nil {
 						return nil, err
 					}
@@ -416,7 +417,7 @@ func (a *Agent) attachmentRPC(owner, method string, params map[string]any, direc
 func (a *Agent) commitDesktopShare(owner, id string, upload *attachmentUpload) (attachment, error) {
 	file := upload.Saved
 	if file == nil {
-		saved, err := finishDesktopShare(upload)
+		saved, err := a.finishDesktopShare(upload)
 		if err != nil {
 			return attachment{}, err
 		}
@@ -427,6 +428,7 @@ func (a *Agent) commitDesktopShare(owner, id string, upload *attachmentUpload) (
 		if err := a.savePhoneReceipt(owner, upload.TransferID, *file); err != nil {
 			return attachment{}, fmt.Errorf("保存接收回执: %w", err)
 		}
+		_ = os.Remove(a.pendingPhoneReceipt(owner, upload.TransferID))
 	}
 	if err := a.recordReceivedPhoneFile(*file, upload.Sender); err != nil {
 		log.Printf("保存文件接收记录: %v", err)
@@ -439,8 +441,21 @@ func (a *Agent) commitDesktopShare(owner, id string, upload *attachmentUpload) (
 	return result, nil
 }
 
-func finishDesktopShare(upload *attachmentUpload) (attachment, error) {
+func (a *Agent) finishDesktopShare(upload *attachmentUpload) (attachment, error) {
 	file := upload.File
+	source := file.Path + ".part"
+	var pendingPath, identity string
+	if upload.TransferID != "" {
+		var err error
+		identity, err = desktop.ReceivedFileIdentity(source)
+		if err != nil {
+			return attachment{}, err
+		}
+		pendingPath = a.pendingPhoneReceipt(upload.Owner, upload.TransferID)
+		if err := os.MkdirAll(filepath.Dir(pendingPath), 0700); err != nil {
+			return attachment{}, fmt.Errorf("准备接收回执: %w", err)
+		}
+	}
 	name := file.Name
 	// Windows treats these base names as devices even when an extension follows.
 	base := strings.ToUpper(strings.TrimRight(strings.SplitN(name, ".", 2)[0], " "))
@@ -454,8 +469,29 @@ func finishDesktopShare(upload *attachmentUpload) (attachment, error) {
 		if index > 0 {
 			candidate = fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, ext), index, ext)
 		}
-		path := filepath.Join(upload.Downloads, candidate)
-		err := desktop.MoveReceivedFile(upload.File.Path+".part", path)
+		file.Name, file.Path = candidate, filepath.Join(upload.Downloads, candidate)
+		if pendingPath != "" {
+			// Skip known collisions without rewriting the journal for each one.
+			// MoveReceivedFile still refuses to replace a concurrent arrival.
+			if _, err := os.Lstat(file.Path); err == nil {
+				continue
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return attachment{}, err
+			}
+			raw, err := json.Marshal(pendingReceipt{
+				File: file, Source: source, Identity: identity, Sender: upload.Sender, BatchID: upload.BatchID,
+			})
+			if err != nil {
+				return attachment{}, err
+			}
+			if err := writePhoneRecord(pendingPath, ".pending-", raw); err != nil {
+				return attachment{}, fmt.Errorf("准备接收回执: %w", err)
+			}
+		}
+		err := desktop.MoveReceivedFile(source, file.Path)
+		if err != nil && pendingPath != "" {
+			_ = os.Remove(pendingPath)
+		}
 		if errors.Is(err, os.ErrExist) {
 			continue
 		}
@@ -463,7 +499,6 @@ func finishDesktopShare(upload *attachmentUpload) (attachment, error) {
 			return attachment{}, err
 		}
 		_ = os.Remove(filepath.Dir(upload.File.Path))
-		file.Name, file.Path = candidate, path
 		return file, nil
 	}
 	return attachment{}, fmt.Errorf("下载文件夹中同名文件过多")

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CodexRM · Agent 设置</title><link rel="stylesheet" href="/styles.css"><script src="/navigation.js" defer></script><script src="/app.js" defer></script><script src="/phone-transfers.js" defer></script><script src="/providers.js" defer></script><script src="/onebot.js" defer></script><script src="/wx-panel.js" defer></script><script src="/wx-operations.js" defer></script><script src="/wx-contact-actions.js" defer></script></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CodexRM · Agent 设置</title><link rel="stylesheet" href="/styles.css"><script src="/navigation.js" defer></script><script src="/app.js" defer></script><script src="/phone-transfers.js" defer></script><script src="/providers.js" defer></script><script src="/wx-panel.js" defer></script><script src="/wx-operations.js" defer></script><script src="/wx-contact-actions.js" defer></script></head>
 <body>
 <header class="topbar">
   <button id="nav-toggle" class="icon-button" type="button" aria-controls="settings-nav" aria-expanded="false" hidden>
@@ -17,9 +17,6 @@
 <a class="nav-link" data-route="devices" href="?view=devices"><span class="nav-icon" aria-hidden="true">▣</span>设备配对</a>
 <a class="nav-link" id="nav-phone-transfers" data-route="phone-transfers" href="?view=phone-transfers" hidden><span class="nav-icon" aria-hidden="true">⇅</span>文件传输助手</a>
 <a class="nav-link" data-route="providers" href="?view=providers"><span class="nav-icon" aria-hidden="true">◇</span>模型供应商</a>
-</div>
-  <div class="nav-group" id="nav-onebot" hidden><p class="nav-label">QQ 机器人</p>
-<a class="nav-link" data-route="onebot" href="?view=onebot"><span class="nav-icon" aria-hidden="true">◉</span>OneBot 11</a>
 </div>
   <div class="nav-group" id="nav-wx" hidden><p class="nav-label">微信机器人</p>
 <a class="nav-link" data-route="wx-overview" href="?view=wx-overview"><span class="nav-icon" aria-hidden="true">⊞</span>服务总览</a>
@@ -51,7 +48,6 @@
   <div class="card stat-card"><span class="metric-label">中继连接</span><strong id="overview-connection">正在加载</strong><span id="overview-server" class="hint"></span><a class="secondary" data-route="connection" href="?view=connection">配置连接</a></div>
   <div class="card stat-card"><span class="metric-label">已授权设备</span><strong id="overview-devices">—</strong><span class="hint">浏览器、桌面及手机</span><a class="secondary" data-route="devices" href="?view=devices">管理设备</a></div>
   <div class="card stat-card" id="overview-wx" hidden><span class="metric-label">微信机器人</span><strong id="overview-wx-state">检查中</strong><span id="overview-wx-accounts" class="hint">正在读取账号</span><a class="secondary" data-route="wx-overview" href="?view=wx-overview">管理机器人</a></div>
-  <div class="card stat-card" id="overview-onebot" hidden><span class="metric-label">OneBot 11</span><strong id="overview-onebot-state">未启用</strong><span id="overview-onebot-detail" class="hint">QQ 私聊与群聊</span><a class="secondary" data-route="onebot" href="?view=onebot">配置 OneBot</a></div>
 </div>
 </div>
 <div data-page="connection" hidden>
@@ -70,43 +66,6 @@
 <section class="card"><div class="section-title"><div><h2>生成配对码</h2><p class="hint">在远程网页输入配对码，或用另一台设备扫描二维码。</p></div><button id="pair" class="secondary" type="button">生成配对码</button></div>
 <div id="pair-result" class="pair-result" hidden><img id="qr" width="176" height="176" alt="扫描二维码配对"><div><p class="eyebrow">一次性配对码</p><p id="pair-code" class="pair-code"></p><p id="expires" class="hint"></p><div class="pair-actions"><button id="copy-code" class="secondary" type="button">复制配对码</button><a id="pair-link" target="_blank" rel="noreferrer">打开远程网页 ↗</a></div></div></div></section>
 <section class="card"><div class="section-title"><div><h2>已配对设备管理</h2><p class="hint">服务器自动移除超过 7 天未连接的设备；移除后需重新配对。</p></div><button id="refresh" class="text-button" type="button">刷新列表</button></div><div id="devices" class="devices"><p class="empty">保存连接配置后，可查看已配对的设备。</p></div></section>
-</div>
-<div data-page="onebot" hidden>
-<section class="card">
-  <div class="section-title"><div><h2>OneBot 11 连接</h2><p class="hint">适配 NapCat、LLOneBot、Lagrange.OneBot 等 OneBot 11 实现。配置仅保存在本机 Agent。</p></div><button id="onebot-refresh" class="secondary" type="button">刷新状态</button></div>
-  <p id="onebot-status" class="hint" role="status">正在读取状态…</p><p id="onebot-error" class="hint" role="alert"></p>
-  <form id="onebot-form">
-    <label class="inline-field"><input id="onebot-enabled" type="checkbox">启用 OneBot 11 适配器</label>
-    <label for="onebot-mode">通信方式</label><select id="onebot-mode"><option value="ws-reverse">反向 WebSocket（Agent 监听，推荐）</option><option value="ws">正向 WebSocket（Agent 主动连接）</option><option value="http">HTTP API + HTTP POST 事件</option></select>
-    <label for="onebot-url">OneBot 服务地址</label><input id="onebot-url" placeholder="ws://127.0.0.1:3001 或 http://127.0.0.1:3000" autocomplete="off" spellcheck="false"><p class="hint">正向 WebSocket 和 HTTP API 必填；反向模式由 Agent 监听，无需填写。</p>
-    <label for="onebot-listen">Agent 事件监听地址</label><input id="onebot-listen" placeholder="127.0.0.1:6701" autocomplete="off" spellcheck="false"><p class="hint">反向 WebSocket / HTTP POST 使用。非回环监听必须配合 Access Token 和防火墙；启用工作区工具或管理员时，回环监听也必须设置 Token。</p>
-    <label for="onebot-token">Access Token</label><div class="secret"><input id="onebot-token" type="password" autocomplete="new-password" spellcheck="false"><button id="onebot-toggle-token" class="text-button" type="button">显示</button></div><p id="onebot-token-hint" class="hint">留空保留已保存的 Token。</p>
-    <label class="inline-field"><input id="onebot-clear-token" type="checkbox">清除已保存的 Access Token</label>
-    <label for="onebot-self-id">机器人 QQ 号</label><input id="onebot-self-id" type="number" min="0" step="1" placeholder="0 表示从事件自动识别"><p class="hint">群聊 @ 检测需要机器人 QQ；通常可留 0，由事件 self_id 自动识别。</p>
-    <label for="onebot-message-limit">单条回复最大字数</label><input id="onebot-message-limit" type="number" min="200" max="4000" step="100" value="1800" required>
-    <details><summary>图片读取与安全</summary>
-      <label class="inline-field"><input id="onebot-remote-media" type="checkbox">允许下载公网图片 URL（最大 5 MiB）</label>
-      <label class="inline-field"><input id="onebot-private-media" type="checkbox">允许图片 URL 访问回环或私有网络（仅在可信 OneBot 环境启用）</label>
-      <label class="inline-field"><input id="onebot-local-media" type="checkbox">允许读取 OneBot get_image 返回的本机绝对路径</label>
-      <p class="hint">支持 PNG、JPEG、GIF、WebP；每条消息最多 4 张。下载会校验实际连接 IP，默认阻止回环、私有和链路本地地址。</p>
-    </details>
-    <details><summary>合并转发</summary>
-      <label class="inline-field"><input id="onebot-forward-lookup" type="checkbox">允许按转发 ID 调用 get_forward_msg 读取内容</label>
-      <p class="hint">默认只保留合并转发占位。OneBot 11 无法验证转发 ID 属于当前会话；仅在协议端可信且需要读取转发内容时开启。</p>
-    </details>
-    <details><summary>好友申请与群邀请</summary>
-      <label class="inline-field"><input id="onebot-accept-friend" type="checkbox">自动接受已授权私聊 QQ 的好友申请</label>
-      <label class="inline-field"><input id="onebot-accept-group" type="checkbox">自动接受已授权群的入群邀请</label>
-      <p class="hint">默认忽略所有申请。开启后也不会接受陌生 QQ 或未配置群；加群后的聊天权限仍按下方群配置执行。</p>
-    </details>
-    <details open><summary>私聊权限</summary><p class="hint">未列出的 QQ 私聊会被忽略。管理员模式可完整操作 Agent 主机，仅授予可信账号。</p><div id="onebot-users"></div><button id="onebot-add-user" class="secondary" type="button">添加私聊 QQ</button></details>
-    <details><summary>群聊权限</summary><p class="hint">未列出的群会被忽略。共享会话由全群共用；成员会话按 QQ 隔离。</p><div id="onebot-groups"></div><button id="onebot-add-group" class="secondary" type="button">添加群聊</button></details>
-    <div class="form-footer"><span class="hint">聊天命令：/help、/new、/stop、/status、/id</span><button id="onebot-save" class="primary" type="submit">保存并应用</button></div>
-  </form>
-</section>
-<section class="card"><div class="section-title"><div><h2>测试消息</h2><p class="hint">保存并连接后，向指定私聊或群发送一条消息，不启动 Codex 任务。</p></div></div>
-  <form id="onebot-test-form"><label for="onebot-test-kind">目标类型</label><select id="onebot-test-kind"><option value="private">私聊</option><option value="group">群聊</option></select><label for="onebot-test-target">QQ 号或群号</label><input id="onebot-test-target" inputmode="numeric" pattern="[1-9][0-9]*" required><label for="onebot-test-text">测试内容</label><textarea id="onebot-test-text" rows="3" maxlength="4000" required>CodexRM OneBot 11 收发测试</textarea><div class="form-footer"><button id="onebot-test-send" class="secondary" type="submit">发送测试消息</button></div></form>
-</section>
 </div>
 <section id="wx-card" hidden>
   <div class="wx-toolbar">

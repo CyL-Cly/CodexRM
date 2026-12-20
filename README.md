@@ -84,9 +84,9 @@ adb shell am instrument -w -r -e visualizationCheck true com.codexrm.mobile.imag
 
 <img src="docs/screenshots/agent-settings.png" alt="Windows 连接器设置仪表盘：中继连接与已授权设备" width="900">
 
-**Linux**：除基本设置外，侧栏还有 QQ OneBot 11 和微信机器人管理入口。详情见 [Linux Agent 专有功能](#linux-agent-专有功能)。
+**Linux**：除基本设置外，侧栏还有微信机器人管理入口。详情见 [Linux Agent 专有功能](#linux-agent-专有功能)。
 
-<img src="docs/screenshots/agent-settings-linux.png" alt="Linux 连接器设置仪表盘：中继连接、已授权设备、微信机器人与 OneBot 11" width="900">
+<img src="docs/screenshots/agent-settings-linux.png" alt="Linux 连接器设置仪表盘：中继连接、已授权设备、微信机器人" width="900">
 
 ## 快速开始
 
@@ -162,11 +162,10 @@ codexrm-agent pair --json
 
 ## Linux Agent 专有功能
 
-以下是 **Linux 电脑端 Agent** 的功能，不是 Android 端功能，也不是手机配对的前提。Windows 和 Linux Agent 都支持用 Android 操作本机 Codex；下列 OneBot 11 和微信集成仅 Linux 提供。
+以下是 **Linux 电脑端 Agent** 的功能，不是 Android 端功能，也不是手机配对的前提。Windows 和 Linux Agent 都支持用 Android 操作本机 Codex；微信集成仅 Linux 提供。
 
 | 功能 | 适用范围 |
 | --- | --- |
-| **QQ 机器人（OneBot 11）** | Linux Agent。连接已有 OneBot 11 协议端，在授权的 QQ 私聊或群聊中使用 Codex。 |
 | **个人微信机器人** | Linux Agent。设置页可安装或接管本机 Docker 服务，管理扫码登录、通讯录与群聊，并按好友 WxID 授权使用 Codex。内置安装支持 **Debian / Ubuntu amd64**。 |
 | **默认无桌面运行** | Linux Agent 不依赖系统托盘；启动时开启本机密码保护的设置页，可通过 SSH 隧道远程管理。 |
 
@@ -181,12 +180,6 @@ codexrm-agent pair --json
 设置页使用 HTTP；LAN 模式请通过防火墙把端口限制在可信局域网内，并优先使用 SSH 隧道，避免在不可信网络中传输密码、连接密钥和配对码。可用 `--restart` 通知同配置目录的旧实例退出并重启。
 
 从对应架构的 Linux Agent 包解压后，以运行 Codex 的普通用户执行 `./codexrm-agent --loopback-settings`，再按上文访问设置页并配对。Linux amd64 Agent 支持在设置页点击“检查更新”。运行账号需要拥有 Agent 二进制并能写入其所在目录。
-
-### Linux OneBot 11 机器人
-
-Linux Agent 设置页的「QQ 机器人 → OneBot 11」可直接连接 NapCat、LLOneBot、Lagrange.OneBot 等协议端，支持反向/正向 WebSocket、HTTP API + POST 事件、私聊与群聊、CQ/数组消息、图片、回复上下文和持久 Codex 会话。私聊按 QQ 授权，群聊支持仅 @ 或全部消息、全群共享或成员独立会话及管理员控制。OneBot 事件在本机 Agent 内处理，不经过 CodexRM 中继。
-
-在设置页选择与协议端一致的连接方式，填写地址和协议端配置的访问令牌，保存后先用已授权账号发一条私聊验证。群聊可单独配置授权与触发条件。适配版本为 OneBot 11。
 
 ## 其他 Windows 电脑安装
 

@@ -13,7 +13,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -35,7 +34,7 @@ func instanceSocket(stateDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(abs))))
+	sum := sha256.Sum256([]byte(filepath.Clean(abs)))
 	return filepath.Join(os.TempDir(), fmt.Sprintf("codexrm-%d-%s.sock", os.Getuid(), hex.EncodeToString(sum[:8]))), nil
 }
 

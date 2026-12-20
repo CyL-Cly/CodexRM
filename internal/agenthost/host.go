@@ -72,9 +72,6 @@ func New(path, installDir string, config clientconfig.Connection, base agent.Con
 	if base.ProviderDir == "" {
 		base.ProviderDir = filepath.Dir(path)
 	}
-	if runtime.GOOS == "linux" {
-		base.OneBotSettingsPath = filepath.Join(filepath.Dir(path), "onebot.json")
-	}
 	return &Host{path: path, installDir: installDir, config: config, base: base, version: 1, changed: make(chan struct{}, 1), updateWake: make(chan struct{}, 1), openBrowser: desktop.OpenBrowser, newUpdater: updater.New, startUpdate: func(plan *updater.Plan) error { return plan.StartHelper() }}, nil
 }
 

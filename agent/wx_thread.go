@@ -142,15 +142,13 @@ func (a *Agent) robotThread(ctx context.Context, main *appserver.Client, clientI
 		profile = policy.Groups[group].wxProfile
 	}
 	wxid, mode, ok := wxThreadIdentity(policy, method, params)
-	localOneBot := clientID == oneBotClientID
-	delete(params, "oneBot")
 	delete(params, "wxId")
 	delete(params, "groupId")
 	delete(params, "groupRevision")
 	if !ok {
 		return nil, robotErr("无权使用 Codex")
 	}
-	if mode == "admin" && !a.robotAdmin(clientID, wxid) {
+	if mode == "admin" && !a.wxAdmin(clientID, wxid) {
 		return nil, robotErr("管理员权限未在 Agent 上绑定")
 	}
 	threadID, _ := params["threadId"].(string)
@@ -183,18 +181,14 @@ func (a *Agent) robotThread(ctx context.Context, main *appserver.Client, clientI
 	historyKey, _ := params["wxHistoryKey"].(string)
 	delete(params, "wxHistoryKey")
 	delete(params, "dynamicTools")
-	if group != "" && !localOneBot && method == "thread/start" {
+	if group != "" && method == "thread/start" {
 		params["dynamicTools"] = []any{wxHistoryTool()}
 	}
-	if localOneBot {
-		err = constrainRobotParamsLimit(method, params, cwd, backend, 1+maxOneBotImages)
-	} else {
-		err = constrainRobotParams(method, params, cwd, backend, group != "" && historyKey != "")
-	}
+	err = constrainRobotParams(method, params, cwd, backend, group != "" && historyKey != "")
 	if err != nil {
 		return nil, err
 	}
-	groupTools := group != "" && backend == "tools" && !localOneBot
+	groupTools := group != "" && backend == "tools"
 	if groupTools {
 		if err := a.constrainGroupTools(method, clientID, wxid, cwd, params); err != nil {
 			return nil, err
@@ -268,14 +262,6 @@ func (a *Agent) robotThread(ctx context.Context, main *appserver.Client, clientI
 }
 
 func constrainRobotParams(method string, params map[string]any, cwd, mode string, history ...bool) error {
-	maxItems := 0
-	if method == "turn/start" && len(history) > 0 && history[0] {
-		maxItems = 13
-	}
-	return constrainRobotParamsLimit(method, params, cwd, mode, maxItems)
-}
-
-func constrainRobotParamsLimit(method string, params map[string]any, cwd, mode string, inputLimit int) error {
 	delete(params, "permissions")
 	delete(params, "runtimeWorkspaceRoots")
 	delete(params, "collaborationMode")
@@ -300,9 +286,9 @@ func constrainRobotParamsLimit(method string, params map[string]any, cwd, mode s
 		}
 		params["config"] = config
 	case "turn/start", "turn/steer":
-		maxItems := inputLimit
-		if maxItems == 0 {
-			maxItems = 2
+		maxItems := 2
+		if method == "turn/start" && len(history) > 0 && history[0] {
+			maxItems = 13
 		}
 		input, err := robotInputWithLimit(params["input"], maxItems)
 		if err != nil {
@@ -449,7 +435,6 @@ func (a *Agent) onTextNotification(raw json.RawMessage) {
 	if wasTainted {
 		return
 	}
-	a.invalidateOneBotThread(threadID)
 	if owner != "" {
 		a.publishEvent(protocol.Envelope{Type: protocol.TypeServerMessage, ClientID: owner, Message: mustJSON(map[string]any{
 			"method": "codexrm/wx/textonly/blocked",

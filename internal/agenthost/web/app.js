@@ -271,7 +271,6 @@ async function initializeSettings(data) {
   $("login-form").hidden = true;
   $("settings-content").hidden = false;
   window.settingsNavigation.init(data);
-  if (window.initOneBotPanel) window.initOneBotPanel(data);
   notice("");
   const wxCard = $("wx-card");
   const showWx = data.wxSupported === true;

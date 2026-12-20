@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -103,6 +104,11 @@ func TestPhoneUploadReceiptFailureRetriesWithoutDuplicate(t *testing.T) {
 	if !desktop.ReceivesFiles {
 		t.Skip("desktop file receiving not supported")
 	}
+	t.Run("reconnect", func(t *testing.T) { testPhoneUploadReceiptRetry(t, false) })
+	t.Run("restart", func(t *testing.T) { testPhoneUploadReceiptRetry(t, true) })
+}
+
+func testPhoneUploadReceiptRetry(t *testing.T, restart bool) {
 	downloads := t.TempDir()
 	transferID := uuid.NewString()
 	uploadID := uuid.NewString()
@@ -121,7 +127,6 @@ func TestPhoneUploadReceiptFailureRetriesWithoutDuplicate(t *testing.T) {
 	}
 	a := &Agent{cfg: Config{DataDir: t.TempDir(), AllowFileManagement: true}, uploads: map[string]*attachmentUpload{uploadID: upload}}
 	batch := receiveBatchKey{owner: "mobile", id: batchID}
-	defer a.receiveBatches.flush(batch, func(string, []desktop.ReceivedFile) {})
 	direct := &directSession{id: "session", client: "mobile", ctx: context.Background()}
 
 	// A regular file at the receipt directory reliably injects a local write
@@ -174,16 +179,27 @@ func TestPhoneUploadReceiptFailureRetriesWithoutDuplicate(t *testing.T) {
 	if err := os.Remove(receiptDir); err != nil {
 		t.Fatal(err)
 	}
+	if restart {
+		a = &Agent{cfg: a.cfg}
+	}
+	defer a.receiveBatches.flush(batch, func(string, []desktop.ReceivedFile) {})
 	value, err := a.attachmentRPC("mobile", "codexrm/attachment/begin", begin, replacement)
 	if err != nil {
 		t.Fatal(err)
 	}
 	receipt := value.(map[string]any)
-	if receipt["alreadySaved"] != true || receipt["name"] != "report.txt" || receipt["size"] != int64(7) || receipt["id"] != nil {
+	if receipt["alreadySaved"] != true || receipt["name"] != "report.txt" || receipt["size"] != int64(7) || receipt["id"] != nil || receipt["path"] != nil {
 		t.Fatalf("retry did not recover the completed upload: %#v", receipt)
 	}
 	if len(a.uploads) != 0 {
 		t.Fatal("completed upload remained pending after its receipt was saved")
+	}
+	if _, err := os.Stat(a.pendingPhoneReceipt("mobile", transferID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pending receipt was not retired: %v", err)
+	}
+	var durable attachment
+	if raw, err := os.ReadFile(a.phoneReceipt("mobile", transferID)); err != nil || json.Unmarshal(raw, &durable) != nil || durable.ID != uploadID || durable.Path != "" {
+		t.Fatalf("unexpected durable receipt %q: %v", raw, err)
 	}
 	if batch := a.receiveBatches.pending[batch]; batch == nil || len(batch.files) != 1 {
 		t.Fatalf("received-file notification was missing or duplicated: %#v", batch)
@@ -205,6 +221,74 @@ func TestPhoneUploadReceiptFailureRetriesWithoutDuplicate(t *testing.T) {
 	}
 	if len(saved) != 1 || saved[0] != "report.txt" {
 		t.Fatalf("receipt retries duplicated the downloaded file: %v", saved)
+	}
+}
+
+func TestPendingReceiptRequiresMatchingDestination(t *testing.T) {
+	if !desktop.ReceivesFiles {
+		t.Skip("desktop file receiving not supported")
+	}
+	a := &Agent{cfg: Config{DataDir: t.TempDir()}}
+	downloads := t.TempDir()
+	source := filepath.Join(downloads, "report.txt.part")
+	if err := os.WriteFile(source, []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	identity, err := desktop.ReceivedFileIdentity(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := attachment{ID: uuid.NewString(), Name: "report.txt", Path: filepath.Join(downloads, "report.txt"), Size: 3}
+	id := uuid.NewString()
+	path := a.pendingPhoneReceipt("mobile", id)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(pendingReceipt{File: file, Source: source, Identity: identity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A crash before MoveReceivedFile can leave the target absent, or a
+	// concurrent writer may have created an unrelated file of the same size.
+	checkUnconfirmed := func() {
+		t.Helper()
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if pending, err := a.pendingDesktopShare("mobile", id); err != nil || pending != nil {
+			t.Fatalf("unmoved upload recovered: %#v, %v", pending, err)
+		}
+	}
+	if err := os.WriteFile(file.Path, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkUnconfirmed()
+	// Cleanup may already have removed an abandoned .part.
+	if err := os.Remove(source); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(file.Path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	checkUnconfirmed()
+	if err := os.Remove(file.Path); err != nil {
+		t.Fatal(err)
+	}
+	checkUnconfirmed()
+}
+
+func TestExpiredSavedUploadsReleaseSlots(t *testing.T) {
+	a := &Agent{cfg: Config{DataDir: t.TempDir()}, uploads: map[string]*attachmentUpload{}}
+	for range 30 {
+		id := uuid.NewString()
+		a.uploads[id] = &attachmentUpload{
+			TransferID: uuid.NewString(), Saved: &attachment{ID: id}, Updated: time.Now().Add(-31 * time.Minute),
+		}
+	}
+	_, err := a.attachmentRPC("mobile", "codexrm/attachment/begin", map[string]any{"name": "new.txt", "size": float64(1)}, nil)
+	if err != nil || len(a.uploads) != 1 {
+		t.Fatalf("expired uploads blocked a new upload: count=%d, err=%v", len(a.uploads), err)
 	}
 }
 

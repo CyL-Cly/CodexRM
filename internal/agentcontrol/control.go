@@ -79,7 +79,7 @@ func Call(ctx context.Context, configPath, path string, input, output any) error
 	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		conn, err := dial(ctx, configPath)
 		if err != nil {
-			return nil, fmt.Errorf("?????? Agent?????? Agent ????????? --config ???: %w", err)
+			return nil, fmt.Errorf("无法连接正在运行的 Agent，请先启动 Agent，或通过 --config 指定配置文件：%w", err)
 		}
 		return conn, nil
 	}}
@@ -102,7 +102,7 @@ func Call(ctx context.Context, configPath, path string, input, output any) error
 		if decoder.Decode(&message) == nil && message.Error != "" {
 			return errors.New(message.Error)
 		}
-		return fmt.Errorf("Agent ?? HTTP %d", resp.StatusCode)
+		return fmt.Errorf("Agent 返回 HTTP %d", resp.StatusCode)
 	}
 	return decoder.Decode(output)
 }
