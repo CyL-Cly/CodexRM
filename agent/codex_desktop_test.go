@@ -9,7 +9,6 @@ import (
 )
 
 func TestCodexDesktopCloseRPC(t *testing.T) {
-	localEvent := func(protocol.Envelope) error { return nil }
 	for _, test := range []struct {
 		name          string
 		agent         *Agent
@@ -18,7 +17,6 @@ func TestCodexDesktopCloseRPC(t *testing.T) {
 		noReply       bool
 	}{
 		{"mock", &Agent{cfg: Config{Mock: true}}, protocol.ClientKindFull, `{"id":7,"method":"codexrm/desktop/close"}`, -32601, false},
-		{"in-process", &Agent{localEvent: localEvent}, "", `{"id":7,"method":"codexrm/desktop/close"}`, -32601, false},
 		{"external app server", &Agent{cfg: Config{AppServerURL: "ws://example.test"}}, protocol.ClientKindFull, `{"id":7,"method":"codexrm/desktop/close"}`, -32601, false},
 		{"robot", &Agent{}, protocol.ClientKindRobot, `{"id":7,"method":"codexrm/desktop/close"}`, -32602, false},
 		{"no client-defined target", &Agent{}, protocol.ClientKindFull, `{"id":7,"method":"codexrm/desktop/close","params":{"pid":100}}`, -32602, false},

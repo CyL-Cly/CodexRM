@@ -1,6 +1,6 @@
 # CodexRM Agent
 
-Windows / Linux 连接器：负责连接 Codex、本机设置页、安装和更新，以及 Linux 的微信机器人。Android 本机 Codex 通过 `agent/` 包复用同一实现。
+Windows / Linux 连接器：负责连接 Codex、本机设置页、安装和更新，以及 Linux 的微信机器人。
 
 ## Agent CLI（Windows / Linux）
 
@@ -41,6 +41,6 @@ node --test internal/agenthost/settings.test.mjs
 go build ./cmd/codexrm-agent
 ```
 
-`integration/relay` 验证真实 Agent 和 Server 的互操作；测试使用同一检出的 Server 和 Web。Windows 引导安装器在 `cmd/codexrm-setup`，离线安装器定义在 `build/installer`。正式更新前在 `internal/release/release.go` 递增 Agent 版本号和版本码。
+`integration/relay` 验证真实 Agent 和 Server 的互操作；测试使用同一检出的 Server 和 Web。Windows 引导安装器在 `cmd/codexrm-setup`，离线安装器定义在 `build/installer`。Windows Agent 和 Linux Agent 分别在 `internal/release/release.go` 和 `internal/release/release_linux.go` 递增版本号和版本码。
 
 Antigravity 是独立构建的 Agent 变体，见 [AGY 文档](antigravity.md)。

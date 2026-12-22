@@ -11,7 +11,8 @@ internal class UpdateInstallReceiver : BroadcastReceiver() {
     @Suppress("DEPRECATION")
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != ACTION_INSTALL_STATUS) return
-        val component = UpdateComponent.entries.firstOrNull { it.name == intent.getStringExtra(EXTRA_COMPONENT) } ?: UpdateComponent.APP // Older CodexRM sessions had no component extra.
+        // Ignore callbacks for other packages queued by older app versions.
+        if (intent.getStringExtra(EXTRA_COMPONENT)?.let { it != "APP" } == true) return
         when (val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                 dispatch(
@@ -25,8 +26,7 @@ internal class UpdateInstallReceiver : BroadcastReceiver() {
             }
             PackageInstaller.STATUS_SUCCESS -> {
                 dispatch(context, intent, ACTION_INSTALL_FINISHED, status, null, null)
-                toast(context, "${component.label}安装完成")
-                if (component != UpdateComponent.APP) return
+                toast(context, "CodexRM 安装完成")
                 val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
                 if (launch != null) {
                     launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)

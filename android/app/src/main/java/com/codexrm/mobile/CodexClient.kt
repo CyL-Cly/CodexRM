@@ -72,7 +72,6 @@ internal class CodexClient(
         fun onAuthorizationExpired()
         fun onDirectFallback()
         fun onDirectStatusChanged() = Unit
-        fun onLocalPermissionRequired() = Unit
     }
 
     private data class Pending(val callback: RpcCallback, val timeout: Runnable, val direct: Boolean)
@@ -89,9 +88,6 @@ internal class CodexClient(
     private val main = Handler(Looper.getMainLooper())
     private val pending = HashMap<Int, Pending>()
     private var socket: WebSocket? = null
-    private var local: LocalCodexConnection? = null
-    private val localRunningThreads = mutableSetOf<String>()
-    private val isLocal get() = device.agentId == LocalCodex.AGENT
     private var active = false
     private var online = false
     private var relayOnline = false
@@ -111,7 +107,6 @@ internal class CodexClient(
     private val directSurvivesRelayLoss get() = directLifetime?.survivesRelayLoss == true
     private var directPath = DirectStatus.Connected(lan = false, ipVersion = 0)
     private var directNetworkHandle = 0L
-    private val localContext = context.takeIf { isLocal }
     private val appContext = context.applicationContext
     private var directWifiLock: WifiManager.WifiLock? = null
     internal val usingDirect: Boolean get() = directActive
@@ -210,15 +205,6 @@ internal class CodexClient(
     fun start() {
         if (active) return
         active = true
-        if (isLocal) {
-            listener.onState(ConnectionState.CONNECTING, null)
-            local = LocalCodexConnection(requireNotNull(localContext), { handle(it, authenticated = true) }, { message, permission ->
-                stop()
-                listener.onState(ConnectionState.OFFLINE, null)
-                if (permission) listener.onLocalPermissionRequired() else listener.onFailure(message)
-            }).also { it.start() }
-            return
-        }
         defaultNetwork = connectivity?.activeNetwork
         runCatching { connectivity?.registerDefaultNetworkCallback(networkCallback) }
         if (!relayOnly && NativeP2P.available) {
@@ -312,7 +298,7 @@ internal class CodexClient(
                     rejectPending("远程设备已离线", onDirect = false)
                     finishNAT("远程设备已离线。")
                 }
-                if (relayOnline && !isLocal) {
+                if (relayOnline) {
                     queuedNAT?.let { callback ->
                         queuedNAT = null
                         diagnoseNAT(callback)
@@ -326,14 +312,12 @@ internal class CodexClient(
             "server_message" -> {
                 val message = envelope.optJSONObject("message") ?: return
                 if (message.has("method")) {
-                    if (isLocal) trackLocalTurn(message)
                     listener.onRpcEvent(message)
                     return
                 }
                 val id = (message.opt("id") as? Number)?.toInt() ?: return
                 val request = pending[id]?.takeIf { it.direct == onDirect } ?: return
                 pending.remove(id)
-                updateLocalWork()
                 main.removeCallbacks(request.timeout)
                 val error = message.optJSONObject("error")
                 if (error == null) request.callback.onComplete(message.optJSONObject("result") ?: JSONObject(), null)
@@ -342,7 +326,6 @@ internal class CodexClient(
             "error" -> {
                 val id = envelope.string("streamId").toIntOrNull()
                 val request = if (id == null) null else pending[id]?.takeUnless { it.direct }?.also { pending.remove(id) }
-                updateLocalWork()
                 if (request == null) {
                     listener.onFailure(envelope.string("error").ifEmpty { "中继请求失败" })
                 } else {
@@ -351,25 +334,6 @@ internal class CodexClient(
                 }
             }
         }
-    }
-
-    fun keepLocalPhoneInBackground(): Boolean = local?.keepPhoneInBackground() == true
-
-    fun localPhoneReturnedToForeground() { local?.phoneReturnedToForeground() }
-
-    private fun updateLocalWork() {
-        local?.setBusy(pending.isNotEmpty() || localRunningThreads.isNotEmpty())
-    }
-
-    private fun trackLocalTurn(message: JSONObject) {
-        val threadId = message.optJSONObject("params")?.string("threadId").orEmpty()
-        if (threadId.isEmpty()) return
-        when (message.string("method")) {
-            "turn/started" -> localRunningThreads.add(threadId)
-            "turn/completed" -> localRunningThreads.remove(threadId)
-            else -> return
-        }
-        updateLocalWork()
     }
 
     private fun sendSignal(kind: String, id: String = ""): Boolean {
@@ -592,7 +556,7 @@ internal class CodexClient(
     }
 
     internal fun retryDirectForShare() {
-        if (!active || relayOnly || isLocal || directActive) return
+        if (!active || relayOnly || directActive) return
         // Wake the scheduled reconnect without replacing a live socket.
         if (socket == null) reconnect?.let { main.removeCallbacks(it); open() }
         // Respect an in-progress handshake and the relay's per-client retry window.
@@ -838,7 +802,6 @@ internal class CodexClient(
     }
 
     private fun sendBusiness(text: String, onDirect: Boolean): Boolean {
-        if (isLocal) return local?.send(text) == true
         if (!onDirect) return secureRelay?.send(text) ?: (device.secureKey.isEmpty() && socket?.send(text) == true)
         val transport = direct
         if (transport?.send(text) == true) return true
@@ -864,7 +827,7 @@ internal class CodexClient(
     }
 
     fun requestProviderSettings(operation: String, params: JSONObject, requireDirect: Boolean, callback: RpcCallback) {
-        request("codexrm/provider/$operation", params, requireDirect && !isLocal, timeoutMs = 35_000, callback)
+        request("codexrm/provider/$operation", params, requireDirect, timeoutMs = 35_000, callback)
     }
 
     fun requestPhoneTransfer(operation: String, params: JSONObject, callback: RpcCallback) {
@@ -895,7 +858,7 @@ internal class CodexClient(
             main.post { callback.onComplete(null, IOException("P2P 直连已断开。")) }
             return
         }
-        if (!active || !online || (socket == null && local == null && !directActive)) {
+        if (!active || !online || (socket == null && !directActive)) {
             main.post { callback.onComplete(null, IOException("设备未连接，请确认本地 Agent 正在运行")) }
             return
         }
@@ -903,7 +866,6 @@ internal class CodexClient(
         val id = nextId
         val timeout = Runnable {
             val request = pending.remove(id)
-            updateLocalWork()
             request?.callback?.onComplete(null, RpcOutcomeUnknown(if (requireDirect) "P2P 直连请求超时" else "请求超时，请检查本地 Codex 是否正常运行"))
         }
         val onDirect = directActive
@@ -918,7 +880,6 @@ internal class CodexClient(
             callback.onComplete(null, IOException("消息发送失败"))
             return
         }
-        updateLocalWork()
         main.postDelayed(timeout, timeoutMs)
     }
 
@@ -986,8 +947,6 @@ internal class CodexClient(
 
     private fun rejectPending(message: String, onDirect: Boolean? = null) {
         val requests = pending.filterValues { onDirect == null || it.direct == onDirect }.keys.mapNotNull { pending.remove(it) }
-        if (onDirect == null) localRunningThreads.clear()
-        updateLocalWork()
         requests.forEach {
             main.removeCallbacks(it.timeout)
             it.callback.onComplete(null, RpcOutcomeUnknown(message))
@@ -1000,11 +959,6 @@ internal class CodexClient(
         online = false
         relayOnline = false
         cancelLANAttempt()
-        if (isLocal) {
-            local?.close(); local = null
-            rejectPending("本机 Codex 已关闭")
-            return
-        }
         runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
         runCatching { connectivity?.unregisterNetworkCallback(directNetworksCallback) }
         main.removeCallbacks(refreshDirectSources)

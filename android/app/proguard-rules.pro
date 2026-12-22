@@ -15,4 +15,3 @@
 -dontwarn org.openjsse.**
 -dontwarn org.conscrypt.**
 -keep class com.codexrm.mobile.NativeP2P { *; }
--keep class com.codexrm.mobile.PhoneScreenMain { public static void main(java.lang.String[]); }

@@ -27,7 +27,7 @@ if (-not $cfg.cloudreve.base -or -not $cfg.cloudreve.email -or (-not $cfg.cloudr
 }
 
 function Publish-LinuxAgent {
-    $versionPath = Join-Path $projectRoot 'internal/release/release.go'
+    $versionPath = Join-Path $projectRoot 'internal/release/release_linux.go'
     $text = Get-Content -LiteralPath $versionPath -Raw -Encoding UTF8
     $code = [regex]::Match($text, 'const VersionCode int64 = (\d+)')
     $name = [regex]::Match($text, 'const VersionName = "(\d+\.\d+\.\d+)"')

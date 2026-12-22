@@ -11,7 +11,7 @@ import (
 const closeCodexDesktopMethod = "codexrm/desktop/close"
 
 func (a *Agent) supportsCodexDesktopClose() bool {
-	return a.localEvent == nil && !a.cfg.Mock && a.cfg.AppServerURL == "" && desktop.CanCloseCodex()
+	return !a.cfg.Mock && a.cfg.AppServerURL == "" && desktop.CanCloseCodex()
 }
 
 func (a *Agent) closeCodexDesktop(ctx context.Context, params map[string]any) (result struct {

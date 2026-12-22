@@ -1,10 +1,10 @@
 # CodexRM
 
-**用 Android 手机远程操作电脑上的 Codex。** 扫码配对后，可以在手机上切换工作区、继续已有会话、发起任务、查看进度和处理审批。远程模式下，代码、命令和 Codex 都在 Windows 或 Linux 电脑上运行；手机不需要安装 Codex，也不是在远程操控整个桌面。安卓也可选用[本机 Codex](#安卓本机-codex)。Web 是免安装的备用入口。远程使用需要 CodexRM 中继，但可以用默认公共中继，不必自己部署。
+**用 Android 手机远程操作电脑上的 Codex。** 扫码配对后，可以在手机上切换工作区、继续已有会话、发起任务、查看进度和处理审批。远程模式下，代码、命令和 Codex 都在 Windows 或 Linux 电脑上运行；手机不需要安装 Codex，也不是在远程操控整个桌面。Web 是免安装的备用入口。远程使用需要 CodexRM 中继，但可以用默认公共中继，不必自己部署。
 
 **[获取 Android 客户端](#android-客户端)** · [下载 Windows / Linux Agent 与 Server](#选择下载包) · [中继与网络要求](#中继与网络要求) · [配对指南](#首次配对和发起任务) · [Linux Agent 专有功能](#linux-agent-专有功能)
 
-> CodexRM 是独立的社区项目，不是 OpenAI 官方产品。电脑端可安装并登录 Codex 桌面版，或安装并配置 Codex CLI；安卓本机模式请按下文安装独立扩展。
+> CodexRM 是独立的社区项目，不是 OpenAI 官方产品。电脑端可安装并登录 Codex 桌面版，或安装并配置 Codex CLI。
 
 ```text
 Android / Web ←── 端到端加密 ──→ CodexRM 中继 ←── 出站 WebSocket ──→ 电脑连接器（Agent） ←→ 本地 Codex
@@ -25,20 +25,20 @@ Android 和网页端可通过 RM 中继发送和查看对话中上传的 PNG、J
 
 ### Android 客户端
 
-首次安装请从 GitHub Release 的附件中下载已签名的 ARM64 APK；未附带 APK 的版本可向部署方获取。已安装的用户可在 CodexRM「设置 → 检查更新」内从主站更新。
+首次安装请下载 [Android ARM64 签名 APK](https://github.com/CyL-Cly/CodexRM/releases/download/stable/CodexRM-android-arm64-v8a-release.apk)。已安装的用户可在 CodexRM「设置 → 检查更新」内从主站更新。
 
 - 扫描 Agent 的配对二维码，或输入一次性配对码；可在多台已配对电脑之间切换。展开设备列表后长按可重命名；名称只在当前手机显示，不改变电脑端名称或配对，留空可恢复默认名称。
 - 长按对话可归档或永久删除，也可在当前对话的「工具」菜单删除。永久删除需要确认，不会删除工作区文件；旧版 Codex 不支持时可更新 Codex 或改用归档。
 - 配对的 Windows 电脑在线且 Agent 支持时，可从 Android 或网页端的设备设置选择「关闭桌面 Codex」。会话被占用、以只读方式打开时也有快捷入口。新版 Agent 会强制结束已验证的桌面 Codex 进程（即使在托盘后台），不会结束 CodexRM Agent 或它使用的 Codex CLI。Android 会重新检查当前会话的占用状态，不会自动重发草稿。
 - 支持后台任务通知、深色模式、自定义聊天背景和系统分享。下载位置可在设置中调整。
 - **聊天菜单、回执和离线待发**：输入栏「菜单」提供新会话、代码审查草稿、目标与计划草稿等快捷入口。最近会话列表和打开过的对话保存在本机，离线可查看；断线仍可输入并把纯文字放入待发队列。点击待发气泡的状态可取消。连接恢复且打开的会话可发送后，按顺序发送；设备确认接收后，气泡出现 `✓`，不表示已读或任务已完成。已经提交但结果不明的消息不会自动重发。附件继续使用在线发送。
-- **回复按钮**：「菜单 → 回复按钮」只作用于当前工作区，默认开启，需要更新后的电脑 Agent 或安卓本机 Codex 运行扩展。Agent 在工作区的 `AGENTS.md`（或已有的 `AGENTS.override.md`）加入受管规则，不向消息附加提示词。关闭后只移除受管段落，并记住该工作区的关闭状态；自行编写的规则不变。已打开的会话可能保留旧规则，新会话使用最新设置。Codex 在最终回复末尾给出 `codexrm-actions` 代码围栏，内容为 JSON 二维数组，例如 `[[{"label":"列出改动","prompt":"请列出改动。"}]]`。最多三行，每行最多两个按钮；`prompt` 只填入草稿，`url` 仅接受 HTTPS 并在打开前询问。
+- **回复按钮**：「菜单 → 回复按钮」只作用于当前工作区，默认开启，需要更新后的电脑 Agent。Agent 在工作区的 `AGENTS.md`（或已有的 `AGENTS.override.md`）加入受管规则，不向消息附加提示词。关闭后只移除受管段落，并记住该工作区的关闭状态；自行编写的规则不变。已打开的会话可能保留旧规则，新会话使用最新设置。Codex 在最终回复末尾给出 `codexrm-actions` 代码围栏，内容为 JSON 二维数组，例如 `[[{"label":"列出改动","prompt":"请列出改动。"}]]`。最多三行，每行最多两个按钮；`prompt` 只填入草稿，`url` 仅接受 HTTPS 并在打开前询问。
 - **首次会话同步**：已配对的手机同时尝试局域网发现（优先尝试上次可用地址）和 RM。谁先通过身份验证就先同步，RM 不再等待直连。局域网随后连上时，仅新请求切过去。局域网直连建立 10 秒后，手机主动关闭 RM 连接。新建局域网直连仍需要 Agent 近期从 RM 同步过的配对名单；已建立的新版安全直连不因 RM 掉线或名单缓存过期而断开。
 - **文件传输助手** 通过 P2P 直连在手机与电脑之间发送文件或文字，不需要创建 Codex 会话。在 Windows 上可从 Agent 托盘打开对应的文件传输页。
 
 #### Visualize 互动图表
 
-在启用了 Visualize 技能的会话中请求图表，然后点助手回复里的「展开互动图表」。宽幅图表直接全屏；切换全屏不会重载，收起或离开会话后不会保存图表内部状态。需要连通支持 `inlineVisualizations` 的 Agent 或 Android 本机运行扩展，**无需开启远程文件管理**。普通 HTML 链接和代码块不会在聊天里执行。
+在启用了 Visualize 技能的会话中请求图表，然后点助手回复里的「展开互动图表」。宽幅图表直接全屏；切换全屏不会重载，收起或离开会话后不会保存图表内部状态。需要连通支持 `inlineVisualizations` 的 Agent，**无需开启远程文件管理**。普通 HTML 链接和代码块不会在聊天里执行。
 
 Agent 仅返回当前会话助手明确引用的 UTF-8 HTML（上限 1 MiB），文件须位于该会话的可视化目录或工作区。图表在不透明 iframe 中运行，内置共享样式、Floating UI 和 Lucide；标准图表仅可额外加载 `persistent.oaistatic.com` 上有版本的图表模块。自包含图表无需手机访问 CDN；不支持从图表向 Codex 发起追问。
 
@@ -47,20 +47,6 @@ Agent 仅返回当前会话助手明确引用的 UTF-8 HTML（上限 1 MiB），
 ```powershell
 adb shell am instrument -w -r -e visualizationCheck true com.codexrm.mobile.imageqa.test/com.codexrm.mobile.ImageRenderingInstrumentation
 ```
-
-### 安卓本机 Codex
-
-在 Android 11 或更新的 ARM64 设备上，从设备列表选择「本机 Codex」。首次使用时从 Cloudreve 下载并安装独立 APK「Codex 本地运行扩展」，随后按系统提示给**扩展**开启「所有文件访问权限」。主 APK 不包含 Codex；扩展可单独卸载。该授权覆盖共享存储，不包含其他应用的私有目录。 已安装的扩展有新版本时，可进入「设置 → 本机 Codex 设置 → 更新本机运行扩展」。扩展与主应用复用校验和安装流程；首次安装或从其他安装渠道迁移仍可能需要 Android 确认。同一安装来源后续更新在系统允许时免确认。
-
-默认工作区是共享存储下的 `CodexRM` 文件夹，也可以选择其他可访问的文件夹。在「设置 → 本机 Codex 设置 → 模型供应商」添加兼容 `/v1/responses` 的服务地址、API Key 和模型 ID，再为新会话选择该供应商。不需要电脑、中继或 ChatGPT 登录；模型推理仍由选定的在线供应商处理。默认本机任务随客户端退出前台而停止；开启手机操作后，运行中的本机任务可在后台保活。远程文件传输不适用于本机设备。
-
-**操作手机（实验功能）**：使用支持此功能的主 APK 和本机运行扩展 1.0.6 或更新版本。在 Android 的主用户中选择「本机 Codex → 设置 → 本机 Codex 设置 → 手机操作 → 本机虚拟屏」，并在 KernelSU 中只给 **CodexRM 主应用**（`com.codexrm.mobile`）授权，不要给 **运行扩展**（`com.codexrm.runtime`）授权。可以对本机 Codex 说：「在虚拟屏打开 `com.android.settings`，读一下当前页面；不要更改设置。」
-
-本机工具 `codexrm_phone/screen` 返回独立虚拟屏的窗口和节点（文本、控件状态、可用操作），用节点 ID 点击、长按、输入和滚动，也支持打开应用和返回。操作后返回新的节点树；上次节点 ID 会失效。没有截图、坐标点击或物理屏幕回退。游戏、Canvas、自绘页面等如果没有暴露无障碍节点，就无法可靠点击。部分 ROM 或应用可能拒绝在副屏运行。无法确认能创建独立任务时（例如入口使用 `singleTask` 或 `singleInstance`），工具不会启动应用，以免移动手机上已打开的任务。节点内容可能进入会话记录并发送给所选模型服务，请勿处理敏感页面。
-
-启用时会有前台通知。运行中的本机任务在锁屏或退后台时最多保活 30 分钟；后台任务结束、切换设备、关闭开关或从通知停止时释放虚拟屏。在前台可继续复用同一虚拟屏。此功能不修改系统电池白名单，也不会保持物理屏幕常亮；实际锁屏行为和后台存活受 ROM 限制。
-
-维护者用 `build/scripts/release-android-codex-runtime.ps1` 单独构建、签名和发布扩展。扩展与主 APK 必须使用相同签名；更新扩展时递增它自己的版本号，经 Cloudreve 匿名下载校验后再更新 `android/app/src/main/assets/android-codex-runtime.json`。主包只包含这份含 SHA-256 的下载清单。
 
 ## 产品官网
 
@@ -104,7 +90,7 @@ adb shell am instrument -w -r -e visualizationCheck true com.codexrm.mobile.imag
 
 ### 选择下载包
 
-[GitHub Releases](https://github.com/CyL-Cly/CodexRM/releases) 的 **Assets** 提供手动安装包，不要下载源码压缩包。主站的 ZIP / APK 和更新清单供应用内自动更新使用，不作为 GitHub 安装附件发布。签名 APK 可同时用于首次安装和覆盖升级。
+[GitHub Stable](https://github.com/CyL-Cly/CodexRM/releases/tag/stable) 的 **Assets** 提供各平台最新的手动安装包。各端独立维护版本，版本号和源码提交见发布说明及 `SOURCES.txt`。主站单独分发自动更新包和清单。签名 APK 可用于首次安装和覆盖升级。
 
 | 用途 | 附件后缀 | 如何使用 |
 | --- | --- | --- |
@@ -112,11 +98,11 @@ adb shell am instrument -w -r -e visualizationCheck true com.codexrm.mobile.imag
 | Linux x86-64 被控电脑 | `linux-amd64-agent.tar.gz` | 解压后启动 `codexrm-agent` |
 | Linux ARM64 被控电脑 | `linux-arm64-agent.tar.gz` | 解压后启动 `codexrm-agent` |
 | Linux x86-64 中继主机（仅自部署时下载） | `linux-amd64-server.tar.gz` | 内含 Server、`web/` 和安装脚本，见[自行部署](#自行部署) |
-| Android ARM64 手机 | 签名 `.apk`（如该 Release 提供） | 安装后扫描 Agent 的配对二维码 |
+| Android ARM64 手机 | `android-arm64-v8a-release.apk` | 安装后扫描 Agent 的配对二维码 |
 
-Linux 主机运行 `uname -m`，`x86_64` 对应 `amd64`，`aarch64` 对应 `arm64`。下载后可对照同一 Release 中的 `SHA256SUMS.txt` 校验文件。没有 Android 安装包时，可以直接用手机浏览器连接。
+Linux 主机运行 `uname -m`，`x86_64` 对应 `amd64`，`aarch64` 对应 `arm64`。下载后可对照同一 Release 中的 `SHA256SUMS.txt` 校验文件。也可以直接用手机浏览器连接。
 
-维护者可在 GitHub Actions 手动运行 **Nightly** 构建安装包。勾选 `include_android` 会用 `android-release-signing` 环境构建、签名并校验 APK；未勾选时仅构建 Windows / Linux 安装包。勾选 `build_only` 只生成构建产物，不创建 Release。主站更新仍通过本地发布脚本和 Cloudreve/RM 清单单独发布。
+GitHub Actions 的 **Nightly** 只生成构建产物，不自动创建 Release。手动运行时可勾选 `include_android` 构建签名 APK，勾选 `verify_antigravity` 验证独立安装包。主站更新通过本地发布脚本和 Cloudreve/RM 清单单独发布。
 
 ### 首次配对和发起任务
 
@@ -247,7 +233,7 @@ Agent、Server、Android 和 Web 在同一仓库开发和构建。`protocol/`、
 
 原 Agent / Server 仓库保留旧提交与版本，后续开发在本仓库。合仓的导入基线为 Agent `4ea4a2a24caecb823ab2aa8682d0232782c5bce2`、Server `ee9adbf85a11fe5998e0921cc06eb49a10fc0707`；Antigravity 源自独立的 `bot_connacter` 项目。
 
-正式 Windows/Linux Agent 或 Server 更新前，分别调整 `internal/release/release.go` 或 `release/server.go`；发布工具读取源代码中的版本。GitHub Nightly 的 `SOURCES.txt` 记录构建所用的主仓库提交。可用 `build_only` 仅验证打包；提交信息带 `[skip nightly publish]` 时只构建，不发布 GitHub Release。Antigravity 手动包单独构建与上架，不使用普通 Agent 的安装或更新清单。
+Windows Agent、Linux Agent、Android 和 Server 分别在 `internal/release/release.go`、`internal/release/release_linux.go`、`android/app/build.gradle.kts` 和 `release/server.go` 维护版本。只递增本次更新组件的版本和版本码。GitHub 始终使用 `stable`，同一平台沿用固定附件名，替换安装包时同步更新版本说明、`SOURCES.txt` 和 `SHA256SUMS.txt`。Antigravity 手动包单独构建与上架。
 
 ## 构建与测试
 
@@ -327,11 +313,11 @@ codex app-server --listen ws://127.0.0.1:4500
 
 本节仅适用于希望替换默认公共中继的用户。普通远程会话只需要 HTTPS + WSS，不用为中继开启 SSE 或 HTTP/3（QUIC）。
 
-在使用 systemd 的 Linux x86-64 中继主机上安装。先从 GitHub Releases 下载 `linux-amd64-server.tar.gz`，并按同一预发布的 `SHA256SUMS.txt` 核对文件。准备一个指向主机的域名和 TLS 证书，以便客户端通过 HTTPS 连接。
+在使用 systemd 的 Linux x86-64 中继主机上安装。先从 GitHub Releases 下载 `linux-amd64-server.tar.gz`，并按同一发布页的 `SHA256SUMS.txt` 核对文件。准备一个指向主机的域名和 TLS 证书，以便客户端通过 HTTPS 连接。
 
 ```bash
 # 将路径替换为已下载的 Server 包
-archive=/path/to/CodexRM-nightly-…-linux-amd64-server.tar.gz
+archive=/path/to/CodexRM-linux-amd64-server.tar.gz
 mkdir -p server-package
 tar -xzf "$archive" -C server-package
 cd server-package

@@ -84,8 +84,6 @@ private const val ATTACHMENT_CAMERA_URI_FLAGS = Intent.FLAG_GRANT_READ_URI_PERMI
 
 internal class MainActivity : ComponentActivity() {
     private lateinit var store: DeviceStore
-    private val localCodexDevice = Device("", "", "", LocalCodex.AGENT, "本机 Codex", os = "android")
-    private var offerLocalPermission = false
     private lateinit var attachmentStore: AttachmentStore
     private lateinit var imageLoader: MessageImageLoader
     private lateinit var workspaceFiles: WorkspaceFileUi
@@ -356,15 +354,6 @@ internal class MainActivity : ComponentActivity() {
     private var snapshotRequestVersion = 0
     private val detachedThreads = DetachedThreadState()
     private val handler = Handler(Looper.getMainLooper())
-    private var phoneBackgroundUntil = 0L
-    private val checkPhoneBackground = object : Runnable {
-        override fun run() {
-            if (started) return
-            if (android.os.SystemClock.elapsedRealtime() < phoneBackgroundUntil && client?.keepLocalPhoneInBackground() == true) {
-                handler.postDelayed(this, 5_000)
-            } else disconnect()
-        }
-    }
     private val elapsedTicker = object : Runnable {
         override fun run() {
             if (running && startedAt > 0) {
@@ -403,17 +392,19 @@ internal class MainActivity : ComponentActivity() {
         workspaceFiles = WorkspaceFileUi(this, { client }, { device }, { supportsFileDownloads() }) {
             if (::adapter.isInitialized) adapter.refreshFileCards()
         }
-        attachmentPickerKey = savedInstanceState?.getString("attachmentPickerKey").orEmpty()
-        attachmentCameraFile = savedInstanceState?.getString("attachmentCameraFile").orEmpty()
         Ui.configure(this, store.darkThemeMode.isDark(systemDark(resources.configuration)))
         devices = store.load()
-        localCodexDevice.alias = store.localDeviceAlias
-        restoreThreadId = savedInstanceState?.getString("threadId").orEmpty()
-        device = if (store.selectedId == LocalCodex.AGENT && LocalCodex.supported) localCodexDevice
-            else devices.firstOrNull { it.agentId == store.selectedId } ?: devices.firstOrNull()
+        val selectedId = store.selectedId
+        val selected = devices.firstOrNull { it.agentId == selectedId }
+        // A removed device's conversation and pending attachments must not follow the fallback device.
+        val deviceState = savedInstanceState.takeIf { selected != null }
+        attachmentPickerKey = deviceState?.getString("attachmentPickerKey").orEmpty()
+        attachmentCameraFile = deviceState?.getString("attachmentCameraFile").orEmpty()
+        restoreThreadId = deviceState?.getString("threadId").orEmpty()
+        device = selected ?: devices.firstOrNull()
         outboxOwnerAgentId = currentAgent()
         if (device == null) showPair() else showMain(reset = true)
-        restoreModelChoice(savedInstanceState)
+        restoreModelChoice(deviceState)
         if (savedInstanceState == null) acceptExternalIntent(intent)
         else {
             @Suppress("DEPRECATION")
@@ -435,8 +426,6 @@ internal class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        handler.removeCallbacks(checkPhoneBackground)
-        client?.localPhoneReturnedToForeground()
         TaskMonitor.stop(this)
         started = true
         appearance.start()
@@ -473,7 +462,7 @@ internal class MainActivity : ComponentActivity() {
         transfers.pause()
         DeviceRevokeJob.onFailure = null
         handler.removeCallbacks(modelRefresh)
-        if (mainVisible && online && currentAgent() != LocalCodex.AGENT && !isChangingConfigurations && TaskMonitor.enabled(this, currentAgent())) {
+        if (mainVisible && online && !isChangingConfigurations && TaskMonitor.enabled(this, currentAgent())) {
             val activeThreads = threadList.activeIds.toMutableSet()
             if (running && currentThreadId.isNotEmpty()) activeThreads.add(currentThreadId)
             if (activeThreads.isNotEmpty()) {
@@ -498,10 +487,7 @@ internal class MainActivity : ComponentActivity() {
         saveDraft()
         devicePopup?.dismiss()
         handler.removeCallbacks(snapshotTicker)
-        if (!isFinishing && !isChangingConfigurations && client?.keepLocalPhoneInBackground() == true) {
-            phoneBackgroundUntil = android.os.SystemClock.elapsedRealtime() + 30 * 60_000L
-            handler.postDelayed(checkPhoneBackground, 5_000)
-        } else disconnect()
+        disconnect()
         super.onStop()
     }
     override fun onDestroy() {
@@ -625,8 +611,7 @@ internal class MainActivity : ComponentActivity() {
         card.addView(Ui.text(this, "配对码有效期 10 分钟，仅可使用一次。\n只有完成配对的设备才能访问这台电脑。", 12f, Ui.DIM).apply {
             gravity = Gravity.CENTER; setLineSpacing(0f, 1.4f); setPadding(0, Ui.dp(context, 22), 0, 0)
         })
-        if (device?.agentId == LocalCodex.AGENT || devices.any { it.agentId !in expiredAgentIds }) card.addView(Ui.button(this, "返回设备") { showMain() }, matchWidth(top = 12))
-        if (LocalCodex.supported) card.addView(Ui.button(this, "本机 Codex") { chooseLocalCodex() }, matchWidth(top = 8))
+        if (devices.any { it.agentId !in expiredAgentIds }) card.addView(Ui.button(this, "返回设备") { showMain() }, matchWidth(top = 12))
         card.addView(Ui.button(this, "设置") { showAppSettings() }, matchWidth(top = 8))
         Ui.applyWindowInsets(scroll)
         pairPage = scroll
@@ -722,10 +707,6 @@ internal class MainActivity : ComponentActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 7361) {
-            if (device?.agentId == LocalCodex.AGENT && !online) { client?.stop(); client = null; connect() }
-            return
-        }
         if (workspaceFiles.onActivityResult(requestCode, resultCode, data)) {
             settingsPage?.refreshActionSummaries()
             return
@@ -757,9 +738,8 @@ internal class MainActivity : ComponentActivity() {
         mainVisible = true
         pairPage = null
         setContentView(mainRoot)
-        device = if (store.selectedId == LocalCodex.AGENT && LocalCodex.supported) localCodexDevice
-            else devices.firstOrNull { it.agentId == store.selectedId && it.agentId !in expiredAgentIds }
-                ?: devices.firstOrNull { it.agentId !in expiredAgentIds }.also { store.selectedId = it?.agentId.orEmpty() }
+        device = devices.firstOrNull { it.agentId == store.selectedId && it.agentId !in expiredAgentIds }
+            ?: devices.firstOrNull { it.agentId !in expiredAgentIds }.also { store.selectedId = it?.agentId.orEmpty() }
         if (device == null) { showPair(); return }
         outboxOwnerAgentId = currentAgent()
         if (reset) {
@@ -1577,15 +1557,6 @@ internal class MainActivity : ComponentActivity() {
             }
             override fun onRpcEvent(message: JSONObject) { if (device?.agentId == current.agentId) handleRpcEvent(message) }
             override fun onFailure(message: String) { if (mainVisible) toast(message) }
-            override fun onLocalPermissionRequired() {
-                if (device !== current || !mainVisible) return
-                if (!offerLocalPermission) { toast(LocalCodex.PERMISSION); return }
-                offerLocalPermission = false
-                if (runCatching { startActivityForResult(LocalCodex.permissionIntent(), 7361) }.isFailure) {
-                    val fallback = Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                    if (runCatching { startActivityForResult(fallback, 7361) }.isFailure) toast(LocalCodex.PERMISSION)
-                }
-            }
             override fun onDirectFallback() {
                 if (online && device?.agentId == current.agentId) bootstrap()
             }
@@ -1621,7 +1592,6 @@ internal class MainActivity : ComponentActivity() {
         quotaError = false
         pinChange = null
         closeQuota()
-        handler.removeCallbacks(checkPhoneBackground)
         generation++
         flushBackgroundTranscript()
         abandonBackgroundDelivery()
@@ -1813,8 +1783,7 @@ internal class MainActivity : ComponentActivity() {
         return listVersion
     }
 
-    private fun isAgyDevice(item: Device): Boolean = item.agentId != LocalCodex.AGENT &&
-        item.serverName.equals("Antigravity", ignoreCase = true)
+    private fun isAgyDevice(item: Device): Boolean = item.serverName.equals("Antigravity", ignoreCase = true)
 
     private fun quotaKey(item: Device): String = "${item.serverUrl}|${item.agentId}|${item.clientId}"
 
@@ -1886,7 +1855,7 @@ internal class MainActivity : ComponentActivity() {
 
     private fun parseProviderModels(result: JSONObject, showWarnings: Boolean) {
         modelCatalogLoaded = true
-        modelCatalog = ModelCatalog(result, localOnly = currentAgent() == LocalCodex.AGENT)
+        modelCatalog = ModelCatalog(result)
         refreshModelChoices()
         updateSendState()
         scheduleOutboxDrain()
@@ -1993,16 +1962,6 @@ internal class MainActivity : ComponentActivity() {
             return
         }
         selectionDialog?.dismiss()
-        if (currentAgent() == LocalCodex.AGENT && models.isEmpty()) {
-            if (!modelCatalogLoaded) {
-                toast("正在获取本机模型，请稍后重试")
-                loadModels()
-            } else {
-                configSheet?.dismiss()
-                showAppSettings(openProviders = true)
-            }
-            return
-        }
         selectionDialog = showMiuixSelectionDialog(this, "选择模型") { close ->
             MiuixModelChoices(models, selectedModelOption, close) { row ->
                 close()
@@ -2863,7 +2822,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun canContinueTurn(): Boolean {
-        if (currentThreadId.isEmpty() || readOnly || providerUnavailable || localModelBlockReason() != null || running || latestTurn?.canContinue != true) return false
+        if (currentThreadId.isEmpty() || readOnly || providerUnavailable || running || latestTurn?.canContinue != true) return false
         if (composer.text.isNotBlank() || attachmentFiles.isNotEmpty() || preparingAttachments || editingQueueDraft == composerBinding) return false
         val queue = messageQueues[currentThreadId]
         return queue == null || (!queue.optBoolean("dispatching") &&
@@ -2882,20 +2841,6 @@ internal class MainActivity : ComponentActivity() {
         outbox.begin(pending); activePendingSendId = pending.id; persistOutbox()
         sending = true; updateControls()
         startTurn(text, creating = false, openGeneration, emptyList(), pending)
-    }
-
-    private fun localModelBlockReason(): String? {
-        if (currentAgent() != LocalCodex.AGENT) return null
-        if (currentThread != null) {
-            return if (currentThread?.let(modelCatalog::threadProviderId).isNullOrEmpty())
-                "本机未登录 GPT，请新建会话并选择第三方模型" else null
-        }
-        return when {
-            selectedModel() != null -> null
-            !modelCatalogLoaded -> "正在获取本机模型"
-            models.isEmpty() -> "请先在模型供应商中配置第三方模型"
-            else -> "请选择第三方模型"
-        }
     }
 
     private fun sendMessage(steer: Boolean) = submitMessage(steer)
@@ -2928,7 +2873,6 @@ internal class MainActivity : ComponentActivity() {
             toast("此会话为只读，请新建会话")
             return
         }
-        localModelBlockReason()?.let { toast(it); return }
         if (running && !steer && !info.optBoolean("messageQueue")) { toast("请更新本地 Agent 以支持排队发送"); return }
         if (files.isNotEmpty() && !info.has("attachments")) { toast("请更新本地 Agent 以支持文件和图片"); return }
         val sender = client ?: return
@@ -3013,7 +2957,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun nextVisibleSend(): PendingSend? = if (!running && !readOnly && cachedAt == 0L && currentThreadId !in deletingThreads &&
-        !providerUnavailable && localModelBlockReason() == null && !agentQueueBusy(currentThreadId)) {
+        !providerUnavailable && !agentQueueBusy(currentThreadId)) {
         outbox.next(composerBinding, ::pathKey)
     } else null
 
@@ -3132,9 +3076,7 @@ internal class MainActivity : ComponentActivity() {
         if (value.threadId.isEmpty()) {
             val path = value.cwd.ifEmpty { info.string("cwd") }
             val (provider, model, preferredEffort) = store.modelPreference(value.agentId, pathKey(path))
-            if (value.agentId == LocalCodex.AGENT && !modelCatalogLoaded) { finish(defer = true); return }
             val choice = modelCatalog.selectedOption(modelCatalog.options(provider), provider, model)
-            if (value.agentId == LocalCodex.AGENT && choice == null) { finish(defer = true); return }
             if (markSending(value) == null) { finish(defer = outbox.get(value.id) == value); return }
             backgroundSent = true
             transport.request("thread/start", workspaceInstructionParams("thread/start", threadStartParams(path, choice))) { result, error ->
@@ -3169,7 +3111,6 @@ internal class MainActivity : ComponentActivity() {
                     desktopWriterConflict(error) || error is RpcOutcomeUnknown -> finish(defer = true)
                     thread == null || thread.string("id") != id -> reject(error?.message.ifNullOrEmpty("无法恢复待发消息的会话"))
                     thread.optBoolean("codexrmProviderUnavailable") || result.optBoolean("codexrmArchived") ||
-                        value.agentId == LocalCodex.AGENT && modelCatalog.threadProviderId(thread).isEmpty() ||
                         thread.objectAt("status").string("type") == "active" || agentQueueBusy(id) -> finish(defer = true)
                     else -> start(value, thread, result)
                 }
@@ -3227,7 +3168,6 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun dispatchMessage(text: String, steer: Boolean, files: List<JSONObject>, pending: PendingSend) {
-        localModelBlockReason()?.let { failSend(pending, null, it); return }
         val sendOpenGeneration = openGeneration
         if (running) sendFollowup(text, steer, sendOpenGeneration, files, pending)
         else if (currentThread == null) {
@@ -3783,7 +3723,7 @@ internal class MainActivity : ComponentActivity() {
         val card = Ui.column(this).apply { setPadding(Ui.dp(context, 12), Ui.dp(context, 10), Ui.dp(context, 12), Ui.dp(context, 10)); background = Ui.rounded(Ui.SURFACE, Ui.dp(context, 12).toFloat(), Ui.BORDER) }
         val header = Ui.column(this, false).apply { gravity = Gravity.CENTER_VERTICAL }
         header.addView(Ui.text(this, "${if (queue.optBoolean("paused")) "排队已暂停" else "待发送"} · ${entries.length()} 条", 12f, Ui.MUTED), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        if (queue.optBoolean("paused") && !providerUnavailable && localModelBlockReason() == null) header.addView(Ui.button(this, "继续排队") { changeMessageQueue("resume") })
+        if (queue.optBoolean("paused") && !providerUnavailable) header.addView(Ui.button(this, "继续排队") { changeMessageQueue("resume") })
         card.addView(header, matchWidth())
         for (index in 0 until entries.length()) {
             val entry = entries.optJSONObject(index) ?: continue
@@ -3814,7 +3754,7 @@ internal class MainActivity : ComponentActivity() {
     private fun changeMessageQueue(action: String, id: String = "", draft: QueuedComposerDraft? = null) {
         val threadId = currentThreadId
         if (!online || sending || loading || readOnly || threadId.isEmpty()) return
-        if (action == "resume" && (providerUnavailable || localModelBlockReason() != null)) return
+        if (action == "resume" && providerUnavailable) return
         val binding = composerBinding
         if (draft != null && (preparingAttachments || editingQueueDraft != null || binding.threadId != threadId)) return
         val requestClient = client ?: return
@@ -4135,7 +4075,7 @@ internal class MainActivity : ComponentActivity() {
         deviceDropdown.visibility = if (devicesExpanded) View.VISIBLE else View.GONE
         deviceListScroll.layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            if (devicesExpanded) min(Ui.dp(this, 56) * (devices.size + if (LocalCodex.supported) 1 else 0), Ui.dp(this, 224)) else 0,
+            if (devicesExpanded) min(Ui.dp(this, 56) * devices.size, Ui.dp(this, 224)) else 0,
         )
         sidebarConnectionButton = null
         deviceRows.removeAllViews()
@@ -4145,45 +4085,9 @@ internal class MainActivity : ComponentActivity() {
             row.setOnClickListener { selectDevice(item, closeSidebarAfter = true) }
             deviceRows.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 56)))
         }
-        if (LocalCodex.supported) {
-            val row = deviceRow(localCodexDevice, device?.agentId == LocalCodex.AGENT, inSidebar = true) { scheduleDeviceActions(localCodexDevice) }
-            row.setOnClickListener { chooseLocalCodex(closeSidebarAfter = true) }
-            deviceRows.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 56)))
-        }
-    }
-
-    private fun chooseLocalCodex(closeSidebarAfter: Boolean = false) {
-        if (!LocalCodex.supported) { toast(LocalCodex.UNSUPPORTED); return }
-        if (!LocalCodex.available(this)) {
-            if (LocalCodex.installed(this)) { toast("运行扩展与 CodexRM 签名不一致，请安装对应来源的版本。"); return }
-            styledDialog(MiuixDialog.Builder(this).setTitle("Codex 本地运行扩展")
-                .setMessage("首次使用需要下载并安装独立运行扩展。安装后需要允许它访问设备文件，才能读取和修改工作区。")
-                .setPositiveButton("下载扩展") { _, _ ->
-                    requestLocalCodexDownload()
-                }.setNegativeButton("取消", null))
-            return
-        }
-        offerLocalPermission = true
-        if (device?.agentId == LocalCodex.AGENT && !mainVisible) {
-            showMain()
-        } else if (device?.agentId == LocalCodex.AGENT && !online) {
-            if (closeSidebarAfter) closeSidebar()
-            disconnect(); connect()
-        } else selectDevice(localCodexDevice, closeSidebarAfter)
-    }
-
-    private fun requestLocalCodexDownload() {
-        if (!LocalCodex.supported) { toast(LocalCodex.UNSUPPORTED); return }
-        if (updateDialog?.isShowing == true) { toast("已有安装或更新正在进行"); return }
-        runCatching { LocalCodexDownload.release(this) }
-            .onSuccess(::prepareUpdateDownload)
-            .onFailure { error ->
-                showUpdateFailure(error.message ?: "本机运行扩展的发布信息不可用") { requestLocalCodexDownload() }
-            }
     }
 
     private fun selectDevice(item: Device, closeSidebarAfter: Boolean) {
-        if (item.agentId != LocalCodex.AGENT) offerLocalPermission = false
         devicePopup?.dismiss()
         devicesExpanded = false
         if (closeSidebarAfter) closeSidebar() else updateBackHandling()
@@ -4208,11 +4112,6 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun deviceStatus(item: Device, selected: Boolean): String {
-        if (item.agentId == LocalCodex.AGENT) return when {
-            selected && item.online -> "在此手机上运行 · 已连接"
-            LocalCodex.available(this) -> "在此手机上运行 · 点击连接"
-            else -> "按需安装运行扩展"
-        }
         val version = (if (selected) info.string("version").ifEmpty { item.appVersion } else item.appVersion)
             .takeIf { it.isNotEmpty() }?.let { "Agent v$it · " }.orEmpty()
         return when {
@@ -4454,7 +4353,7 @@ internal class MainActivity : ComponentActivity() {
         val pathInput = MiuixFieldView(this, "输入设备上的绝对目录路径")
         pathRow.addView(pathInput, LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1f))
         lateinit var browseDirectory: (String) -> Unit
-        val canBrowse = currentAgent() == LocalCodex.AGENT || info.optBoolean("directFiles")
+        val canBrowse = info.optBoolean("directFiles")
         val go = Ui.button(this, "前往") { browseDirectory(pathInput.text) }; pathRow.addView(go)
         go.visibility = if (canBrowse) View.VISIBLE else View.GONE
         column.addView(pathRow, matchWidth())
@@ -4558,13 +4457,6 @@ internal class MainActivity : ComponentActivity() {
                     ),
                 )
             }
-            if (LocalCodex.supported) BasicComponent(title = localCodexDevice.displayName, summary = deviceStatus(localCodexDevice, device?.agentId == LocalCodex.AGENT),
-                endActions = { RadioButton(selected = device?.agentId == LocalCodex.AGENT, onClick = null) },
-                modifier = Modifier.combinedClickable(
-                    onClick = { close(); chooseLocalCodex() },
-                    onLongClickLabel = InteractionCopy.DEVICE_ACTIONS_LABEL,
-                    onLongClick = { scheduleDeviceActions(localCodexDevice) },
-                ))
             BasicComponent(title = "添加新设备", onClick = { close(); showPair() })
         }
         popup.setOnDismissListener { if (devicePopup === popup) devicePopup = null }
@@ -4617,13 +4509,12 @@ internal class MainActivity : ComponentActivity() {
         android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show()
     }
 
-    private fun showAppSettings(openProviders: Boolean = false) {
+    private fun showAppSettings() {
         if (mainVisible) closeSidebar()
         settingsPage?.dismiss()
         val agent = currentAgent()
-        val local = agent == LocalCodex.AGENT
         fun availability(): String? = when {
-            agent != currentAgent() || !online -> if (local) "请启动本机运行扩展后重试。" else "请连接这台电脑后重试。"
+            agent != currentAgent() || !online -> "请连接这台电脑后重试。"
             !info.optBoolean("providerManagement") -> "此电脑 Agent 不支持供应商管理，请更新后重试。"
             else -> null
         }
@@ -4632,8 +4523,7 @@ internal class MainActivity : ComponentActivity() {
             appearance = appearance,
             pickBackground = ::pickBackgroundImage,
             reportBackground = ::reportBackgroundResult,
-            local = local,
-            direct = { client?.usingDirect == true || device?.agentId == LocalCodex.AGENT },
+            direct = { client?.usingDirect == true },
             request = { operation, params, requireDirect, callback ->
                 val current = client
                 val blocked = availability()
@@ -4651,7 +4541,7 @@ internal class MainActivity : ComponentActivity() {
                         choice = SettingsPage.Choice("深色模式", DarkThemeMode.entries.map { it.label },
                             { store.darkThemeMode.ordinal }, { setDarkThemeMode(DarkThemeMode.entries[it]) }),
                     ),
-                    device?.takeUnless { it.agentId == LocalCodex.AGENT }?.let { current ->
+                    device?.let { current ->
                         SettingsPage.Section("通知", toggle = SettingsPage.Toggle(
                             title = "后台任务通知",
                             checked = { TaskMonitor.enabled(this, current.agentId) },
@@ -4691,27 +4581,18 @@ internal class MainActivity : ComponentActivity() {
                     add(SettingsPage.Section("权限", actions = listOf(
                         SettingsPage.Action("工作区设置", ::showSettings) { "文件访问与审批策略" },
                     )))
-                    if (local) add(SettingsPage.Section("手机操作", actions = listOf(
-                        SettingsPage.Action("本机虚拟屏", ::showLocalPhoneControl) {
-                            if (LocalPhoneControl.enabled(this@MainActivity)) "已开启 · KernelSU" else "未开启"
-                        },
-                    )))
                     if (current != null) {
                         add(SettingsPage.Section("服务与模型", actions = buildList {
                             add(providers)
-                            if (!local) {
-                                add(SettingsPage.Action("检查并更新电脑 Agent", ::confirmAgentUpdate))
-                                if (canCloseCodexDesktop()) {
-                                    add(SettingsPage.Action("关闭桌面 Codex", { confirmCodexDesktopClose() }))
-                                }
-                            } else if (LocalCodexDownload.updateAvailable(this@MainActivity)) {
-                                add(SettingsPage.Action("更新本机运行扩展", ::requestLocalCodexDownload))
+                            add(SettingsPage.Action("检查并更新电脑 Agent", ::confirmAgentUpdate))
+                            if (canCloseCodexDesktop()) {
+                                add(SettingsPage.Action("关闭桌面 Codex", { confirmCodexDesktopClose() }))
                             }
                         }))
                     }
                 }
             },
-        ).also { it.show(openProviders) }
+        ).also { it.show() }
     }
 
     private fun showDownloadSettings() {
@@ -4828,32 +4709,8 @@ internal class MainActivity : ComponentActivity() {
         styledDialog(builder)
     }
 
-    private fun showLocalPhoneControl() {
-        val enabled = LocalPhoneControl.enabled(this)
-        if (!enabled && !LocalPhoneControl.supported(this)) {
-            toast("手机操作需要主用户、Android 11+ ARM64 与本机运行扩展 1.0.6 或更新版本")
-            return
-        }
-        if (!enabled && (running || sending || threadList.activeIds.isNotEmpty())) {
-            toast("请等本机任务结束后再开启手机操作")
-            return
-        }
-        styledDialog(MiuixDialog.Builder(this)
-            .setTitle(if (enabled) "关闭本机虚拟屏？" else "开启本机虚拟屏？")
-            .setMessage(if (enabled) "关闭后会立即释放虚拟屏并重连本机 Codex，正在运行的本机任务会停止。"
-                else "只在 KernelSU 中给 CodexRM 主应用授权，不要给本机运行扩展授权。Codex 只操作独立虚拟屏，不访问物理屏幕或截图。虚拟屏上的文字和控件状态可能随对话发送给所选的模型服务，请勿打开有敏感内容的页面。任务进行中退到后台最多保活 30 分钟。开启后本机 Codex 会重连。")
-            .setNegativeButton("取消", null)
-            .setPositiveButton(if (enabled) "关闭" else "开启") { _, _ ->
-                LocalPhoneControl.setEnabled(this, !enabled)
-                disconnect()
-                connect()
-                settingsPage?.refreshActionSummaries()
-                toast(if (enabled) "已关闭本机虚拟屏" else "已开启；请在 KernelSU 中授权给 CodexRM")
-            })
-    }
-
     private fun canCloseCodexDesktop(): Boolean =
-        online && currentAgent().let { it.isNotEmpty() && it != LocalCodex.AGENT } && info.optBoolean("forceCloseCodexDesktop")
+        online && currentAgent().isNotEmpty() && info.optBoolean("forceCloseCodexDesktop")
 
     private fun confirmCodexDesktopClose(writerConflict: Boolean = false) {
         val current = device ?: return
@@ -5065,13 +4922,8 @@ internal class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun runtimeInUse(info: UpdateChecker.VersionInfo): Boolean =
-        info.component == UpdateComponent.RUNTIME && currentAgent() == LocalCodex.AGENT &&
-            (running || sending || threadList.activeIds.isNotEmpty())
-
     private fun startUpdateDownload(info: UpdateChecker.VersionInfo) {
         if (!UpdateChecker.canInstall(this)) { prepareUpdateDownload(info); return }
-        if (runtimeInUse(info)) { toast("请等本机 Codex 任务结束后再更新运行扩展"); return }
         cancelUpdateOperation()
         val operation = updateOperation
         val status = Ui.text(this, "正在下载更新…0%", 13f, Ui.MUTED)
@@ -5081,7 +4933,7 @@ internal class MainActivity : ComponentActivity() {
             addView(status, matchWidth())
             addView(progress, matchWidth(top = 16))
         }
-        val dialog = showUpdateOperation(operation, "下载 ${info.component.label} ${info.versionName}", column, "取消下载")
+        val dialog = showUpdateOperation(operation, "下载 CodexRM ${info.versionName}", column, "取消下载")
         updateCall = UpdateChecker.download(this, info, { value ->
             if (operation != updateOperation || isDestroyed) return@download
             progress.progress = value
@@ -5100,16 +4952,10 @@ internal class MainActivity : ComponentActivity() {
             dialog.setCancelable(false)
             dialog.getButton(MiuixDialog.NEGATIVE).visible = false
             status.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-            status.text = "正在安装${info.component.label}…"
+            status.text = "正在安装 CodexRM…"
             progress.isIndeterminate = true
             updateInstallStatus = status
-            if (runtimeInUse(info)) {
-                cancelUpdateOperation()
-                toast("请等本机 Codex 任务结束后再更新运行扩展")
-                return@download
-            }
-            val isUpdate = info.component == UpdateComponent.APP || LocalCodex.installed(this)
-            val silent = UpdateChecker.shouldUseSilentInstallFlag(Build.VERSION.SDK_INT, isUpdate)
+            val silent = UpdateChecker.shouldUseSilentInstallFlag(Build.VERSION.SDK_INT)
             submitPackageInstall(operation, info, apk, silent)
         }
     }
@@ -5124,7 +4970,6 @@ internal class MainActivity : ComponentActivity() {
         handler.removeCallbacks(updateWaitNotice)
         updateFailureReceiver?.let { runCatching { unregisterReceiver(it) } }
         updateFailureReceiver = null
-        val hadRuntime = LocalCodex.installed(this)
         val requestId = UUID.randomUUID().toString()
         updateInstallRequest = requestId
         updateInstallPhase = if (silent) UpdateInstallPhase.SILENT else UpdateInstallPhase.INTERACTIVE
@@ -5136,11 +4981,6 @@ internal class MainActivity : ComponentActivity() {
                     UpdateInstallReceiver.ACTION_INSTALL_FINISHED -> {
                         handler.removeCallbacks(updateWaitNotice)
                         updateInstallPhase = UpdateInstallPhase.FINISHED
-                        if (info.component == UpdateComponent.RUNTIME) {
-                            cancelUpdateOperation()
-                            if (currentAgent() == LocalCodex.AGENT) { disconnect(); connect() }
-                            else if (!hadRuntime) chooseLocalCodex()
-                        }
                     }
                     UpdateInstallReceiver.ACTION_INSTALL_INTERACTIVE ->
                         openInteractiveInstall(info, intent)
@@ -5279,7 +5119,7 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun deviceStillPaired(target: Device): Boolean =
-        target === localCodexDevice || devices.any { it === target }
+        devices.any { it === target }
 
     private fun scheduleDeviceActions(target: Device) {
         // Defer dismissing the Compose popup until after its long-press callback.
@@ -5287,7 +5127,7 @@ internal class MainActivity : ComponentActivity() {
             if (isFinishing || isDestroyed || !deviceStillPaired(target)) return@post
             devicePopup?.dismiss()
             val actions = linkedMapOf<String, () -> Unit>("重命名设备" to { renameDevice(target) })
-            if (target !== localCodexDevice) actions["删除设备"] = { confirmDeleteDevice(target) }
+            actions["删除设备"] = { confirmDeleteDevice(target) }
             styledDialog(MiuixDialog.Builder(this).setTitle(target.displayName)
                 .setItems(actions.keys.toTypedArray()) { _, index -> actions.values.elementAt(index).invoke() }
                 .setNegativeButton("取消", null))
@@ -5311,7 +5151,7 @@ internal class MainActivity : ComponentActivity() {
             val previous = target.alias
             target.alias = name.takeUnless { it == target.serverName }.orEmpty()
             val saved = runCatching {
-                if (target === localCodexDevice) store.localDeviceAlias = target.alias else store.save(devices)
+                store.save(devices)
             }
             if (saved.isFailure) {
                 target.alias = previous
@@ -5511,7 +5351,7 @@ internal class MainActivity : ComponentActivity() {
         updateBackHandling()
     }
 
-    private fun activeConnectionStatus(): DirectStatus? = client?.directStatus?.takeIf { online && device?.agentId != LocalCodex.AGENT }
+    private fun activeConnectionStatus(): DirectStatus? = client?.directStatus?.takeIf { online }
 
     private fun updateConnectionIndicator() {
         if (!mainBuilt) return
@@ -5637,8 +5477,9 @@ internal class MainActivity : ComponentActivity() {
             HomeAction.CHOOSE_WORKSPACE -> showWorkspaceChoices()
             HomeAction.CHOOSE_DEVICE -> showDevices(welcomeSecondary.takeIf { it.isShown } ?: topbarMenu)
             HomeAction.RETRY_CONNECTION -> {
-                if (currentAgent() == LocalCodex.AGENT) chooseLocalCodex()
-                else { disconnect(); connect(); toast("正在重新连接设备") }
+                disconnect()
+                connect()
+                toast("正在重新连接设备")
             }
             HomeAction.RETRY_SYNC -> {
                 if (online && !bootstrapping) bootstrap() else {
@@ -5678,12 +5519,6 @@ internal class MainActivity : ComponentActivity() {
             "本机记录 · $time · 等待同步"
         } else if (cachedAt < 0) {
             "暂无本机消息记录 · 连接后同步"
-        } else if (currentAgent() == LocalCodex.AGENT) {
-            when (connectionState) {
-                ConnectionState.ONLINE -> ""
-                ConnectionState.CONNECTING, ConnectionState.RECONNECTING -> "正在启动本机 Codex…"
-                ConnectionState.OFFLINE -> "本机 Codex 未运行，点击重试。"
-            }
         } else if (!online && getSystemService(android.net.ConnectivityManager::class.java).activeNetwork == null) {
             "手机未连接网络 · 查看连接状态"
         } else when (connectionState) {
@@ -5776,20 +5611,19 @@ internal class MainActivity : ComponentActivity() {
             hasAttachments = attachmentFiles.isNotEmpty(),
             attachmentsSupported = info.has("attachments"),
         )
-        val localBlock = if (online && loaded && !readOnly) localModelBlockReason() else null
         val canWait = composer.text.isNotBlank() && attachmentFiles.isEmpty() && canQueueText() &&
             !loading && !preparingAttachments && !editingQueuedMessage && currentThreadId !in deletingThreads
         val blockReason = when {
             command?.prompt?.isEmpty() == true && canSwitchMode -> null
             canWait -> null
             providerUnavailable -> providerSwitchHint
-            else -> localBlock ?: InteractionCopy.sendBlockReason(sendState)
+            else -> InteractionCopy.sendBlockReason(sendState)
         }
         val showStop = running && !readOnly
         queueSendLabel = if (showStop && hasPayload && blockReason == null && command?.prompt != "") {
             if (canWait) "等待发送" else "排队发送"
         } else null
-        steerFromMenu = showStop && command == null && !providerUnavailable && localBlock == null &&
+        steerFromMenu = showStop && command == null && !providerUnavailable &&
             InteractionCopy.sendBlockReason(sendState, steer = true) == null
         val showContinue = canContinueTurn()
         continueButton.visibility = if (showContinue) View.VISIBLE else View.GONE
@@ -5808,7 +5642,7 @@ internal class MainActivity : ComponentActivity() {
         }
         sendButton.contentDescription = sendAction + blockReason?.takeIf { hasPayload }?.let { "，当前不可用：$it" }.orEmpty()
         sendHint.text = blockReason.orEmpty()
-        sendHint.visibility = if (blockReason != null && (hasPayload || readOnly || providerUnavailable || localBlock != null || preparingAttachments || sending)) View.VISIBLE else View.GONE
+        sendHint.visibility = if (blockReason != null && (hasPayload || readOnly || providerUnavailable || preparingAttachments || sending)) View.VISIBLE else View.GONE
         closeCodexDesktopButton.visibility = if (readOnly && currentThreadId.isNotEmpty() &&
             currentThreadId != archivedThreadId && canCloseCodexDesktop()) View.VISIBLE else View.GONE
         closeCodexDesktopButton.isEnabled = !closingCodexDesktop
@@ -6901,7 +6735,7 @@ internal class MainActivity : ComponentActivity() {
     private fun showConnectionActions() {
         val current = device ?: return
         val actions = linkedMapOf<String, () -> Unit>()
-        actions["重新连接"] = { if (current.agentId == LocalCodex.AGENT) chooseLocalCodex() else { disconnect(); connect() } }
+        actions["重新连接"] = { disconnect(); connect() }
         val onlineAt = conversationPrefs.getLong("seen:${current.agentId}", 0)
         val lastSeen = if (onlineAt > 0) "\n上次在线：${java.text.DateFormat.getDateTimeInstance().format(java.util.Date(onlineAt))}" else ""
         val status = connectionNotice.text.toString().ifBlank { "电脑已连接" }
@@ -6953,7 +6787,7 @@ internal class MainActivity : ComponentActivity() {
             return
         }
         if (!info.optBoolean("inlineVisualizations")) {
-            done(null, "当前 Agent 或本机运行扩展不支持互动图表，请更新后重试")
+            done(null, "当前 Agent 不支持互动图表，请更新后重试")
             return
         }
         val scope = openGeneration

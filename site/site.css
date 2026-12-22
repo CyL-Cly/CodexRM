@@ -112,10 +112,6 @@ figcaption b { margin-inline: .25em; color: var(--accent); }
 .feature-icon .icon { width: 22px; height: 22px; }
 .feature h3, .steps h3, .download-card h3 { margin: 16px 0 9px; font-size: 18px; line-height: 1.4; }
 .feature p, .steps p, .download-card p, .faq-list p { color: var(--muted); font-size: 14px; line-height: 1.75; }
-.local-mode { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 14px; margin-top: 14px; padding: 17px clamp(12px, 2vw, 24px); border: 1px solid #d2e2d2; border-radius: 14px; background: #edf4e8; }
-.local-mode h3 { font-size: 16px; }
-.local-mode p { color: var(--muted); font-size: 14px; }
-.local-mode > a { font-size: 14px; }
 .start-section, .faq-section { background: #edf2e9; border-block: 1px solid var(--line); }
 .steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; list-style: none; margin: 0 0 24px; padding: 0; }
 .steps li { border-top: 1px solid #bdcec0; padding: 20px 14px 7px 0; }
@@ -184,8 +180,6 @@ figcaption b { margin-inline: .25em; color: var(--accent); }
   .feature p, .download-card p { font-size: 13px; }
   .download-card .button { min-height: 43px; padding-inline: 5px; font-size: 13px; }
   .download-card h3 { font-size: 20px; }
-  .local-mode { grid-template-columns: auto 1fr; align-items: start; }
-  .local-mode > a { grid-column: 2; justify-self: start; }
   .footer-inner { align-items: flex-start; flex-direction: column; }
 }
 @media (max-width: 410px) {

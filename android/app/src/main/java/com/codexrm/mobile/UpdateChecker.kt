@@ -26,13 +26,6 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.time.OffsetDateTime
 import java.time.ZoneId
-import java.util.zip.ZipFile
-
-internal enum class UpdateComponent(val label: String, val cacheKey: String) {
-    APP("CodexRM", "app"), RUNTIME("Codex 本地运行扩展", "runtime");
-
-    fun packageName(host: String): String = if (this == APP) host else LocalCodex.PACKAGE
-}
 
 internal object UpdateChecker {
     const val MAX_PACKAGE_SIZE = 512L * 1024L * 1024L
@@ -51,7 +44,6 @@ internal object UpdateChecker {
         val downloadUrl: String,
         val fileSize: Long,
         val sha256: String,
-        val component: UpdateComponent = UpdateComponent.APP,
     )
 
     @Suppress("DEPRECATION")
@@ -73,7 +65,7 @@ internal object UpdateChecker {
     fun canInstall(context: Context): Boolean =
         context.packageManager.canRequestPackageInstalls()
 
-    internal fun shouldUseSilentInstallFlag(sdkInt: Int, isUpdate: Boolean = true): Boolean = sdkInt >= 31 && isUpdate
+    internal fun shouldUseSilentInstallFlag(sdkInt: Int): Boolean = sdkInt >= 31
 
     internal fun shouldRetryWithInteractiveInstall(
         status: Int,
@@ -174,7 +166,6 @@ internal object UpdateChecker {
     internal fun parseManifest(
         text: String,
         manifestUrl: String,
-        component: UpdateComponent = UpdateComponent.APP,
     ): VersionInfo {
         require(text.length <= MAX_MANIFEST_SIZE) { "更新清单超过 1 MiB" }
         val json = JSONObject(text)
@@ -202,7 +193,6 @@ internal object UpdateChecker {
             downloadUrl = download.toString(),
             fileSize = fileSize,
             sha256 = sha256,
-            component = component,
         )
     }
 
@@ -212,7 +202,7 @@ internal object UpdateChecker {
         onProgress: (Int) -> Unit,
         onComplete: (File?, ApiException?) -> Unit,
     ): Call {
-        val directory = File(context.cacheDir, "updates/${info.component.cacheKey}")
+        val directory = File(context.cacheDir, "updates/app")
         val target = File(directory, "${info.versionCode}.apk")
         val call = updateClient.newCall(
             Request.Builder().url(info.downloadUrl).header("Accept", "application/vnd.android.package-archive").build(),
@@ -336,39 +326,24 @@ internal object UpdateChecker {
         if (sessionId >= 0) runCatching { context.packageManager.packageInstaller.abandonSession(sessionId) }
     }
 
-    private val runtimeLibraries = setOf(
-        "libcodex_android.so", "libcodexrm_local_agent.so", "libssl_3.so", "libcrypto_3.so",
-    )
-
-    internal fun verifyRuntimeComponents(apk: File) {
-        ZipFile(apk).use { archive ->
-            val missing = runtimeLibraries.filter { (archive.getEntry("lib/arm64-v8a/$it")?.size ?: 0L) <= 0L }
-            require(missing.isEmpty()) { "本机运行扩展缺少组件：${missing.joinToString()}" }
-        }
-    }
-
     @Suppress("DEPRECATION")
     fun validateArchive(context: Context, apk: File, info: VersionInfo) {
         val pm = context.packageManager
         val flags = PackageManager.GET_SIGNING_CERTIFICATES
         val archive = pm.getPackageArchiveInfo(apk.absolutePath, flags)
-        val targetPackage = info.component.packageName(context.packageName)
-        require(archive != null && archive.packageName == targetPackage) { "安装包不是有效的${info.component.label}更新" }
+        val targetPackage = context.packageName
+        require(archive != null && archive.packageName == targetPackage) { "安装包不是有效的 CodexRM 更新" }
         require(archive.longVersionCode == info.versionCode) { "安装包版本与更新清单不一致" }
-        val installed = runCatching { pm.getPackageInfo(targetPackage, flags) }.getOrNull()
-        val trusted = pm.getPackageInfo(context.packageName, flags).signingInfo?.apkContentsSigners?.toSet().orEmpty()
+        val installed = pm.getPackageInfo(targetPackage, flags)
+        val trusted = installed.signingInfo?.apkContentsSigners?.toSet().orEmpty()
         val incoming = archive.signingInfo?.apkContentsSigners?.toSet().orEmpty()
         require(trusted.isNotEmpty() && incoming == trusted) { "安装包与 CodexRM 的签名不一致" }
-        if (installed != null) {
-            require(installed.signingInfo?.apkContentsSigners?.toSet() == incoming) { "现有应用与更新包签名不一致" }
-            require(archive.longVersionCode > installed.longVersionCode) { "已安装同版本或更新的版本" }
-        }
-        if (info.component == UpdateComponent.RUNTIME) verifyRuntimeComponents(apk)
+        require(archive.longVersionCode > installed.longVersionCode) { "已安装同版本或更新的版本" }
     }
 
     fun install(context: Context, apk: File, info: VersionInfo, requestId: String, silent: Boolean) {
         validateArchive(context, apk, info)
-        val targetPackage = info.component.packageName(context.packageName)
+        val targetPackage = context.packageName
         val installer = context.packageManager.packageInstaller
         val useSilent = silent && shouldUseSilentInstallFlag(Build.VERSION.SDK_INT)
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
@@ -388,7 +363,6 @@ internal object UpdateChecker {
                 val statusIntent = Intent(context, UpdateInstallReceiver::class.java)
                     .setAction(UpdateInstallReceiver.ACTION_INSTALL_STATUS)
                     .putExtra(UpdateInstallReceiver.EXTRA_REQUEST_ID, requestId)
-                    .putExtra(UpdateInstallReceiver.EXTRA_COMPONENT, info.component.name)
                     .putExtra(UpdateInstallReceiver.EXTRA_OWN_SESSION_ID, sessionId)
                 // PackageInstaller fills in status and user-action extras, so it rejects an immutable callback.
                 val pendingIntent = PendingIntent.getBroadcast(

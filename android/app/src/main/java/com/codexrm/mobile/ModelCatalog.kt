@@ -2,11 +2,7 @@ package com.codexrm.mobile
 
 import org.json.JSONObject
 
-// The on-device runtime has no official account sign-in. Match provider identities, not model names.
-internal fun JSONObject.isLocalThirdPartyProvider(): Boolean =
-    string("id").startsWith("ccswitch_") && string("runtimeId") == string("id")
-
-internal class ModelCatalog(result: JSONObject = JSONObject(), localOnly: Boolean = false) {
+internal class ModelCatalog(result: JSONObject = JSONObject()) {
     private class Provider(value: JSONObject) {
         val id = value.string("id")
         val runtimeId = value.string("runtimeId")
@@ -19,7 +15,6 @@ internal class ModelCatalog(result: JSONObject = JSONObject(), localOnly: Boolea
 
     private val providers = result.arrayAt("providers").let { array ->
         (0 until array.length()).mapNotNull { array.optJSONObject(it) }
-            .filter { !localOnly || it.isLocalThirdPartyProvider() }
             .map(::Provider)
     }
 

@@ -1,3 +1,5 @@
+//go:build !linux
+
 package release
 
 // Increase VersionCode for every published Windows client update.

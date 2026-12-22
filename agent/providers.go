@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/CyL-Cly/CodexRM/internal/appserver"
 	"github.com/CyL-Cly/CodexRM/internal/providers"
@@ -48,14 +47,7 @@ func (a *Agent) modelCatalog(ctx context.Context, app *appserver.Client) (any, e
 func (a *Agent) modelCatalogWithSettings(ctx context.Context, app *appserver.Client, management bool) (any, error) {
 	groups := []any{}
 	warnings := []string{}
-	nativeCtx := ctx
-	if a.localEvent != nil {
-		// An offline/unconfigured official catalog must not block adding third-party keys.
-		var cancel context.CancelFunc
-		nativeCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-	}
-	models, err := nativeModels(nativeCtx, app, "")
+	models, err := nativeModels(ctx, app, "")
 	if err != nil {
 		warnings = append(warnings, "当前 Codex 模型列表暂不可用")
 		models = []json.RawMessage{}
