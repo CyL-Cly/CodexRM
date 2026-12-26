@@ -72,6 +72,7 @@ internal class CodexClient(
         fun onAuthorizationExpired()
         fun onDirectFallback()
         fun onDirectStatusChanged() = Unit
+        fun onClipboardStatusChanged() = Unit
     }
 
     private data class Pending(val callback: RpcCallback, val timeout: Runnable, val direct: Boolean)
@@ -108,14 +109,19 @@ internal class CodexClient(
     private var directPath = DirectStatus.Connected(lan = false, ipVersion = 0)
     private var directNetworkHandle = 0L
     private val appContext = context.applicationContext
-    private val clipboard = LanClipboard(appContext) { text ->
+    private val clipboard = LanClipboard(appContext, listener::onClipboardStatusChanged) { text ->
         lanConnected && sendBusiness(text, onDirect = true)
     }
     val lanConnected get() = active && online && directActive && directPath.lan && device.secureKey.isNotEmpty()
     val syncingClipboard get() = lanConnected && clipboard.active
 
-    fun syncClipboard(enabled: Boolean) {
-        if (enabled && lanConnected) clipboard.start() else clipboard.stop(notify = lanConnected)
+    val rootClipboardStatus get() = clipboard.rootStatus
+
+    fun syncClipboard(enabled: Boolean, kernelSu: Boolean = false) {
+        if (enabled && lanConnected) {
+            clipboard.start()
+            clipboard.useKernelSu(kernelSu)
+        } else clipboard.stop(notify = lanConnected)
     }
 
     fun checkClipboard() {

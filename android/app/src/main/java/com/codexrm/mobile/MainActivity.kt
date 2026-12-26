@@ -1577,6 +1577,9 @@ internal class MainActivity : ComponentActivity() {
             override fun onDirectFallback() {
                 if (online && device?.agentId == current.agentId) bootstrap()
             }
+            override fun onClipboardStatusChanged() {
+                if (device === current) settingsPage?.refreshActionSummaries()
+            }
             override fun onDirectStatusChanged() {
                 if (device?.agentId == current.agentId) {
                     refreshClipboard()
@@ -4546,7 +4549,7 @@ internal class MainActivity : ComponentActivity() {
         val owner = device ?: return
         val connection = client ?: return
         val enabled = store.syncClipboard(owner.clientId)
-        connection.syncClipboard(enabled && clipboardAvailable)
+        connection.syncClipboard(enabled && clipboardAvailable, store.rootClipboard(owner.clientId))
         if (!started && TaskMonitor.holding(connection) && !keepDirect(connection)) {
             // Let the direct transport finish its fallback callback before closing it.
             handler.post { if (!started && client === connection && !keepDirect(connection)) disconnect() }
@@ -4554,8 +4557,39 @@ internal class MainActivity : ComponentActivity() {
         if (enabled || !clipboardAvailable || !connection.lanConnected || !mainVisible || !resumed ||
             !hasWindowFocus() || isFinishing || isDestroyed || pendingShares.isNotEmpty() || startupUpdate != null) return
         featurePrompt.showOnce(this, CLIPBOARD_FEATURE, "同步剪贴板",
-            "与「${owner.displayName}」局域网直连时，双向同步新复制的文本。退到后台会保持连接，在其他应用复制的文字将在返回时同步。请留意密码和验证码。") {
+            "与「${owner.displayName}」局域网直连时，双向同步新复制的文本。退到后台会保持连接，可在设置中开启 KernelSU 后台同步。请留意密码和验证码。") {
             setClipboardSync(owner, true)
+        }
+    }
+
+    private fun clipboardToggles(owner: Device): List<SettingsPage.Toggle> = buildList {
+        val id = owner.clientId
+        add(SettingsPage.Toggle(
+            title = "同步剪贴板",
+            checked = { store.syncClipboard(id) },
+            change = { setClipboardSync(owner, it) },
+            summary = if (online && loaded && !clipboardAvailable)
+                "当前电脑暂不支持，请更新 Agent 并确认电脑有可用的桌面剪贴板"
+            else "仅与「${owner.displayName}」局域网直连时同步新复制的文本，退到后台保持连接",
+        ))
+        if (store.syncClipboard(id) && Build.VERSION.SDK_INT >= 29) {
+            add(SettingsPage.Toggle(
+                title = "KernelSU 后台同步",
+                checked = { store.rootClipboard(id) },
+                change = { enabled ->
+                    if (owner === device) {
+                        store.setRootClipboard(id, enabled)
+                        refreshClipboard()
+                    }
+                },
+                summary = when (client?.rootClipboardStatus) {
+                    RootClipboardStatus.ACTIVE -> "已获得授权，其他应用中新复制的文本也会立即同步到这台电脑"
+                    RootClipboardStatus.STARTING -> "正在通过 KernelSU 请求授权…"
+                    RootClipboardStatus.UNAVAILABLE -> "未能启动。请在 KernelSU 中授予 CodexRM Root 权限后重新打开此开关。普通同步仍可用"
+                    else -> if (store.rootClipboard(id)) "等待支持剪贴板的电脑通过局域网直连"
+                        else "需要在 KernelSU 授予 Root 权限。在其他应用复制的文本将立即同步，请留意密码和验证码"
+                },
+            ))
         }
     }
 
@@ -4592,24 +4626,14 @@ internal class MainActivity : ComponentActivity() {
                             { store.darkThemeMode.ordinal }, { setDarkThemeMode(DarkThemeMode.entries[it]) }),
                     ),
                     device?.let { current ->
-                        SettingsPage.Section("通知", toggle = SettingsPage.Toggle(
+                        SettingsPage.Section("通知", toggles = listOf(SettingsPage.Toggle(
                             title = "后台任务通知",
                             checked = { TaskMonitor.enabled(this, current.agentId) },
                             change = ::toggleTaskMonitor,
                             summary = current.displayName,
-                        ))
+                        )))
                     },
-                    SettingsPage.Section("电脑与连接", toggle = device?.let { owner ->
-                        SettingsPage.Toggle(
-                            title = "同步剪贴板",
-                            checked = { store.syncClipboard(owner.clientId) },
-                            change = { setClipboardSync(owner, it) },
-                            summary = when {
-                                online && loaded && !clipboardAvailable -> "当前电脑暂不支持，请更新 Agent 并确认电脑有可用的桌面剪贴板"
-                                else -> "仅与「${owner.displayName}」局域网直连时同步新复制的文本，退到后台保持连接"
-                            },
-                        )
-                    }, actions = listOfNotNull(
+                    SettingsPage.Section("电脑与连接", toggles = device?.let(::clipboardToggles).orEmpty(), actions = listOfNotNull(
                         agentSettings,
                         device?.let { owner -> SettingsPage.Action("重命名设备", { renameDevice(owner) }) { owner.displayName } },
                         SettingsPage.Action("已配对电脑", ::showPairedComputers) { "${devices.size} 台" },

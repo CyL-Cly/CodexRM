@@ -52,7 +52,7 @@ internal class SettingsPage(
     data class Section(
         val title: String,
         val actions: List<Action> = emptyList(),
-        val toggle: Toggle? = null,
+        val toggles: List<Toggle> = emptyList(),
         val choice: Choice? = null,
     )
 

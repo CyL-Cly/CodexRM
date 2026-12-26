@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 /** Requires an isolated mock LAN Agent that replies to "mobile-测试" with "desktop-测试" after 3s. */
 internal object ClipboardCheck {
-    fun run(test: Instrumentation, device: Device): String {
+    fun run(test: Instrumentation, device: Device, kernelSu: Boolean = false): String {
         val context = test.targetContext
         check(context.packageName.endsWith(".p2pqa"))
         val store = DeviceStore(context)
@@ -18,6 +18,7 @@ internal object ClipboardCheck {
         store.save(listOf(device))
         store.selectedId = device.agentId
         check(!store.syncClipboard(device.clientId))
+        check(!store.rootClipboard(device.clientId))
         context.getSharedPreferences("feature_prompts", 0).edit().remove("lan_clipboard").remove("qa").commit()
         fun <T> ui(block: () -> T): T {
             val result = AtomicReference<Result<T>>()
@@ -48,6 +49,7 @@ internal object ClipboardCheck {
         val manager = context.getSystemService(ClipboardManager::class.java)
         var old: ClipData? = null
         var changed = false
+        var rootStatus = RootClipboardStatus.OFF
         try {
             await("LAN feature prompt") { find("现已支持同步剪贴板功能") != null }
             check(find("不感兴趣") != null)
@@ -61,26 +63,55 @@ internal object ClipboardCheck {
             await("subscription") { ui { screen.hasWindowFocus() && client()?.syncingClipboard == true } }
             val link = ui { checkNotNull(client()?.directTransport()) }
             check(store.syncClipboard(device.clientId))
+            fun settings() = ui {
+                MainActivity::class.java.getDeclaredMethod("showAppSettings").apply { isAccessible = true }.invoke(screen)
+            }
+            if (kernelSu) {
+                settings()
+                click("KernelSU 后台同步")
+                await("KernelSU authorization result") {
+                    rootStatus = ui { checkNotNull(client()).rootClipboardStatus }
+                    rootStatus == RootClipboardStatus.ACTIVE || rootStatus == RootClipboardStatus.UNAVAILABLE
+                }
+                check(store.rootClipboard(device.clientId) && ui { client()?.syncingClipboard == true })
+                test.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+                await("return from settings") { ui { screen.hasWindowFocus() } }
+            }
             ui {
                 old = manager.primaryClip
                 check(old == null || old!!.itemCount == 1 && old!!.getItemAt(0).text != null && old!!.getItemAt(0).uri == null)
-                manager.setPrimaryClip(ClipData.newPlainText("QA", "mobile-测试"))
                 changed = true
+            }
+            if (kernelSu) {
+                ui {
+                    val clip = ClipData.newPlainText("QA", "sensitive-测试")
+                    clip.description.extras = android.os.PersistableBundle().apply {
+                        putBoolean("android.content.extra.IS_SENSITIVE", true)
+                    }
+                    manager.setPrimaryClip(clip)
+                }
+                SystemClock.sleep(500)
+            }
+            ui {
+                manager.setPrimaryClip(ClipData.newPlainText("QA", "mobile-测试"))
             }
             SystemClock.sleep(500)
             ui { check(screen.moveTaskToBack(true)) }
             await("background service") { ui { TaskMonitor.holding(client()) && !screen.hasWindowFocus() } }
+            if (kernelSu) {
+                SystemClock.sleep(750)
+                ui { manager.setPrimaryClip(ClipData.newPlainText("QA", "background-测试")) }
+            }
             SystemClock.sleep(5000)
             check(ui { client()?.directTransport() === link && TaskMonitor.holding(client()) })
             context.startActivity(intent)
             await("same link in foreground") { ui { screen.hasWindowFocus() && client()?.directTransport() === link } }
             check(ui { manager.primaryClip?.getItemAt(0)?.text?.toString() == "desktop-测试" }) { "Missing background clipboard update" }
-            ui {
-                MainActivity::class.java.getDeclaredMethod("showAppSettings").apply { isAccessible = true }.invoke(screen)
-            }
+            settings()
             await("settings toggle") { find("同步剪贴板") != null }
             click("同步剪贴板")
             await("unsubscribe") { ui { !store.syncClipboard(device.clientId) && client()?.syncingClipboard == false } }
+            check(!store.rootClipboard(device.clientId) && ui { client()?.rootClipboardStatus == RootClipboardStatus.OFF })
             test.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
             await("no repeat prompt") { ui { screen.hasWindowFocus() } }
             check(find("现已支持同步剪贴板功能") == null)
@@ -100,7 +131,7 @@ internal object ClipboardCheck {
                 check(screen.moveTaskToBack(true))
             }
             await("disconnect with switch off") { ui { client() == null } }
-            return "LAN clipboard: opt-in, round trip, same background P2P, settings off and one-time prompt passed"
+            return "LAN clipboard: opt-in, round trip, same background P2P, settings off and one-time prompt passed. KernelSU=$rootStatus"
         } finally {
             ui {
                 client()?.syncClipboard(false)

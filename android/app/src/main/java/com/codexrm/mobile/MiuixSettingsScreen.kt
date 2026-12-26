@@ -48,7 +48,7 @@ internal fun MiuixSettingsScreen(
                 groups.forEach { section ->
                     SmallTitle(section.title, modifier = Modifier.semantics { heading() })
                     Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(0.dp)) {
-                        section.toggle?.let { toggle ->
+                        section.toggles.forEach { toggle ->
                             SwitchPreference(
                                 title = toggle.title,
                                 summary = toggle.summary,
