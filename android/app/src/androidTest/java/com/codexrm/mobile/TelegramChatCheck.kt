@@ -121,13 +121,15 @@ internal object TelegramChatCheck {
             } }
             SystemClock.sleep(350)
         }
-        fun send(text: String) = ui {
-            check(composer().isEnabled)
-            composer().setText(text)
-            val send = field("sendButton") as View
-            check(send.isEnabled) { "${send.contentDescription}" }
-            check(send.performClick())
-            check(composer().text.isEmpty())
+        fun send(text: String) {
+            ui {
+                check(composer().isEnabled)
+                composer().setText(text)
+                val send = field("sendButton") as View
+                check(send.isEnabled) { "${send.contentDescription}" }
+                check(send.performClick())
+            }
+            await("composer cleared") { ui { composer().text.isEmpty() } }
         }
         fun texts() = control("state").getJSONArray("sent").let { a -> List(a.length()) { a.getString(it) } }
         fun adapter() = field("adapter") as MessageAdapter
@@ -135,6 +137,41 @@ internal object TelegramChatCheck {
         fun displayed(text: String) = adapter().let { list -> (0 until list.count).map(list::getItem).filter { it.body == text } }
         fun visible(name: String) = (field(name) as View).visibility == View.VISIBLE
         try {
+            if (args.getString("delivery") == "true") {
+                val notifications = context.getSystemService(android.app.NotificationManager::class.java)
+                notifications.cancelAll()
+                TaskMonitor.enable(context, agent, true)
+                fun ready() = await("ready") { ui { field("loaded") == true && field("currentThreadId") == id && field("loading") == false } }
+                control("online")
+                ready()
+                send("receipt-lost")
+                await("submitted") { texts() == listOf("receipt-lost") }
+                control("lose-reply")
+                await("awaiting receipt") { store.pendingSends(agent).singleOrNull()?.stage == PendingSendStage.UNCONFIRMED }
+                control("online")
+                ready()
+                await("confirmed by receipt") { store.pendingSends(agent).isEmpty() }
+                check(texts() == listOf("receipt-lost"))
+                for ((action, title) in listOf("complete-silently" to "Codex 任务已完成", "fail" to "Codex 任务失败")) {
+                    ready()
+                    send(action)
+                    await("sent $action") { texts().lastOrNull() == action }
+                    control("ack-running")
+                    await("running") { ui { field("running") == true } }
+                    val checks = control("state").getInt("checks")
+                    ui { check(activity.moveTaskToBack(true)) }
+                    await("background monitoring") { control("state").getInt("checks") > checks }
+                    if (action == "complete-silently") control("offline")
+                    control(action)
+                    if (action == "complete-silently") control("online")
+                    fun results() = notifications.activeNotifications.filter { it.notification.extras.getString("android.title") == title }
+                    await(title) { results().isNotEmpty() }
+                    results().single().notification.contentIntent.send()
+                    await("notification opened") { ui { field("started") == true && field("currentThreadId") == id } }
+                }
+                check(texts().size == 3)
+                return "lost-receipt=pass no-duplicate=pass recovered-completion=pass failure=pass notification-open=pass"
+            }
             if (args.getString("deviceConversationActions") == "true") {
                 fun invoke(name: String) = ui {
                     activity.javaClass.getDeclaredMethod(name).apply { isAccessible = true }.invoke(activity)

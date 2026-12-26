@@ -15,7 +15,7 @@ import android.os.Looper
 import org.json.JSONObject
 
 internal class TaskMonitor : Service() {
-    private class ActiveTurn(val id: String = "")
+    private class ActiveTurn(val id: String = "", var misses: Int = 0)
 
     private var client: CodexClient? = null
     private var sharedListener: CodexClient.Listener? = null
@@ -38,7 +38,8 @@ internal class TaskMonitor : Service() {
         }
         if (client != null) return START_NOT_STICKY
         owner = device
-        threads.forEach { activeTurns[it] = ActiveTurn() }
+        val ids = intent?.getBundleExtra(TURN_IDS)
+        threads.forEach { activeTurns[it] = ActiveTurn(ids?.getString(it).orEmpty()) }
         runningMonitor = this
         notifications.createNotificationChannel(NotificationChannel(STATUS, "后台任务监听", NotificationManager.IMPORTANCE_LOW))
         notifications.createNotificationChannel(NotificationChannel(EVENTS, "任务提醒", NotificationManager.IMPORTANCE_DEFAULT))
@@ -79,20 +80,25 @@ internal class TaskMonitor : Service() {
                 val params = message.objectAt("params")
                 val turn = params.objectAt("turn")
                 val thread = params.string("threadId").ifEmpty { turn.string("threadId") }
-                if (thread.isEmpty()) return
                 val method = message.string("method")
                 val id = message.string("id")
-                if (method == "serverRequest/resolved") {
+                if (method == "serverRequest/resolved" || method == "codexrm/request/resolved") {
                     val resolved = params.string("requestId").ifBlank { params.string("id") }
-                    if (resolved.isNotEmpty()) notifications.cancel("request:$resolved", 2)
+                    if (resolved.isNotEmpty()) notifications.cancel("${device.agentId}:request:$resolved", 2)
+                    return
+                }
+                if (thread.isEmpty()) return
+                val terminal = TaskResult.terminal(method, params)
+                if (terminal != null) {
+                    val active = activeTurns[thread] ?: return
+                    if (active.id.isNotEmpty() && active.id != terminal.string("id")) return
+                    notifyTaskEvent(device, "turn/completed", thread, "", terminal)
+                    finishTask(thread)
                     return
                 }
                 notifyTaskEvent(device, method, thread, id, turn)
                 when (method) {
                     "turn/started" -> activeTurns[thread] = ActiveTurn(turn.string("id"))
-                    "turn/completed" -> activeTurns[thread]?.let { active ->
-                        if (active.id.isEmpty() || active.id == turn.string("id")) finishTask(thread)
-                    }
                     "thread/archived", "thread/deleted" -> finishTask(thread)
                 }
             }
@@ -113,13 +119,21 @@ internal class TaskMonitor : Service() {
             id.isNotEmpty() && method == "item/tool/requestUserInput" -> "request:$id" to "Codex 需要回答"
             id.isNotEmpty() && (method.endsWith("/requestApproval") ||
                 method == "execCommandApproval" || method == "applyPatchApproval") -> "request:$id" to "Codex 需要审批"
-            method == "turn/completed" && turn.string("status") == "completed" ->
-                "done:$thread:${turn.string("id")}" to "Codex 任务已完成"
+            method == "turn/completed" && turn.string("id").isNotEmpty() ->
+                "done:$thread:${turn.string("id")}" to (TaskResult.title(turn.string("status")) ?: return)
             else -> return
         }
         if (!notified.add(event.first)) return
         if (notified.size > 256) notified.remove(notified.first())
-        notifications.notify(event.first, 2, Notification.Builder(this, EVENTS)
+        val tag = "${device.agentId}:${event.first}"
+        if (method == "turn/completed") {
+            val prefs = getSharedPreferences(STATUS, MODE_PRIVATE)
+            val recent = org.json.JSONArray(prefs.getString("recentResults", "[]"))
+            if ((0 until recent.length()).any { recent.optString(it) == tag }) return
+            if (recent.length() >= 128) recent.remove(0)
+            prefs.edit().putString("recentResults", recent.put(tag).toString()).apply()
+        }
+        notifications.notify(tag, 2, Notification.Builder(this, EVENTS)
             .setSmallIcon(android.R.drawable.stat_notify_more)
             .setContentTitle(event.second)
             .setContentText(device.displayName)
@@ -130,17 +144,34 @@ internal class TaskMonitor : Service() {
 
     private fun verifyActiveTasks() {
         val connection = client ?: return
+        handler.removeCallbacks(verifyTasks)
         // A task may finish during the handoff to the service or while disconnected.
         for ((thread, active) in activeTurns.toMap()) {
             connection.request("thread/read", JSONObject().put("threadId", thread).put("includeTurns", false), 10_000L) { result, error ->
                 if (client !== connection || activeTurns[thread] !== active) return@request
                 val status = result?.objectAt("thread")?.objectAt("status")?.string("type")
                 if (status == "idle" || status == "notLoaded" || status == "systemError" || threadNeedsResume(error, thread)) {
-                    finishTask(thread)
+                    recoverResult(connection, thread, active)
                 }
             }
         }
         if (client === connection && activeTurns.isNotEmpty()) handler.postDelayed(verifyTasks, 15_000L)
+    }
+
+    private fun recoverResult(connection: CodexClient, thread: String, active: ActiveTurn) {
+        val params = JSONObject().put("threadId", thread).put("sortDirection", "desc")
+            .put("limit", if (active.id.isEmpty()) 1 else 4).put("itemsView", "notLoaded")
+        connection.request("thread/turns/list", params, 10_000L) { result, error ->
+            if (client !== connection || activeTurns[thread] !== active) return@request
+            if (error is RpcOutcomeUnknown) return@request
+            val turn = result?.let { TaskResult.find(it, active.id) }
+            if (turn != null && TaskResult.title(turn.string("status")) != null) {
+                notifyTaskEvent(owner, "turn/completed", thread, "", turn)
+                finishTask(thread)
+            } else if (++active.misses >= 3) {
+                finishTask(thread)
+            }
+        }
     }
 
     private fun finishTask(thread: String) {
@@ -183,6 +214,7 @@ internal class TaskMonitor : Service() {
         const val DEVICE = "device"
         const val THREAD = "thread"
         const val ACTIVE_THREADS = "activeThreads"
+        private const val TURN_IDS = "turnIds"
         private const val STATUS = "task-monitor"
         private const val EVENTS = "task-events"
         private var runningMonitor: TaskMonitor? = null
@@ -190,11 +222,12 @@ internal class TaskMonitor : Service() {
 
         fun holding(connection: CodexClient?) = connection != null && shared === connection
 
-        fun start(context: Context, device: String, threads: Set<String>, clipboard: CodexClient?) {
+        fun start(context: Context, device: String, threads: Map<String, String>, clipboard: CodexClient?) {
             if (threads.isEmpty() && clipboard == null) return
             shared = clipboard
             val intent = Intent(context, TaskMonitor::class.java)
-                .putExtra(DEVICE, device).putExtra(ACTIVE_THREADS, threads.toTypedArray())
+                .putExtra(DEVICE, device).putExtra(ACTIVE_THREADS, threads.keys.toTypedArray())
+                .putExtra(TURN_IDS, android.os.Bundle().apply { threads.forEach { (thread, id) -> putString(thread, id) } })
             runCatching { context.startForegroundService(intent) }.onFailure { shared = null }
         }
 

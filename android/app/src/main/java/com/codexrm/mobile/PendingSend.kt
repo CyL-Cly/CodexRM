@@ -21,6 +21,8 @@ internal data class PendingSend(
     val continuation: Boolean = false,
     val queuedSubmission: Boolean = false,
     val mode: ComposerMode? = null,
+    val tracked: Boolean = false,
+    val questionId: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -37,6 +39,8 @@ internal data class PendingSend(
         .put("continuation", continuation)
         .put("queuedSubmission", queuedSubmission)
         .put("mode", mode?.wire)
+        .put("tracked", tracked)
+        .put("questionId", questionId)
 
     companion object {
         fun fromJson(value: JSONObject): PendingSend? {
@@ -58,6 +62,8 @@ internal data class PendingSend(
                 continuation = value.optBoolean("continuation"),
                 queuedSubmission = value.optBoolean("queuedSubmission", value.string("stage") == "QUEUED"),
                 mode = ComposerMode.fromWire(value.string("mode")),
+                tracked = value.optBoolean("tracked"),
+                questionId = value.string("questionId"),
                 stage = runCatching { PendingSendStage.valueOf(value.string("stage")) }
                     .getOrDefault(PendingSendStage.UNCONFIRMED),
             )
@@ -82,6 +88,19 @@ internal class OutboxState(initial: List<PendingSend> = emptyList()) {
         entries.clear()
         values.forEach { entries[it.id] = it }
     }
+
+    fun stage(value: PendingSend, save: (List<PendingSend>) -> Boolean): Boolean {
+        val previous = entries[value.id]
+        begin(value)
+        if (save(values())) return true
+        if (previous == null) entries.remove(value.id) else entries[value.id] = previous
+        return false
+    }
+
+    fun acknowledged(value: PendingSend, receipt: JSONObject): Boolean =
+        canActOn(value, PendingSendStage.UNCONFIRMED) && value.tracked &&
+            receipt.string("status") in setOf("accepted", "queued") &&
+            value.threadId.isNotEmpty() && receipt.string("threadId") == value.threadId
 
     fun begin(value: PendingSend) {
         entries[value.id] = value.copy(stage = PendingSendStage.WAITING)
@@ -168,7 +187,7 @@ internal class OutboxState(initial: List<PendingSend> = emptyList()) {
 internal object OutboxRecovery {
     /** Restore the submission without duplicating it when edits were already saved together. */
     fun draft(savedDraft: String, pending: List<PendingSend>): String =
-        pending.filter { !it.continuation && !it.queuedSubmission && it.stage != PendingSendStage.QUEUED }.sortedBy { it.createdAt }.fold(savedDraft) { current, value ->
+        pending.filter { it.questionId.isEmpty() && !it.tracked && !it.continuation && !it.queuedSubmission && it.stage != PendingSendStage.QUEUED }.sortedBy { it.createdAt }.fold(savedDraft) { current, value ->
             ComposerText.afterFailedSend(current, value.submittedText)
         }
 }

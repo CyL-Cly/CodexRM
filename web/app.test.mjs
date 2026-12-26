@@ -3029,3 +3029,68 @@ test("loading dragover and drop both reject files with a visible reason", async 
   elements.get("composer").listeners.get("dragover")(event);
   assert.equal(dataTransfer.dropEffect, "copy");
 });
+
+test("receipt reconciles a lost reply by ID, without dispatching another turn", async () => {
+  const { app, context, elements } = loadApp();
+  Object.assign(app.state, {selected:"device", online:true, loaded:true, info:{deliveryReceipts:true},
+    devices:[{token:"token",agent:{agentId:"device"}}], current:{id:"t",cwd:"/qa"}});
+  elements.get("prompt").value = "repeatable text";
+  const calls = [];
+  context.rpc = async (method, params) => {
+    calls.push([method, params]);
+    if (method === "turn/start") throw Object.assign(new Error("lost"), {uncertain:true});
+    return {status:"accepted",threadId:"t"};
+  };
+  await app.submit();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.map(([name]) => name), ["turn/start", "codexrm/delivery/status"]);
+  assert.ok(calls[0][1].codexrmDeliveryId);
+  assert.equal(calls[0][1].codexrmDeliveryId, calls[1][1].id);
+  assert.equal(app.state.outbox.length, 0);
+});
+
+test("failed local persistence leaves input intact and sends no RPC", async () => {
+  const { app, context, elements } = loadApp();
+  Object.assign(app.state, {selected:"device",online:true,loaded:true,devices:[{token:"token",agent:{agentId:"device"}}]});
+  elements.get("prompt").value = "preserve me";
+  context.localStorage.setItem = () => { throw new Error("full"); };
+  let calls = 0;
+  context.rpc = async () => { calls++; };
+  await app.submit();
+  assert.equal(calls, 0);
+  assert.equal(app.state.outbox.length, 0);
+  assert.equal(elements.get("prompt").value, "preserve me");
+});
+
+test("receipt must match the intended conversation and creation alone is not delivery", async () => {
+  const { app, context, elements } = loadApp();
+  Object.assign(app.state, {selected:"device",online:true,loaded:true,info:{deliveryReceipts:true},
+    devices:[{token:"token",agent:{agentId:"device"}}], current:{id:"t",cwd:"/qa"}});
+  elements.get("prompt").value = "hello";
+  for (const receipt of [{status:"created",threadId:"t"},{status:"accepted",threadId:"other"}]) {
+    context.rpc = async (method) => {
+      if (method === "turn/start") throw Object.assign(new Error("lost"), {uncertain:true});
+      return receipt;
+    };
+    await app.submit();
+    await new Promise(setImmediate);
+    assert.equal(app.state.outbox.length, 1);
+    app.clearOutbox(app.state.outbox[0]);
+    elements.get("prompt").value = "hello";
+  }
+});
+
+test("background turn failure alerts once and retrying errors are silent", () => {
+  const { app, elements } = loadApp();
+  app.toast("previous");
+  const toast = elements.get("toast");
+  const previous = toast.textContent;
+  app.onEvent({method:"error",params:{threadId:"other",turnId:"turn",willRetry:true}});
+  assert.equal(toast.textContent, previous);
+  const event = {method:"turn/completed",params:{threadId:"other",turn:{id:"turn",status:"failed"}}};
+  app.onEvent(event);
+  assert.match(toast.textContent, /任务失败/);
+  toast.textContent = "next";
+  app.onEvent(event);
+  assert.equal(toast.textContent, "next");
+});

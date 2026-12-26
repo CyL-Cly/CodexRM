@@ -10,6 +10,9 @@ internal class ThreadListState {
     private data class ActivityUpdate(val active: Boolean, val updatedAt: Long)
     private var activityDuringRefresh: MutableMap<String, ActivityUpdate>? = null
 
+    private val runningTurns = mutableMapOf<String, String>()
+    fun activeTurn(thread: String) = runningTurns[thread].orEmpty()
+
     val activeIds: Set<String>
         get() = entries.filter { it.active }.mapTo(unlistedActiveIds.toMutableSet()) { it.id }
 
@@ -46,17 +49,20 @@ internal class ThreadListState {
             activity?.get(thread.id)?.let { thread.copy(active = it.active, updatedAt = maxOf(thread.updatedAt, it.updatedAt)) }
                 ?: thread
         } + entries.filter { it.id in unlistedIds }
+        runningTurns.keys.retainAll(activeIds)
         cancelRefresh()
     }
 
-    fun updateActivity(id: String, active: Boolean, updatedAt: Long) {
+    fun updateActivity(id: String, active: Boolean, updatedAt: Long, turnId: String = "") {
         if (id.isEmpty()) return
+        if (active && turnId.isNotEmpty()) runningTurns[id] = turnId else runningTurns.remove(id)
         activityDuringRefresh?.set(id, ActivityUpdate(active, updatedAt))
         if (active && entries.none { it.id == id }) unlistedActiveIds.add(id) else unlistedActiveIds.remove(id)
         entries = entries.map { if (it.id == id) it.copy(active = active, updatedAt = updatedAt) else it }
     }
 
     fun remove(id: String) {
+        runningTurns.remove(id)
         activityDuringRefresh?.remove(id)
         unlistedIds.remove(id)
         unlistedActiveIds.remove(id)
@@ -67,6 +73,7 @@ internal class ThreadListState {
         cancelRefresh()
         unlistedIds.clear()
         unlistedActiveIds.clear()
+        runningTurns.clear()
         entries = emptyList()
     }
 }

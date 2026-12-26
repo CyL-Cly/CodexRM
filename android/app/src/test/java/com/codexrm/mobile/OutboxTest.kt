@@ -170,4 +170,32 @@ class OutboxTest {
         assertEquals(ComposerMode.DEFAULT, restored.nextOther(current, { it }) { true }?.mode)
     }
 
+
+    @Test fun failedStorageStopsOnlineSubmissionAndRestoresQueue() {
+        val box = OutboxState()
+        val value = pending().copy(files = emptyList())
+        assertEquals(false, box.stage(value) { false })
+        assertNull(box.get(value.id))
+        box.enqueue(value)
+        val queued = box.get(value.id)!!
+        assertEquals(false, box.stage(queued) { false })
+        assertEquals(queued, box.get(value.id))
+    }
+
+    @Test fun onlyMatchingReceiptResolvesCurrentUnknownDelivery() {
+        val value = pending().copy(threadId = "thread", tracked = true)
+        val box = OutboxState(listOf(PendingSend.fromJson(value.toJson())!!))
+        val restored = box.get(value.id)!!
+        assertEquals("new draft", OutboxRecovery.draft("new draft", box.values()))
+        val result = JSONObject().put("threadId", "thread")
+        for (status in listOf("created", "unknown", "pending")) {
+            assertEquals(false, box.acknowledged(restored, result.put("status", status)))
+        }
+        for (status in listOf("accepted", "queued")) {
+            assertEquals(true, box.acknowledged(restored, result.put("status", status)))
+        }
+        assertEquals(false, box.acknowledged(restored, result.put("threadId", "another")))
+        box.confirmed(restored.id)
+        assertEquals(false, box.acknowledged(restored, result.put("threadId", "thread")))
+    }
 }

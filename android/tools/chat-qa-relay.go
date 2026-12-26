@@ -33,6 +33,8 @@ type request struct {
 	ID     int    `json:"id"`
 	Method string `json:"method"`
 	Params struct {
+		DeliveryID        string   `json:"codexrmDeliveryId"`
+		ReceiptID         string   `json:"id"`
 		ThreadID          string   `json:"threadId"`
 		TurnID            string   `json:"turnId"`
 		Input             []object `json:"input"`
@@ -50,6 +52,9 @@ type approval struct {
 type fixture struct {
 	sync.Mutex
 	online               bool
+	receiptID            string
+	acknowledged         bool
+	checks               int
 	peers                map[*peer]bool
 	turns                map[string][]object
 	waiting              []approval
@@ -106,6 +111,7 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 	defer f.Unlock()
 	switch r.URL.Path {
 	case "/qa/reset":
+		f.receiptID, f.checks, f.acknowledged = "", 0, false
 		for p := range f.peers {
 			_ = p.Close()
 		}
@@ -135,6 +141,25 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 		}
 		for p := range f.peers {
 			p.status("agent_status", f.online)
+		}
+	case "/qa/lose-reply":
+		if len(f.waiting) > 0 && f.receiptID != "" {
+			a := f.waiting[0]
+			f.waiting = f.waiting[1:]
+			f.acknowledged = true
+			f.turns[a.thread] = append(f.turns[a.thread], a.turn)
+			f.online = false
+			a.peer.status("agent_status", false)
+		}
+	case "/qa/complete-silently", "/qa/fail":
+		turns := f.turns[id]
+		last := turns[len(turns)-1]
+		last["status"] = "completed"
+		if r.URL.Path == "/qa/fail" {
+			last["status"] = "failed"
+			for p := range f.peers {
+				p.event("turn/completed", object{"threadId": id, "turn": last})
+			}
 		}
 	case "/qa/early-echo":
 		if len(f.waiting) > 0 {
@@ -184,7 +209,7 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
-	value := object{"sent": f.sent, "submissions": f.sends, "desktopCloseCalls": f.desktopCloseCalls, "deleteCalls": f.deleteCalls}
+	value := object{"checks": f.checks, "sent": f.sent, "submissions": f.sends, "desktopCloseCalls": f.desktopCloseCalls, "deleteCalls": f.deleteCalls}
 	if r.URL.Path == "/qa/snapshot" {
 		thread := r.URL.Query().Get("thread")
 		if thread == "" {
@@ -207,6 +232,24 @@ func (f *fixture) rpc(p *peer, req request) {
 		r["threadSnapshots"] = true
 		r["messageQueue"] = true
 		r["closeCodexDesktop"], r["forceCloseCodexDesktop"] = true, true
+		r["deliveryReceipts"] = true
+	case "codexrm/delivery/status":
+		if req.Params.ReceiptID != "" && req.Params.ReceiptID == f.receiptID && f.acknowledged {
+			r = object{"threadId": id, "status": "accepted"}
+		}
+	case "thread/read":
+		f.checks++
+		turns := f.turns[req.Params.ThreadID]
+		status := "idle"
+		if len(turns) > 0 && turns[len(turns)-1]["status"] == "inProgress" {
+			status = "active"
+		}
+		r["thread"] = object{"id": req.Params.ThreadID, "status": object{"type": status}}
+	case "thread/turns/list":
+		turns := f.turns[req.Params.ThreadID]
+		if len(turns) > 0 {
+			r["data"] = []object{turns[len(turns)-1]}
+		}
 	case "codexrm/desktop/close":
 		f.desktopCloseCalls++
 		r["closed"], f.desktopWriter = f.desktopWriter, false
@@ -259,6 +302,9 @@ func (f *fixture) rpc(p *peer, req request) {
 		}
 		text, _ := req.Params.Input[0]["text"].(string)
 		key := time.Now().Format("150405.000000000")
+		if text == "receipt-lost" {
+			f.receiptID = req.Params.DeliveryID
+		}
 		f.sent = append(f.sent, text)
 		f.sends = append(f.sends, object{"threadId": req.Params.ThreadID, "text": text, "mode": req.Params.CollaborationMode, "input": req.Params.Input})
 		f.waiting = append(f.waiting, approval{p, req.ID, object{"id": "turn-" + key, "status": "completed", "startedAt": time.Now().Unix(),

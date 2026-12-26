@@ -1,4 +1,4 @@
-import { renderChatMarkdown } from "./chat-markdown.js?v=20261218-1";
+import { renderChatMarkdown } from "./chat-markdown.js?v=20261226-1";
 
 const $ = (id) => document.getElementById(id);
 const paths = {
@@ -216,25 +216,31 @@ function makeOutboxEntry({ id, createdAt, agentId, threadId = null, cwd = "", dr
 }
 function persistOutbox() {
   try { localStorage.setItem("codexrm.outbox.v1", JSON.stringify(state.outbox)); }
-  catch { toast("浏览器存储不可用，无法在刷新后确认发送状态"); }
+  catch { toast("浏览器存储不可用，无法保存发送记录"); return false; }
+  return true;
 }
-function stageOutbox(text, files, mode, afterTurnId) {
+function stageOutbox(text, files, mode, afterTurnId, questionScope) {
   const entry = makeOutboxEntry({
     id: globalThis.crypto?.randomUUID?.() || `outbox-${Date.now()}-${++state.nextID}`,
     createdAt: new Date().toISOString(), agentId: state.selected,
     threadId: state.current?.id || null, cwd: state.current?.cwd || selectedCwd(),
     draftKey: draftKey(), text, files, mode, afterTurnId,
   });
+  if (state.info?.deliveryReceipts) entry.tracked = true;
+  if (questionScope) entry.questionScope = questionScope;
   state.outbox.push(entry);
+  if (!persistOutbox()) {
+    state.outbox.pop();
+    return null;
+  }
   pendingOutbox.add(entry);
-  persistOutbox();
   return entry;
 }
 function bindOutbox(entry, threadId) {
   if (!entry) return;
   entry.threadId = threadId;
   entry.draftKey = `${entry.agentId}:thread:${threadId}`;
-  persistOutbox();
+  return persistOutbox();
 }
 function clearOutbox(entry) {
   const index = state.outbox.indexOf(entry);
@@ -978,6 +984,26 @@ function toast(message) {
     $("toast").hidden = true;
   }, 4500);
 }
+const announcedResults = new Set();
+function reportResult(threadId, turnId, status) {
+  const message = { completed: "任务已完成", failed: "任务失败", interrupted: "任务已中断" }[status];
+  if (!threadId || !turnId || !message) return;
+  const key = JSON.stringify([state.selected, threadId, turnId]);
+  if (announcedResults.has(key)) return;
+  announcedResults.add(key);
+  if (announcedResults.size > 128) announcedResults.delete(announcedResults.values().next().value);
+  const thread = state.threads.find((item) => item.id === threadId);
+  const label = thread?.name || thread?.preview || (threadId === state.current?.id ? "" : "其他会话");
+  toast(label ? `${String(label).slice(0, 40)} · ${message}` : message);
+}
+function reportRecoveredResults(threadId, turns) {
+  if (state.current?.id !== threadId) return;
+  for (const previous of state.turns) {
+    if (previous.status !== "inProgress") continue;
+    const turn = turns.find((item) => item.id === previous.id);
+    if (turn) reportResult(threadId, turn.id, turn.status);
+  }
+}
 function announceTurn(message) {
   // The message log is aria-live="off" to avoid reading every streamed delta.
   // Announce only durable lifecycle transitions through a dedicated region.
@@ -1038,6 +1064,34 @@ function renderPersistentNotice() {
     : status === "reconnecting" ? "连接被断开，重连中"
     : status === "success" ? "重连成功" : "";
 }
+function deliveryParams(entry, params) {
+  return entry.tracked ? { ...params, codexrmDeliveryId: entry.id } : params;
+}
+async function checkReceipt(entry, attempt = 0) {
+  if (!entry.tracked || !state.info?.deliveryReceipts || !state.online ||
+      entry.agentId !== state.selected || !state.outbox.includes(entry) || pendingOutbox.has(entry)) return false;
+  const generation = state.generation;
+  const result = await rpc("codexrm/delivery/status", { id: entry.id, threadId: entry.threadId }).catch(() => null);
+  if (state.generation !== generation || !state.outbox.includes(entry)) return true;
+  if (entry.threadId && result?.threadId === entry.threadId && ["accepted", "queued"].includes(result.status)) {
+    clearOutbox(entry);
+    if (entry.questionScope && result.status === "accepted") acceptedQuestions.add(entry.questionScope);
+    renderConnection();
+    if (state.current?.id === entry.threadId) {
+      if (result.status === "queued") void loadMessageQueue(entry.threadId);
+      scheduleRender();
+    }
+    toast(result.status === "queued" ? "电脑已接收排队消息" : "已核实消息送达电脑");
+    return true;
+  }
+  if (!entry.threadId && result?.status === "created" && result.threadId) {
+    bindOutbox(entry, result.threadId);
+    renderPersistentNotice();
+  }
+  if (attempt < 3 && (!result || result.status === "pending"))
+    setTimeout(() => checkReceipt(entry, attempt + 1), 2000 * 2 ** attempt);
+  return false;
+}
 async function syncOutbox(entry) {
   if (entry.agentId !== state.selected) {
     const device = state.devices.find((item) => item.agent.agentId === entry.agentId);
@@ -1045,13 +1099,14 @@ async function syncOutbox(entry) {
     return toast("已选择对应设备，连接后请再次同步会话");
   }
   if (!state.online || !state.loaded) return toast("设备尚未连接，请连接后同步会话");
+  if (entry.tracked && await checkReceipt(entry)) return;
   if (entry.threadId) {
     await openThread(entry.threadId);
-    if (state.current?.id === entry.threadId && outboxMatchesTurns(entry, state.turns)) {
+    if (!entry.tracked && state.current?.id === entry.threadId && outboxMatchesTurns(entry, state.turns)) {
       clearOutbox(entry);
       renderConnection();
       toast("已在会话中找到完全匹配的消息，确认发送成功");
-    } else toast("未找到完全匹配的消息，发送状态仍未确认；请目视核对或保留为新草稿");
+    } else toast("发送状态仍未确认，请核对会话或保留为新草稿");
   } else {
     await loadThreads();
     toast("会话列表已同步，请目视核对；不会自动确认或重发");
@@ -1259,7 +1314,7 @@ function clientSocketURL() {
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   return url;
 }
-const secureRelayModule = () => import("./secure-relay.js?v=20261218-1");
+const secureRelayModule = () => import("./secure-relay.js?v=20261226-1");
 function connect({ reconnect = false } = {}) {
   if (state.backgroundSuspended && document.visibilityState === "hidden") return;
   state.backgroundSuspended = false;
@@ -1442,6 +1497,7 @@ async function bootstrap(generation) {
         ? "已连接演示设备，可以发送任务体验完整流程。"
         : `已连接 ${info.name}，让 Codex 继续手边的工作。`;
       state.loaded = true;
+      for (const entry of state.outbox) if (entry.tracked) void checkReceipt(entry);
       renderConnection();
       const results = await Promise.allSettled([
         loadThreads(false),
@@ -2151,6 +2207,7 @@ async function openThread(id, silent = false) {
       thread.turns = (page.data || []).reverse();
       cursor = page.nextCursor;
     }
+    reportRecoveredResults(id, thread.turns || []);
     state.current = thread;
     if (result.model) state.current.model = result.model;
     if (thread.cwd) {
@@ -2201,6 +2258,7 @@ function scheduleSnapshot() {
         renderConnection();
       }
       const incoming = result.thread.turns || [];
+      reportRecoveredResults(id, incoming);
       const boundary = state.turns.findIndex((t) => t.id === incoming[0]?.id);
       state.turns = boundary > 0 ? [...state.turns.slice(0, boundary), ...incoming] : incoming;
       if (boundary <= 0) state.historyCursor = result.nextCursor || null;
@@ -2709,7 +2767,9 @@ function onEvent(msg) {
     }
     renderThreads();
   }
+  if (method === "error" && !p.willRetry) reportResult(threadID, p.turnId, "failed");
   if (method === "turn/completed") {
+    reportResult(threadID, p.turn.id, p.turn.status);
     for (const [id, req] of state.requests)
       if (req.params?.threadId === threadID && req.params?.turnId === p.turn.id &&
           !(req.method === "item/tool/requestUserInput" && req.params.isBlocking === false && p.turn.status === "completed"))
@@ -2736,7 +2796,7 @@ function onEvent(msg) {
     }
     if (p.turn.error) turn.error = p.turn.error;
     announceTurn(p.turn.error?.message ? `任务失败：${p.turn.error.message}`
-      : p.turn.status === "interrupted" ? "任务已停止"
+      : p.turn.status === "failed" ? "任务失败" : p.turn.status === "interrupted" ? "任务已停止"
         : "任务已完成");
   } else if (method === "item/started" || method === "item/completed") {
     if (p.item) {
@@ -2825,7 +2885,7 @@ function asyncQuestionReplies(input) {
 }
 
 function asyncQuestionScope(itemId) {
-  return JSON.stringify([state.device?.id, state.current?.id, itemId]);
+  return JSON.stringify([state.selected, state.current?.id, itemId]);
 }
 
 function questionStatuses(items) {
@@ -2839,6 +2899,7 @@ function questionStatuses(items) {
     if (!questions.length) continue;
     const key = asyncQuestionScope(item.id);
     if (submittingQuestions.has(key)) statuses.set(item.id, "正在提交…");
+    else if (state.outbox.some((entry) => entry.questionScope === key)) statuses.set(item.id, "回答待确认");
     else if (acceptedQuestions.has(key) || questions.some((question) => answered.has(question.id))) statuses.set(item.id, "已回答");
     else if (questions.some((question) => queued.has(question.id))) statuses.set(item.id, "回答已排队");
   }
@@ -2877,17 +2938,21 @@ function openAsyncQuestions(item) {
       return { questionItemId: id, question: title.replace(/[\r\n]/g, " "), answer: answers[id].answers[0] };
     });
     const text = `${asyncReplyStart}\n${JSON.stringify(replies)}\n${asyncReplyEnd}`;
+    const pendingAnswer = stageOutbox(text, [], "answer", null, scope);
+    if (!pendingAnswer) return;
     submittingQuestions.add(scope);
     submit.disabled = true;
     renderMessages();
     try {
-      const result = await rpc(running ? "codexrm/queue/add" : "turn/start", turnParams(text));
+      const result = await rpc(running ? "codexrm/queue/add" : "turn/start", deliveryParams(pendingAnswer, turnParams(text)));
+      clearOutbox(pendingAnswer);
       if (!running) acceptedQuestions.add(scope);
       if (asyncQuestionScope(item.id) !== scope) return;
       if (running) acceptMessageQueue(result);
       dialog.close();
       toast(running ? "回答已排队" : "回答已发送");
     } catch (error) {
+      if (!error.uncertain) clearOutbox(pendingAnswer);
       if (asyncQuestionScope(item.id) !== scope) return;
       if (error.uncertain) {
         dialog.close();
@@ -2895,6 +2960,11 @@ function openAsyncQuestions(item) {
         openThread(threadId, true).catch(showError);
       } else showError(error);
     } finally {
+      pendingOutbox.delete(pendingAnswer);
+      if (state.outbox.includes(pendingAnswer)) {
+        renderPersistentNotice();
+        void checkReceipt(pendingAnswer);
+      }
       submittingQuestions.delete(scope);
       if (asyncQuestionScope(item.id) === scope) {
         submit.disabled = false;
@@ -3659,18 +3729,19 @@ async function sendFollowup(text, mode) {
     id: `optimistic-user-${Date.now()}-${++state.nextID}`,
     type: "userMessage", content: params.input,
   } : null;
-  if (optimistic) turn.items.push(optimistic);
   const pendingSend = stageOutbox(original, files, mode);
+  if (!pendingSend) return;
+  if (optimistic) turn.items.push(optimistic);
   state.sending = true;
   clearSentDraft(key, files);
   renderMessages();
   scrollBottom();
   try {
     if (mode === "steer") {
-      await rpc("turn/steer", { threadId, expectedTurnId: turn.id, input: params.input });
+      await rpc("turn/steer", deliveryParams(pendingSend, { threadId, expectedTurnId: turn.id, input: params.input }));
       if (generation === state.generation) toast("补充指令已发送到当前任务");
     } else {
-      const result = await rpc("codexrm/queue/add", params);
+      const result = await rpc("codexrm/queue/add", deliveryParams(pendingSend, params));
       if (generation === state.generation) acceptMessageQueue(result);
     }
     clearOutbox(pendingSend);
@@ -3685,6 +3756,7 @@ async function sendFollowup(text, mode) {
     if (generation === state.generation) showError(e);
   } finally {
     pendingOutbox.delete(pendingSend);
+    if (pendingSend.tracked && state.outbox.includes(pendingSend)) void checkReceipt(pendingSend);
     if (generation === state.generation) {
       state.sending = false;
       renderConnection();
@@ -3723,6 +3795,7 @@ async function submit(event, mode = "auto") {
   const original = continuing ? text : $("prompt").value;
   const creating = !state.current;
   const pendingSend = stageOutbox(original, files, mode, interrupted?.id);
+  if (!pendingSend) return;
   const operation = creating ? { originalKey, original, files, pendingSend, cancelled: false, restored: false, turnStarted: false } : null;
   state.sending = true;
   if (creating) {
@@ -3734,19 +3807,19 @@ async function submit(event, mode = "auto") {
     if (creating) {
       let result;
       try {
-        result = await rpc("thread/start", {
+        result = await rpc("thread/start", deliveryParams(pendingSend, {
           ...(selectedModel() ? { model: selectedModel().model, codexrmProvider: selectedModel().providerId } : {}),
           ...(selectedCwd() ? { cwd: selectedCwd() } : {}),
           sandbox: state.settings.sandbox || "danger-full-access",
           approvalPolicy: state.settings.approvalPolicy || "never",
-        });
+        }));
       } catch (error) {
         // A timeout or disconnect may still have reached the Agent. Keep the
         // outbox record instead of restoring an ambiguous draft into the composer.
         if (!error.uncertain) restoreCreatingDraft(operation);
         throw error;
       }
-      bindOutbox(pendingSend, result.thread.id);
+      if (!bindOutbox(pendingSend, result.thread.id)) throw new Error("无法保存新会话，消息未发送");
       if (generation !== state.generation || operation.cancelled || state.creating !== operation) return;
       operation.turnStarted = true;
       state.creating = null;
@@ -3780,7 +3853,7 @@ async function submit(event, mode = "auto") {
     scrollBottom();
     if (!creating && !continuing) clearSentDraft(originalKey, files);
     try {
-      const result = await rpc("turn/start", params);
+      const result = await rpc("turn/start", deliveryParams(pendingSend, params));
       clearOutbox(pendingSend);
       if (generation !== state.generation || state.current?.id !== threadId)
         return;
@@ -3823,6 +3896,7 @@ async function submit(event, mode = "auto") {
     if (generation === state.generation && !operation?.cancelled) showError(error);
   } finally {
     pendingOutbox.delete(pendingSend);
+    if (pendingSend.tracked && state.outbox.includes(pendingSend)) void checkReceipt(pendingSend);
     const ownsSend = !creating || (!operation.cancelled && (operation.turnStarted || state.creating === operation));
     if (generation === state.generation && ownsSend) {
       if (state.creating === operation) state.creating = null;

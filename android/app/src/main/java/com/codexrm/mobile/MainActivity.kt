@@ -470,13 +470,15 @@ internal class MainActivity : ComponentActivity() {
         transfers.pause()
         DeviceRevokeJob.onFailure = null
         handler.removeCallbacks(modelRefresh)
-        if (mainVisible && online && !isChangingConfigurations) {
+        if (mainVisible && !isChangingConfigurations) {
             val activeThreads = mutableSetOf<String>()
             if (TaskMonitor.enabled(this, currentAgent())) {
                 activeThreads.addAll(threadList.activeIds)
                 if (running && currentThreadId.isNotEmpty()) activeThreads.add(currentThreadId)
             }
-            TaskMonitor.start(this, currentAgent(), activeThreads, client?.takeIf { !isFinishing && keepDirect(it) })
+            TaskMonitor.start(this, currentAgent(), activeThreads.associateWith {
+                if (it == currentThreadId && running) activeTurnId else threadList.activeTurn(it)
+            }, client?.takeIf { online && !isFinishing && keepDirect(it) })
         }
         super.onPause()
     }
@@ -1625,6 +1627,9 @@ internal class MainActivity : ComponentActivity() {
             activePendingSendId = ""
             persistOutbox()
         }
+        val answers = outbox.values().filter { it.questionId.isNotEmpty() && it.stage == PendingSendStage.WAITING }
+        answers.forEach { outbox.failed(it.id, true) }
+        if (answers.isNotEmpty()) persistOutbox()
         bootstrapListVersion = 0
         pendingOpenThread = null
         conversationResults.values.forEach { it.dismiss() }
@@ -1675,6 +1680,7 @@ internal class MainActivity : ComponentActivity() {
             requests.clear(); requestScopes.clear(); responding.clear()
             approvalRecoveryMessage = if (recoveringApprovals) "审批状态已从设备重新同步；仍待处理的审批会重新显示。" else ""
             info = result
+            outbox.values().filter { it.stage == PendingSendStage.UNCONFIRMED }.forEach { checkReceipt(it) }
             clipboardAvailable = result.optBoolean("lanClipboard")
             refreshClipboard()
             transfers.connectionChanged()
@@ -2854,6 +2860,55 @@ internal class MainActivity : ComponentActivity() {
             (queue.arrayAt("entries").length() == 0 || queue.optBoolean("paused")))
     }
 
+    private fun stageSubmission(pending: PendingSend): Boolean {
+        if (!outbox.stage(pending) { store.savePendingSends(pending.agentId, it) }) {
+            toast("无法保存发送记录，消息未发送，输入内容已保留")
+            return false
+        }
+        activePendingSendId = pending.id
+        renderOutbox()
+        return true
+    }
+
+    private fun deliveryParams(value: PendingSend, params: JSONObject): JSONObject = params.apply {
+        if (value.tracked && info.optBoolean("deliveryReceipts")) put("codexrmDeliveryId", value.id)
+    }
+
+    private fun checkReceipt(value: PendingSend, attempt: Int = 0, manual: Boolean = false) {
+        val transport = client
+        if (!value.tracked || !online || transport == null || !info.optBoolean("deliveryReceipts")) {
+            if (manual) verifyPendingSend(value)
+            return
+        }
+        if (!outbox.canActOn(value, PendingSendStage.UNCONFIRMED) || value.agentId != currentAgent()) return
+        val query = JSONObject().put("id", value.id).put("threadId", value.threadId)
+        transport.request("codexrm/delivery/status", query, 10_000L) { receipt, _ ->
+            if (client !== transport || currentAgent() != value.agentId ||
+                !outbox.canActOn(value, PendingSendStage.UNCONFIRMED)) return@request
+            if (receipt != null && outbox.acknowledged(value, receipt)) {
+                outbox.confirmed(value.id)
+                persistOutbox()
+                if (value.questionId.isNotEmpty() && receipt.string("status") == "accepted") {
+                    acceptedQuestionSubmissions.add(QuestionSubmission(value.agentId, value.threadId, value.questionId))
+                }
+                if (value.files.isNotEmpty()) finishSentAttachments(value.attachmentKey, value.files)
+                toast(if (receipt.string("status") == "queued") "电脑已接收排队消息" else "已核实消息送达电脑")
+                if (currentThreadId == value.threadId && loaded) {
+                    scheduleSnapshot()
+                    loadMessageQueue(value.threadId)
+                }
+                updateControls()
+            } else if (manual) {
+                if (receipt?.string("status") == "created" && value.threadId.isEmpty() && receipt.string("threadId").isNotEmpty()) {
+                    toast("已找到新会话，尚未确认消息送达")
+                    openThread(receipt.string("threadId"))
+                } else verifyPendingSend(value)
+            } else if (attempt < 3 && (receipt == null || receipt.string("status") == "pending")) {
+                handler.postDelayed({ checkReceipt(value, attempt + 1) }, 2_000L shl attempt)
+            }
+        }
+    }
+
     private fun continueTurn() {
         if (!canContinueTurn() || !online || !loaded || sending || loading || currentThreadId in deletingThreads) return
         val unresolved = outbox.matching(composerBinding, ::pathKey)
@@ -2861,9 +2916,9 @@ internal class MainActivity : ComponentActivity() {
         val text = "请从中断处继续完成上一项任务。先核对已完成的工作和当前状态，再处理剩余步骤。"
         val pending = PendingSend(
             UUID.randomUUID().toString(), currentAgent(), currentThreadId, currentCwd, text,
-            emptyList(), attachmentDraftKey(), false, "", System.currentTimeMillis(), continuation = true, mode = composerMode(),
+            emptyList(), attachmentDraftKey(), false, "", System.currentTimeMillis(), continuation = true, mode = composerMode(), tracked = info.optBoolean("deliveryReceipts"),
         )
-        outbox.begin(pending); activePendingSendId = pending.id; persistOutbox()
+        if (!stageSubmission(pending)) return
         sending = true; updateControls()
         startTurn(text, creating = false, openGeneration, emptyList(), pending)
     }
@@ -2905,8 +2960,9 @@ internal class MainActivity : ComponentActivity() {
         val pending = PendingSend(
             UUID.randomUUID().toString(), currentAgent(), currentThreadId, currentCwd,
             submittedText, files, key, steer, activeTurnId, System.currentTimeMillis(), mode = composerMode(),
+            tracked = info.optBoolean("deliveryReceipts"),
         )
-        outbox.begin(pending); activePendingSendId = pending.id; persistOutbox()
+        if (!stageSubmission(pending)) return
         val currentGeneration = generation
         uploadingDraft = ""
         failedUploadDraft = ""
@@ -3006,10 +3062,8 @@ internal class MainActivity : ComponentActivity() {
 
     private fun markSending(value: PendingSend): PendingSend? {
         if (outbox.get(value.id) != value) return null // Still cancellable during read-only prerequisites.
-        val inFlight = value.copy(stage = PendingSendStage.WAITING)
-        outbox.update(inFlight)
-        if (store.savePendingSends(value.agentId, outbox.values())) return inFlight
-        outbox.update(value)
+        val inFlight = value.copy(stage = PendingSendStage.WAITING, tracked = info.optBoolean("deliveryReceipts"))
+        if (outbox.stage(inFlight) { store.savePendingSends(value.agentId, it) }) return inFlight
         toast("无法保存发送状态，消息仍在等待")
         return null
     }
@@ -3044,6 +3098,7 @@ internal class MainActivity : ComponentActivity() {
             if (outcomeUnknown) backgroundTurns.abandonAttempt().forEach { cacheBackgroundTurn(it) }
             outbox.failed(value.id, outcomeUnknown)
             persistOutbox()
+            if (outcomeUnknown) outbox.get(value.id)?.let { checkReceipt(it) }
             finish()
         }
         fun reject(message: String) {
@@ -3063,10 +3118,11 @@ internal class MainActivity : ComponentActivity() {
                 if (creating) fail(IllegalStateException("找不到计划模式所需的模型")) else reject("找不到计划模式所需的模型")
                 return
             }
-            if (!creating && markSending(destination) == null) { finish(defer = outbox.get(value.id) == value); return }
+            val submission = if (creating) destination else markSending(destination)
+            if (submission == null) { finish(defer = outbox.get(value.id) == value); return }
             backgroundSent = true
             backgroundTurns.awaitAcknowledgement(id)
-            transport.request("turn/start", params) { accepted, error ->
+            transport.request("turn/start", deliveryParams(submission, params)) { accepted, error ->
                 if (!active()) return@request
                 if (accepted == null || error != null) {
                     if (desktopWriterConflict(error)) {
@@ -3088,7 +3144,7 @@ internal class MainActivity : ComponentActivity() {
                     val receipt = backgroundTurns.acknowledge(id, turn)
                     cacheBackgroundTurn(receipt, thread, destination.submittedText.trim(), destination.mode)
                     if (receipt.turn.string("status") == "inProgress") {
-                        threadList.updateActivity(id, active = true, updatedAt = System.currentTimeMillis() / 1000)
+                        threadList.updateActivity(id, active = true, updatedAt = System.currentTimeMillis() / 1000, turnId = receipt.turn.string("id"))
                     }
                 }
                 if (creating) transport.request("thread/name/set", JSONObject().put("threadId", id)
@@ -3102,9 +3158,10 @@ internal class MainActivity : ComponentActivity() {
             val path = value.cwd.ifEmpty { info.string("cwd") }
             val (provider, model, preferredEffort) = store.modelPreference(value.agentId, pathKey(path))
             val choice = modelCatalog.selectedOption(modelCatalog.options(provider), provider, model)
-            if (markSending(value) == null) { finish(defer = outbox.get(value.id) == value); return }
+            val submission = markSending(value) ?: run { finish(defer = outbox.get(value.id) == value); return }
             backgroundSent = true
-            transport.request("thread/start", workspaceInstructionParams("thread/start", threadStartParams(path, choice))) { result, error ->
+            val params = workspaceInstructionParams("thread/start", threadStartParams(path, choice))
+            transport.request("thread/start", deliveryParams(submission, params)) { result, error ->
                 if (!active()) return@request
                 val thread = result?.optJSONObject("thread")
                 val id = thread?.string("id").orEmpty()
@@ -3115,7 +3172,7 @@ internal class MainActivity : ComponentActivity() {
                     ?: run { finish(); return@request }
                 outbox.moveQueued(ComposerBinding(value.agentId, "", value.cwd), binding, ::pathKey)
                 threadList.addCreated(ProtocolFormatter.thread(thread).copy(cwd = realPath, updatedAt = System.currentTimeMillis() / 1000))
-                persistOutbox()
+                if (!persistOutbox()) { reject("无法保存新会话，消息未发送"); return@request }
                 if (preferredEffort.isNotEmpty() && choice?.efforts?.contains(preferredEffort) == true) {
                     result.put("reasoningEffort", preferredEffort)
                 }
@@ -3196,7 +3253,7 @@ internal class MainActivity : ComponentActivity() {
         val sendOpenGeneration = openGeneration
         if (running) sendFollowup(text, steer, sendOpenGeneration, files, pending)
         else if (currentThread == null) {
-            rpc("thread/start", threadStartParams(currentCwd, selectedModel())) { result, error ->
+            rpc("thread/start", deliveryParams(pending, threadStartParams(currentCwd, selectedModel()))) { result, error ->
                 if (sendOpenGeneration != openGeneration) return@rpc
                 if (error != null || result == null) { failSend(pending, error); return@rpc }
                 val startedThread = result.optJSONObject("thread")
@@ -3237,7 +3294,7 @@ internal class MainActivity : ComponentActivity() {
                 }
                 val threadPending = outbox.threadStarted(pending.id, currentThreadId, currentCwd, newAttachmentKey)
                     ?: pending.copy(threadId = currentThreadId, cwd = currentCwd, attachmentKey = newAttachmentKey)
-                persistOutbox()
+                val bound = persistOutbox()
                 setComposerText(pendingText); renderAttachments(); saveDraft()
                 val previousWorkspace = if (previousBinding.threadId.isEmpty()) pathKey(previousBinding.cwd) else null
                 store.saveDraft(previousBinding.agentId, previousBinding.threadId, "", previousWorkspace)
@@ -3245,7 +3302,8 @@ internal class MainActivity : ComponentActivity() {
                 saveConversationIndex()
                 renderWorkspaces()
                 updateControls()
-                startTurn(text, creating = true, sendOpenGeneration, files, threadPending)
+                if (!bound) failSend(threadPending, IOException("无法保存新会话，消息未发送"))
+                else startTurn(text, creating = true, sendOpenGeneration, files, threadPending)
             }
         } else startTurn(text, creating = false, sendOpenGeneration, files, pending)
     }
@@ -3266,7 +3324,7 @@ internal class MainActivity : ComponentActivity() {
         userMessages.begin(optimisticId, input)
         adapter.add(optimisticUserMessage(optimisticId, input, pending.createdAt))
         val previousTurn = latestTurn
-        rpc("turn/start", params) { result, error ->
+        rpc("turn/start", deliveryParams(pending, params)) { result, error ->
             if (sendOpenGeneration != openGeneration || currentThreadId != threadId || activePendingSendId != pending.id) return@rpc
             if (error != null || result == null) {
                 userMessages.cancel(optimisticId); adapter.remove(optimisticId)
@@ -3301,7 +3359,7 @@ internal class MainActivity : ComponentActivity() {
                 running = started.status == "inProgress"
                 startedAt = System.currentTimeMillis()
                 if (running) {
-                    threadList.updateActivity(threadId, active = true, updatedAt = startedAt / 1000)
+                    threadList.updateActivity(threadId, active = true, updatedAt = startedAt / 1000, turnId = started.id)
                     renderWorkspaces()
                 }
             }
@@ -3329,7 +3387,7 @@ internal class MainActivity : ComponentActivity() {
             JSONObject().put("threadId", threadId).put("expectedTurnId", turnId).put("input", input)
         } else turnParams(threadId, text, files, pending.mode)
         if (params == null) { failSend(pending, null, "找不到计划模式所需的模型，请选择模型后重试"); return }
-        rpc(if (steer) "turn/steer" else "codexrm/queue/add", params) { result, error ->
+        rpc(if (steer) "turn/steer" else "codexrm/queue/add", deliveryParams(pending, params)) { result, error ->
             if (sendOpenGeneration != openGeneration) return@rpc
             if (error != null) {
                 if (steer) { userMessages.cancel(pending.id); adapter.remove(pending.id) }
@@ -3368,6 +3426,7 @@ internal class MainActivity : ComponentActivity() {
         val unknown = error is RpcOutcomeUnknown
         sending = false; activePendingSendId = ""
         outbox.failed(pending.id, unknown); persistOutbox()
+        if (unknown) outbox.get(pending.id)?.let { checkReceipt(it) }
         if (!unknown && !pending.continuation && !pending.queuedSubmission) {
             val restored = ComposerText.afterFailedSend(composer.text.toString(), pending.submittedText)
             if (restored != composer.text.toString()) setComposerText(restored)
@@ -3475,7 +3534,7 @@ internal class MainActivity : ComponentActivity() {
         if (!wasDirty && backgroundTurns.hasPendingUpdates) handler.postDelayed(flushBackgroundTurns, 500)
         if (method == "turn/started" || method == "turn/completed") {
             val updatedAt = System.currentTimeMillis() / 1000
-            threadList.updateActivity(threadId, active = method == "turn/started", updatedAt = updatedAt)
+            threadList.updateActivity(threadId, active = method == "turn/started", updatedAt = updatedAt, turnId = turn?.string("id").orEmpty())
             if (method == "turn/completed") {
                 saveConversationIndex()
                 outboxWaitUntil.remove(OutboxTarget(threadId, ""))
@@ -3914,6 +3973,7 @@ internal class MainActivity : ComponentActivity() {
     private fun asyncQuestionStatus(message: ChatMessage): String? {
         val scope = QuestionSubmission(currentAgent(), currentThreadId, message.id)
         if (scope in pendingQuestionSubmissions) return "正在提交…"
+        if (outbox.values().any { it.questionId == scope.itemId && it.threadId == scope.threadId }) return "回答待确认"
         if (scope in acceptedQuestionSubmissions) return "已回答"
         val ids = message.questions.mapTo(HashSet()) { it.id }
         if (adapter.snapshot().any { row -> row.questionReplies.any { it.id in ids } }) return "已回答"
@@ -3974,8 +4034,25 @@ internal class MainActivity : ComponentActivity() {
                 toast("找不到计划模式所需的模型，请选择模型后重试")
                 return@setOnClickListener
             }
-            rpc(if (queued) "codexrm/queue/add" else "turn/start", params) { result, error ->
+            val answer = PendingSend(
+                UUID.randomUUID().toString(), scope.agentId, scope.threadId, currentCwd,
+                answers.joinToString("\n"), emptyList(), "", false, "", System.currentTimeMillis(),
+                tracked = info.optBoolean("deliveryReceipts"), questionId = scope.itemId,
+            )
+            if (!outbox.stage(answer) { store.savePendingSends(scope.agentId, it) }) {
                 pendingQuestionSubmissions.remove(scope)
+                submit.isEnabled = true
+                adapter.notifyDataSetChanged()
+                toast("无法保存回答，未发送")
+                return@setOnClickListener
+            }
+            rpc(if (queued) "codexrm/queue/add" else "turn/start", deliveryParams(answer, params)) { result, error ->
+                pendingQuestionSubmissions.remove(scope)
+                if (outbox.get(answer.id)?.stage == PendingSendStage.WAITING) {
+                    if (error is RpcOutcomeUnknown) outbox.failed(answer.id, true) else outbox.confirmed(answer.id)
+                    persistOutbox()
+                    outbox.get(answer.id)?.let { checkReceipt(it) }
+                }
                 if (result != null) {
                     if (queued && scope.agentId == currentAgent()) acceptMessageQueue(result)
                     if (!queued) acceptedQuestionSubmissions.add(scope)
@@ -4630,7 +4707,7 @@ internal class MainActivity : ComponentActivity() {
                             title = "后台任务通知",
                             checked = { TaskMonitor.enabled(this, current.agentId) },
                             change = ::toggleTaskMonitor,
-                            summary = current.displayName,
+                            summary = "${current.displayName} · 完成、失败、中断与审批提醒",
                         )))
                     },
                     SettingsPage.Section("电脑与连接", toggles = device?.let(::clipboardToggles).orEmpty(), actions = listOfNotNull(
@@ -5738,11 +5815,11 @@ internal class MainActivity : ComponentActivity() {
         if (!attachReady) attachmentSheet?.dismiss()
     }
 
-    private fun persistOutbox() {
-        if (outboxOwnerAgentId.isNotEmpty() && !store.savePendingSends(outboxOwnerAgentId, outbox.values())) {
-            toast("无法保存待确认的消息，请保留此页面并检查存储空间")
-        }
+    private fun persistOutbox(): Boolean {
+        val saved = outboxOwnerAgentId.isNotEmpty() && store.savePendingSends(outboxOwnerAgentId, outbox.values())
+        if (!saved && outboxOwnerAgentId.isNotEmpty()) toast("无法保存待确认的消息，请保留此页面并检查存储空间")
         if (mainBuilt) renderOutbox()
+        return saved
     }
 
     private fun renderBootstrapState() {
@@ -5830,25 +5907,26 @@ internal class MainActivity : ComponentActivity() {
                 .setNegativeButton("取消发送") { _, _ -> cancelQueuedMessage(value) })
             return
         }
+        val canRestore = !value.continuation && value.questionId.isEmpty()
         val dialog = MiuixDialog.Builder(this)
             .setTitle("发送状态未确认")
             .setMessage("内容已保留，但无法确定设备是否已接受。请先核对会话历史；应用不会自动重发。\n\n${value.submittedText.take(500)}")
-            .setPositiveButton("核对会话") { _, _ -> verifyPendingSend(value) }
-            .setNeutralButton("清除标记") { _, _ -> resolvePendingSend(value) }
-        if (!value.continuation) dialog.setNegativeButton("仍然重发") { _, _ -> retryPendingSend(value) }
+            .setPositiveButton("核对会话") { _, _ -> checkReceipt(value, manual = true) }
+            .setNeutralButton(if (value.tracked && canRestore) "转为草稿" else "清除标记") { _, _ -> resolvePendingSend(value) }
+        if (canRestore && !value.tracked) dialog.setNegativeButton("仍然重发") { _, _ -> retryPendingSend(value) }
         styledDialog(dialog)
     }
 
     private fun preservePendingDraft(value: PendingSend) {
         val workspace = if (value.threadId.isEmpty()) pathKey(value.cwd) else null
-        if (value.continuation) return
+        if (value.continuation || value.questionId.isNotEmpty()) return
         val saved = store.draft(value.agentId, value.threadId, workspace)
         store.saveDraft(value.agentId, value.threadId, ComposerText.afterFailedSend(saved, value.submittedText), workspace)
     }
 
     private fun verifyPendingSend(value: PendingSend) {
         if (!outbox.canActOn(value, PendingSendStage.UNCONFIRMED)) { toast("消息状态已变化，请重新打开"); return }
-        if (!value.queuedSubmission) preservePendingDraft(value)
+        if (!value.tracked && !value.queuedSubmission) preservePendingDraft(value)
         if (value.threadId.isNotEmpty()) {
             if (sending || loading) { toast("请等待当前请求完成后核对"); return }
             openThread(value.threadId)
