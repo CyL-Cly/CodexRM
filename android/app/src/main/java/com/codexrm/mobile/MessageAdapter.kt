@@ -201,8 +201,19 @@ internal class MessageAdapter(
         if (changed) notifyDataSetChanged()
     }
 
+    var finalOnly = false
+        set(value) {
+            if (field == value) return
+            field = value
+            changed()
+        }
+
+    fun refreshFilter() {
+        if (finalOnly) changed()
+    }
+
     private fun rebuildDisplayRows() {
-        val rows = MessageDisplayGrouping.rows(messages, expandedGroupMessageIds)
+        val rows = MessageDisplayGrouping.rows(if (finalOnly) finalReplies(messages) else messages, expandedGroupMessageIds)
         displayRows.clear()
         displayRows.addAll(rows)
         // A send can be shown as an optimistic row, then as a server echo before its RPC returns.
@@ -297,6 +308,7 @@ internal class MessageAdapter(
     fun positionOf(id: String, groupHeader: Boolean? = null): Int =
         MessageDisplayGrouping.positionOf(displayRows, id, groupHeader)
     fun reveal(id: String) {
+        if (finalOnly && positionOf(id) < 0 && message(id) != null) finalOnly = false
         val group = MessageDisplayGrouping.groupContaining(messages, id)
         if (group != null) {
             if (!group.isExpanded(expandedGroupMessageIds)) {
@@ -564,8 +576,8 @@ internal class MessageAdapter(
             Delivery.REJECTED -> "未发送 · 点击处理"
         }
         val symbol = if (user && message.delivery == Delivery.RECEIVED) "✓" else status
-        text = listOf(time, symbol).filter(String::isNotEmpty).joinToString("  ")
-        contentDescription = listOf(time, status).filter(String::isNotEmpty).joinToString("，")
+        text = listOf(time, symbol, message.elapsed).filter(String::isNotEmpty).joinToString("  ")
+        contentDescription = listOf(time, status, message.elapsed).filter(String::isNotEmpty).joinToString("，")
         visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
         setTextColor(if (user) TelegramChatStyle.outgoingMeta else TelegramChatStyle.incomingMeta)
         val actionable = user && (message.delivery == Delivery.QUEUED || message.delivery == Delivery.UNKNOWN || message.delivery == Delivery.REJECTED)

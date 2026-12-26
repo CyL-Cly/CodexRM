@@ -127,6 +127,8 @@ internal data class ChatMessage(
     var questionReplies: List<AsyncQuestionReply> = emptyList(),
     var sentAt: Long = 0L,
     var delivery: Delivery = Delivery.RECEIVED,
+    var phase: String = "",
+    var elapsed: String = "",
 ) {
     var turnId: String = ""
     var userInput: JSONArray? = null

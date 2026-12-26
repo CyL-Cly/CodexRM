@@ -198,6 +198,10 @@ internal class MainActivity : ComponentActivity() {
     private var shareForThread: Pair<ComposerBinding, SharedContent>? = null
     private var pendingBranchDraft: BranchDraft? = null
     private var conversationJump: ConversationJump? = null
+    private val searches = mutableMapOf<Pair<String, String>, ConversationSearchState>()
+    private var searchDialog: MiuixDialog? = null
+    private var returningToSearch = false
+    private lateinit var searchReturn: View
     private var archivedThreadId = ""
     private var pinnedThreadIds = emptySet<String>()
     private var pinnedThreads = emptyList<ThreadSummary>()
@@ -303,7 +307,7 @@ internal class MainActivity : ComponentActivity() {
     private var generation = 0
     private var openGeneration = 0
     private var sidebarOpen = false
-    private enum class BackTarget { QUOTA, DEVICES, SIDEBAR, TRANSFERS, PAIR }
+    private enum class BackTarget { QUOTA, DEVICES, SIDEBAR, TRANSFERS, SEARCH, PAIR }
 
     private class BackPreview(val draw: (Float) -> Unit, val restore: (committing: Boolean) -> Unit)
 
@@ -352,11 +356,14 @@ internal class MainActivity : ComponentActivity() {
     private var snapshotRequestVersion = 0
     private val detachedThreads = DetachedThreadState()
     private val handler = Handler(Looper.getMainLooper())
+    private val contextByThread = mutableMapOf<String, String>()
+    private val timers = mutableMapOf<ApprovalScope, ApprovalTimer>()
+    private fun timerScope(id: String = activeTurnId) = ApprovalScope(currentAgent(), currentThreadId, id)
     private val elapsedTicker = object : Runnable {
         override fun run() {
-            if (running && startedAt > 0) {
-                val seconds = (System.currentTimeMillis() - startedAt) / 1000
-                elapsedText.text = String.format(Locale.US, "%d:%02d", seconds / 60, seconds % 60)
+            if (running && online && startedAt > 0) {
+                val wait = timers[timerScope()]?.elapsed(android.os.SystemClock.elapsedRealtime())
+                elapsedText.text = taskTime((System.currentTimeMillis() - startedAt).coerceAtLeast(0L), wait)
                 handler.postDelayed(this, 1000)
             }
         }
@@ -462,6 +469,7 @@ internal class MainActivity : ComponentActivity() {
         refreshClipboard()
     }
     override fun onPause() {
+        if (mainVisible) rememberReading()
         resumed = false
         transfers.pause()
         DeviceRevokeJob.onFailure = null
@@ -505,6 +513,7 @@ internal class MainActivity : ComponentActivity() {
         pairCall = null
         transfers.destroy()
         referenceSearch?.dismiss()
+        searchDialog?.dismiss()
         configSheet?.dismiss()
         shareDialog?.dismiss()
         settingsPage?.dismiss()
@@ -850,11 +859,19 @@ internal class MainActivity : ComponentActivity() {
         val messagePane = FrameLayout(this)
         messagePane.addView(messageList, FrameLayout.LayoutParams(-1, -1))
         latestButton = Ui.button(this, "↓ 最新消息") { jumpToLatest() }.apply { visibility = View.GONE }
-        messagePane.addView(latestButton, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+        searchReturn = Ui.button(this, "返回搜索结果") { searchConversation() }.apply {
+            visibility = if (returningToSearch) View.VISIBLE else View.GONE
+        }
+        messagePane.addView(Ui.column(this, false).apply {
+            addView(searchReturn)
+            addView(latestButton)
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
             bottomMargin = Ui.dp(this@MainActivity, 12)
         })
         messageList.setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
-            override fun onScrollStateChanged(view: android.widget.AbsListView?, scrollState: Int) = Unit
+            override fun onScrollStateChanged(view: android.widget.AbsListView?, scrollState: Int) {
+                if (scrollState == 0 && view === messageList && messageList.canScrollVertically(1)) rememberReading()
+            }
             override fun onScroll(view: android.widget.AbsListView?, first: Int, visible: Int, total: Int) {
                 latestButton.visibility = if (visible > 0 && messageList.canScrollVertically(1)) View.VISIBLE else View.GONE
                 if (first == 0 && visible > 0 && historyCursor != null) loadOlderTurns()
@@ -959,6 +976,12 @@ internal class MainActivity : ComponentActivity() {
     private fun showTopbarMenu(anchor: View) {
         ChatCommandPopup.show(anchor, buildList {
             add(ChatCommand("chat-plus", "新会话", "开始一段独立的对话") { newChat(showKeyboard = true) })
+            if (transferPage == null && currentThreadId.isNotEmpty()) {
+                add(ChatCommand("search", "搜索当前会话", "搜索正文并跳到匹配消息", ::searchConversation))
+                add(ChatCommand("eye", if (adapter.finalOnly) "显示完整过程" else "只看最终回复",
+                    if (adapter.finalOnly) "展开思考和工具执行记录" else "保留提问和最终答复", ::toggleFinalOnly))
+                if (bookmark() != null) add(ChatCommand("left", "回到上次阅读位置", "继续阅读之前的消息", ::returnToReading))
+            }
             if (transferPage == null) {
                 add(ChatCommand("transfer", "文件传输助手", "与当前设备互传文件") { openTransfers() })
             }
@@ -1507,6 +1530,8 @@ internal class MainActivity : ComponentActivity() {
                 }
                 renderDevices()
                 if (!online && wasOnline) {
+                    contextByThread.clear()
+                    timers.clear()
                     quotaRequest = null
                     quotaError = false
                     renderQuota()
@@ -1601,6 +1626,8 @@ internal class MainActivity : ComponentActivity() {
         devices.forEach { it.online = false }
         online = false; loaded = false; bootstrapping = false; bootstrapAfterSend = false; sending = false; loading = false
         connectionState = ConnectionState.CONNECTING
+        contextByThread.clear()
+        timers.clear()
         if (requests.isNotEmpty()) approvalRecoveryMessage = "连接中断，原审批仅作保留展示；重连并同步前不可操作。"
         responding.clear(); messageQueues.clear()
         deletingThreads.clear()
@@ -2136,6 +2163,7 @@ internal class MainActivity : ComponentActivity() {
         pendingOpenThread = null
         handler.removeCallbacks(processPendingOpen)
         if (showKeyboard) closeTransfers()
+        rememberReading()
         restoreThreadId = ""
         conversationPrefs.edit().remove("last:${currentAgent()}").apply()
         saveDraft(); openGeneration++; invalidateSnapshots()
@@ -2158,7 +2186,12 @@ internal class MainActivity : ComponentActivity() {
 
     private fun clearTranscript() {
         replySpeech.stop()
-        if (mainBuilt) messageList.restoreReadingPosition(null)
+        if (mainBuilt) {
+            messageList.restoreReadingPosition(null)
+            searchDialog?.dismiss()
+            setSearchReturn(false)
+            adapter.finalOnly = conversationPrefs.getBoolean("final:${currentAgent()}:$currentThreadId", false)
+        }
         latestTurn = null
         latestDiff = ""
         diffTurn = ""
@@ -2271,6 +2304,7 @@ internal class MainActivity : ComponentActivity() {
 
     private fun renderOpenThread(id: String, result: JSONObject, thread: JSONObject, isReadOnly: Boolean) {
         val sameThread = id == currentThreadId
+        if (!sameThread) rememberReading()
         val readingPosition = if (sameThread) messageList.readingPosition() else null
         val nextCursor = result.string("nextCursor").takeIf { !result.isNull("nextCursor") && it.isNotEmpty() }
         if (sameThread && nextCursor != null) retainOverlappingHistory(thread.arrayAt("turns"), readOnly)
@@ -2323,20 +2357,49 @@ internal class MainActivity : ComponentActivity() {
 
     private fun renderTurn(turn: JSONObject, collector: MutableList<ChatMessage>? = null) {
         if (collector != null) {
-            collector += TurnRenderer.messages(turn, readOnly).onEach { it.turnId = turn.string("id") }
+            val rows = TurnRenderer.messages(turn, readOnly).onEach { it.turnId = turn.string("id") }
+            bindDuration(turn, rows)
+            collector += rows
             return
         }
         latestTurn = TurnProgress.from(turn)
         userMessages.observeTurn(turn.string("id"))
-        if (!readOnly && turn.string("status") == "inProgress") { running = true; activeTurnId = turn.string("id"); startedAt = System.currentTimeMillis() }
+        if (!readOnly && turn.string("status") == "inProgress") {
+            running = true
+            activeTurnId = turn.string("id")
+            startedAt = turnStart(turn)
+            val wait = turn.optLong("codexrmApprovalWaitMs", -1)
+            if (wait >= 0 && online) {
+                val scope = timerScope()
+                val timer = ApprovalTimer(wait)
+                for ((key, request) in requests) {
+                    if (requestScopes[key] == scope && isPermission(request)) timer.open(key, android.os.SystemClock.elapsedRealtime())
+                }
+                timers[scope] = timer
+            }
+        }
         val turnItems = turn.arrayAt("items")
         for (itemIndex in 0 until turnItems.length()) turnItems.optJSONObject(itemIndex)?.let {
+            if (it.string("id").isEmpty()) it.put("id", "${turn.string("id")}:item:$itemIndex")
             if (it.string("type") == "diff") latestDiff = it.string("diff")
             it.put("codexrmTurnTime", turn.optLong(if (it.string("type") == "userMessage") "startedAt" else "completedAt"))
             upsertItem(turn.string("id"), it, immediate = true,
                 streaming = it.string("type") == "agentMessage" && turn.string("status") == "inProgress")
         }
         TurnRenderer.terminalMessages(turn, readOnly).forEach(adapter::add)
+        bindDuration(turn, adapter.snapshot())
+    }
+
+    private fun bindDuration(turn: JSONObject, rows: List<ChatMessage>, observed: Long? = null, fallback: Long? = null) {
+        if (turn.string("status") == "inProgress") return
+        val duration = turnDuration(turn) ?: fallback ?: return
+        val wait = turn.optLong("codexrmApprovalWaitMs", -1).takeIf { it >= 0 } ?: observed
+        val id = turn.string("id")
+        val last = rows.lastOrNull { it.turnId == id && it.kind == MessageKind.ASSISTANT && it.phase != "commentary" }
+            ?: rows.lastOrNull { it.turnId == id && it.kind != MessageKind.TOOL } ?: return
+        last.elapsed = taskTime(duration, wait)
+        last.dirty = true
+        dirtyMessageIds += last.id
     }
 
     private fun failOpenThread(currentOpen: Int, message: String?) {
@@ -2361,7 +2424,7 @@ internal class MainActivity : ComponentActivity() {
         showModelOptions(provider, model, effort)
     }
 
-    private fun loadOlderTurns(onLoaded: (() -> Unit)? = null) {
+    private fun loadOlderTurns() {
         val cursor = historyCursor ?: return
         if (!online || currentThreadId.isEmpty() || loading) return
         loading = true; updateControls()
@@ -2372,7 +2435,7 @@ internal class MainActivity : ComponentActivity() {
         rpc("thread/turns/list", params) { page, error ->
             if (!active(currentGeneration) || currentOpen != openGeneration) return@rpc
             loading = false
-            if (error != null || page == null || id != currentThreadId || cursor != historyCursor) {
+            if (error != null || page == null || id != currentThreadId || cursor != historyCursor || cursor == page.string("nextCursor")) {
                 conversationJump = null
                 toast(error?.message ?: "无法读取更早的消息")
                 updateControls()
@@ -2385,7 +2448,7 @@ internal class MainActivity : ComponentActivity() {
             prependHistory(older)
             historyCursor = if (page.isNull("nextCursor")) null else page.string("nextCursor").takeIf { it.isNotEmpty() }
             historyOlder = true; updateControls()
-            onLoaded?.invoke()
+            locateConversationJump()
         }
     }
 
@@ -2478,10 +2541,10 @@ internal class MainActivity : ComponentActivity() {
             if (!readOnly && turn.string("status") == "inProgress") {
                 running = true
                 activeTurnId = turn.string("id")
+                if (!wasRunning || previousTurnId != activeTurnId) startedAt = turnStart(turn)
             }
             renderTurn(turn, latest)
         }
-        if (running && (!wasRunning || previousTurnId != activeTurnId)) startedAt = System.currentTimeMillis()
         if (readOnly) latest += readOnlyMessage()
         val merged = TranscriptState.latest(adapter.snapshot(), historyMessageIds, latest, historyOlder)
 
@@ -3290,6 +3353,7 @@ internal class MainActivity : ComponentActivity() {
         val threadId = currentThreadId
         val params = turnParams(threadId, text, files, pending.mode)
         if (params == null) { failStartTurn(pending, files, IllegalStateException("找不到计划模式所需的模型，请选择模型后重试")); return }
+        rememberReading()
         val optimisticId = pending.id
         val input = params.arrayAt("input")
         userMessages.begin(optimisticId, input)
@@ -3328,8 +3392,9 @@ internal class MainActivity : ComponentActivity() {
                 activeTurnId = started.id
                 renderApproval()
                 running = started.status == "inProgress"
-                startedAt = System.currentTimeMillis()
+                startedAt = turnStart(turn)
                 if (running) {
+                    timers.putIfAbsent(timerScope(), ApprovalTimer())
                     threadList.updateActivity(threadId, active = true, updatedAt = startedAt / 1000, turnId = started.id)
                     renderWorkspaces()
                 }
@@ -3440,13 +3505,16 @@ internal class MainActivity : ComponentActivity() {
             val key = requestKey(message.opt("id"))
             val params = message.objectAt("params")
             if (requests.putIfAbsent(key, message) != null) return
-            requestScopes[key] = ApprovalScope(currentAgent(), params.string("threadId"), params.string("turnId"))
+            val scope = ApprovalScope(currentAgent(), params.string("threadId"), params.string("turnId"))
+            requestScopes[key] = scope
+            if (isPermission(message)) timers[scope]?.open(key, android.os.SystemClock.elapsedRealtime())
             renderApproval(); return
         }
         val method = message.string("method"); val params = message.objectAt("params")
         when (method) {
             "codexrm/thread/providerChanged" -> {
                 if (currentThreadId != params.string("threadId")) return
+                contextByThread.remove(currentThreadId)
                 val provider = params.string("providerId")
                 val model = params.string("model")
                 val effort = if (currentThread?.string("model") == model) selectedEffort() else ""
@@ -3476,7 +3544,9 @@ internal class MainActivity : ComponentActivity() {
             "codexrm/queue/updated" -> { acceptMessageQueue(params); return }
             "codexrm/request/resolved", "serverRequest/resolved" -> {
                 val id = params.opt("id") ?: params.opt("requestId"); if (id != null) {
-                    val key = requestKey(id); requests.remove(key); requestScopes.remove(key); responding.remove(key)
+                    val key = requestKey(id)
+                    requestScopes.remove(key)?.let { timers[it]?.resolve(key, android.os.SystemClock.elapsedRealtime()) }
+                    requests.remove(key); responding.remove(key)
                 }
                 renderApproval(); return
             }
@@ -3499,6 +3569,21 @@ internal class MainActivity : ComponentActivity() {
         }
         val turn = params.optJSONObject("turn")
         val threadId = params.string("threadId").ifEmpty { turn?.string("threadId").orEmpty() }
+        val scope = ApprovalScope(currentAgent(), threadId, turn?.string("id").orEmpty())
+        if (method == "thread/tokenUsage/updated" || method == "thread/compacted" ||
+            method == "item/completed" && params.objectAt("item").string("type") == "contextCompaction") {
+            val label = contextUsage(params.objectAt("tokenUsage"))
+            if (threadId.isNotBlank()) {
+                if (label == null) contextByThread.remove(threadId) else contextByThread[threadId] = label
+                if (currentThreadId == threadId) updateControls()
+            }
+            if (method != "item/completed") return
+        }
+        if (method == "turn/started" && scope.complete) {
+            contextByThread.remove(threadId)
+            timers.putIfAbsent(scope, ApprovalTimer())
+        }
+        val observedWait = if (method == "turn/completed") timers.remove(scope)?.elapsed(android.os.SystemClock.elapsedRealtime()) else null
         // Keep listening if the user opens a tracked chat while its background turn is still running.
         val wasDirty = backgroundTurns.hasPendingUpdates
         backgroundTurns.record(threadId, method, params)?.let { cacheBackgroundTurn(it) }
@@ -3529,11 +3614,12 @@ internal class MainActivity : ComponentActivity() {
         when (method) {
             "turn/started" -> if (turn != null) {
                 latestTurn = TurnProgress.from(turn)
-                activeTurnId = turn.string("id"); running = true; startedAt = System.currentTimeMillis()
+                rememberReading()
+                activeTurnId = turn.string("id"); running = true; startedAt = turnStart(turn)
                 renderApproval()
                 userMessages.started(activeTurnId)
                 val turnItems = turn.arrayAt("items"); for (index in 0 until turnItems.length()) turnItems.optJSONObject(index)?.let { upsertItem(turn.string("id"), it) }
-                updateControls(); handler.removeCallbacks(elapsedTicker); handler.post(elapsedTicker)
+                updateControls()
             }
             "turn/completed" -> if (turn != null) {
                 val finished = TurnProgress.from(turn)
@@ -3561,6 +3647,8 @@ internal class MainActivity : ComponentActivity() {
                         dirtyMessageIds += message.id
                     }
                 }
+                bindDuration(turn, adapter.snapshot(), observedWait,
+                    if (finished.id == activeTurnId && startedAt > 0) (System.currentTimeMillis() - startedAt).coerceAtLeast(0L) else null)
                 cacheTurn(turn)
                 deltaBuffers.values.filter { it.turnId == finished.id && it.type in listOf("agentMessage", "plan") }
                     .forEach { deltaBuffers.remove("${it.id}:text") }
@@ -3649,7 +3737,9 @@ internal class MainActivity : ComponentActivity() {
             message.sentAt = if (immediate) messageEpochMillis(item.optLong("codexrmTurnTime")) else System.currentTimeMillis()
         }
         val previous = message.rendered
+        val previousPhase = message.phase
         if (existing != null) ProtocolFormatter.update(message, item)
+        if (previousPhase != message.phase) adapter.refreshFilter()
         if (item.string("type") == "reasoning") {
             val duration = item.optLong("durationMs", -1)
             message.change(status = reasoningStatus[id] ?: when {
@@ -4175,6 +4265,7 @@ internal class MainActivity : ComponentActivity() {
             renderDevices()
             return
         }
+        rememberReading()
         saveDraft()
         // Persist the old owner's outbox before changing currentAgent(), otherwise
         // disconnect() would save those records under the newly selected device.
@@ -5328,7 +5419,11 @@ internal class MainActivity : ComponentActivity() {
         }
         conversationCache.removeAgent(target.agentId)
         quotaPrefs.edit().remove(quotaKey(target)).apply()
-        conversationPrefs.edit().remove("last:${target.agentId}").remove("seen:${target.agentId}").apply()
+        searches.keys.removeAll { it.first == target.agentId }
+        val preferences = conversationPrefs.edit().remove("last:${target.agentId}").remove("seen:${target.agentId}")
+        conversationPrefs.all.keys.filter { it.startsWith("read:${target.agentId}:") || it.startsWith("final:${target.agentId}:") }
+            .forEach { preferences.remove(it) }
+        preferences.apply()
         TaskMonitor.enable(this, target.agentId, false)
         devices.removeAll { it.agentId == target.agentId }
         expiredAgentIds.remove(target.agentId)
@@ -5431,7 +5526,12 @@ internal class MainActivity : ComponentActivity() {
             openingThreadId = ""; loading = false
         }
         if (currentThreadId == id) newChat()
-        if (deleted) store.saveDraft(currentAgent(), id, "")
+        if (deleted) {
+            contextByThread.remove(id)
+            searches.remove(currentAgent() to id)
+            conversationPrefs.edit().remove("read:${currentAgent()}:$id").remove("final:${currentAgent()}:$id").apply()
+            store.saveDraft(currentAgent(), id, "")
+        }
         loadThreads(); loadConversationPins()
         renderWorkspaces(); renderApproval(); renderQueue(); updateControls()
     }
@@ -5682,7 +5782,12 @@ internal class MainActivity : ComponentActivity() {
             else -> "设备离线"
         }
         val deviceName = device?.displayName
-        topbarStatus.text = if (!hasOpenThread && deviceName != null) "$status · $deviceName" else status
+        topbarStatus.text = when {
+            !hasOpenThread && deviceName != null -> "$status · $deviceName"
+            online && hasOpenThread -> listOfNotNull(status, contextByThread[currentThreadId],
+                if (adapter.finalOnly) "只看最终回复" else null).joinToString(" · ")
+            else -> status
+        }
         val canRename = hasOpenThread && !loading
         topbarIdentity.apply {
             isClickable = canRename
@@ -5696,6 +5801,9 @@ internal class MainActivity : ComponentActivity() {
         updateWelcome()
         messageList.visibility = if (currentThread == null && adapter.count == 0) View.GONE else View.VISIBLE
         activityRow.visibility = if (running) View.VISIBLE else View.GONE
+        handler.removeCallbacks(elapsedTicker)
+        elapsedText.text = ""
+        if (running && online) elapsedTicker.run()
         activityText.text = if (online) "Codex 正在处理" else "等待同步任务状态"
         composer.isEnabled = !readOnly || !online && archivedThreadId.isEmpty()
         val modelBlockReason = InteractionCopy.modelBlockReason(online, readOnly, running, sending, loading)
@@ -6035,6 +6143,7 @@ internal class MainActivity : ComponentActivity() {
 
     private fun jumpToLatest() {
         if (adapter.count == 0) return
+        if (messageList.canScrollVertically(1)) rememberReading()
         messageList.restoreReadingPosition(ChatListView.ReadingPosition(null))
         latestButton.visibility = View.GONE
     }
@@ -6045,6 +6154,7 @@ internal class MainActivity : ComponentActivity() {
             JSONObject().put("id", it.id).put("name", it.title).put("cwd", it.cwd)
         } ?: return false
         if (thread.string("id") != id) return false
+        if (currentThreadId != id) rememberReading()
         currentThread = thread
         currentThreadId = id
         restoreThreadId = id
@@ -6121,7 +6231,7 @@ internal class MainActivity : ComponentActivity() {
         val action: () -> Unit = when (keyCode) {
             KeyEvent.KEYCODE_N -> ::openNewChatEntry
             KeyEvent.KEYCODE_K -> ::openSearchEntry
-            KeyEvent.KEYCODE_F -> if (adapter.count > 0) ::searchConversation else return super.onKeyShortcut(keyCode, event)
+            KeyEvent.KEYCODE_F -> if (currentThreadId.isNotEmpty() || adapter.count > 0) ::searchConversation else return super.onKeyShortcut(keyCode, event)
             else -> return super.onKeyShortcut(keyCode, event)
         }
         if (event.repeatCount == 0) action()
@@ -6363,7 +6473,7 @@ internal class MainActivity : ComponentActivity() {
     private fun showTools() {
         closeSidebar()
         val actions = linkedMapOf<String, () -> Unit>()
-        if (adapter.count > 0) actions["搜索当前会话"] = ::searchConversation
+        if (currentThreadId.isNotEmpty() || adapter.count > 0) actions["搜索当前会话"] = ::searchConversation
         if (currentThreadId.isNotEmpty()) {
             actions["查看改动"] = ::showConversationDiff
             val id = currentThreadId
@@ -6399,75 +6509,68 @@ internal class MainActivity : ComponentActivity() {
         } else toast("任务通知已开启，有任务运行时退到后台会继续监听")
     }
 
+    private fun bookmark() = readBookmark(conversationPrefs.getString("read:${currentAgent()}:$currentThreadId", null))
+
+    private fun rememberReading() {
+        if (!mainBuilt || currentThreadId.isEmpty() || returningToSearch || conversationJump != null) return
+        val anchor = messageList.bookmark() ?: return
+        if (adapter.message(anchor.id) == null) return
+        val key = "read:${currentAgent()}:$currentThreadId"
+        if (!messageList.canScrollVertically(1) && conversationPrefs.contains(key)) return
+        conversationPrefs.edit().putString(key, anchor.encode()).apply()
+    }
+
+    private fun returnToReading() {
+        val anchor = bookmark() ?: return
+        conversationJump = ConversationJump(currentThreadId, anchor.id, currentThreadId == archivedThreadId, anchor)
+        locateConversationJump()
+    }
+
+    private fun toggleFinalOnly() {
+        val position = messageList.readingPosition()
+        val before = adapter.snapshot()
+        adapter.finalOnly = !adapter.finalOnly
+        conversationPrefs.edit().putBoolean("final:${currentAgent()}:$currentThreadId", adapter.finalOnly).apply()
+        val anchor = position?.anchor
+        if (anchor != null && adapter.positionOf(anchor.id) < 0) {
+            val turn = before.firstOrNull { it.id == anchor.id }?.turnId
+            val target = (0 until adapter.count).lastOrNull { adapter.getItem(it).turnId == turn }
+            messageList.scrollToMessage(target ?: 0)
+        } else messageList.restoreReadingPosition(position)
+        updateControls()
+    }
+
+    private fun setSearchReturn(enabled: Boolean) {
+        returningToSearch = enabled
+        searchReturn.visibility = if (enabled) View.VISIBLE else View.GONE
+        updateBackHandling()
+    }
+
     private fun searchConversation() {
-        val query = Ui.input(this, "搜索消息正文").apply { isSingleLine = true }
-        val results = Ui.column(this)
-        val controls = Ui.column(this, false)
-        val resultList = ScrollView(this).apply { addView(results) }
-        val panel = Ui.column(this).apply {
-            setPadding(Ui.dp(context, 20), 0, Ui.dp(context, 20), 0)
-            addView(query, matchWidth())
-            addView(controls, matchWidth())
-            addView(resultList, LinearLayout.LayoutParams(-1, Ui.dp(context, 300)))
+        val id = currentThreadId
+        val agent = currentAgent()
+        if (returningToSearch) {
+            conversationJump = null
+            adapter.finalOnly = conversationPrefs.getBoolean("final:$agent:$id", false)
+            updateControls()
         }
-        val dialog = styledDialog(MiuixDialog.Builder(this).setTitle("搜索当前会话").setView(panel)
-            .setNegativeButton("关闭", null))
-        var selected = -1
-        fun goTo(hit: ChatMessage) {
-            adapter.reveal(hit.id)
-            val position = adapter.positionOf(hit.id)
-            if (position < 0) return
-            adapter.notifyDataSetChanged()
-            messageList.scrollToMessage(position)
-        }
-        fun matches() {
-            results.removeAllViews()
-            controls.removeAllViews()
-            selected = -1
-            val term = query.text.toString().trim()
-            if (term.isEmpty()) return
-            val hits = adapter.snapshot().filter { it.displayText.contains(term, ignoreCase = true) }.take(100)
-            fun cycle(by: Int) {
-                if (hits.isEmpty()) return
-                if (selected >= 0) results.getChildAt(selected).setBackgroundColor(Color.TRANSPARENT)
-                selected = if (selected < 0 && by < 0) hits.lastIndex else (selected + by + hits.size) % hits.size
-                val row = results.getChildAt(selected)
-                row.setBackgroundColor(Ui.SURFACE_ALT)
-                resultList.smoothScrollTo(0, row.top)
-                goTo(hits[selected])
-            }
-            if (hits.isNotEmpty()) {
-                controls.addView(Ui.iconButton(this, "left", "上一个匹配项", 40) { cycle(-1) })
-                controls.addView(Ui.iconButton(this, "right", "下一个匹配项", 40) { cycle(1) })
-                controls.addView(Ui.text(this, "${hits.size} 条匹配", 12f, Ui.MUTED).apply { gravity = Gravity.CENTER_VERTICAL },
-                    LinearLayout.LayoutParams(-2, Ui.dp(this, 40)))
-            }
-            if (hits.isEmpty()) results.addView(Ui.text(this, "已加载的消息中没有匹配项", 14f, Ui.MUTED), matchWidth(top = 12))
-            if (historyCursor != null && online) {
-                val older = Ui.button(this, "继续搜索更早的消息") {
-                    loadOlderTurns { if (dialog.isShowing) matches() }
-                }
-                results.addView(older, matchWidth(top = 8))
-            }
-            for ((index, hit) in hits.withIndex()) {
-                val body = hit.displayText
-                val offset = body.indexOf(term, ignoreCase = true)
-                val start = (offset - 36).coerceAtLeast(0)
-                val excerpt = body.substring(start, (offset + term.length + 84).coerceAtMost(body.length))
-                val highlighted = android.text.SpannableString(excerpt)
-                highlighted.setSpan(android.text.style.BackgroundColorSpan(0x5575b7ff), offset - start,
-                    offset - start + term.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                results.addView(Ui.text(this, "", 14f).apply {
-                    text = highlighted
-                    setPadding(0, Ui.dp(context, 10), 0, Ui.dp(context, 10))
-                    setOnClickListener {
-                        dialog.dismiss()
-                        goTo(hit)
-                    }
-                }, index, matchWidth())
-            }
-        }
-        query.doOnTextChanged { _, _, _, _ -> matches() }
+        val state = searches.getOrPut(agent to id) { ConversationSearchState() }
+        setSearchReturn(false)
+        searchDialog?.dismiss()
+        searchDialog = ConversationSearch(this, state, { agent == currentAgent() && id == currentThreadId },
+            adapter::snapshot, { historyCursor }, { online && cachedAt == 0L },
+            older = { cursor, done ->
+                val params = JSONObject().put("threadId", id).put("limit", 30)
+                    .put("sortDirection", "desc").put("itemsView", "full")
+                if (cursor.isNotEmpty()) params.put("cursor", cursor)
+                rpc("thread/turns/list", params) { result, _ -> done(result) }
+            },
+            jump = { item ->
+                rememberReading()
+                setSearchReturn(true)
+                conversationJump = ConversationJump(id, item, id == archivedThreadId)
+                locateConversationJump()
+            }).show()
     }
 
     private fun loadConversationPins() {
@@ -6594,14 +6697,17 @@ internal class MainActivity : ComponentActivity() {
 
     private fun locateConversationJump() {
         val target = conversationJump?.takeIf { it.thread == currentThreadId } ?: return
-        adapter.reveal(target.item)
+        val filtered = adapter.finalOnly
+        if (target.anchor?.groupHeader != true || adapter.positionOf(target.item) < 0) adapter.reveal(target.item)
+        if (filtered != adapter.finalOnly) updateControls()
         val position = adapter.positionOf(target.item)
         if (position >= 0) {
             conversationJump = null
             adapter.notifyDataSetChanged()
-            messageList.scrollToMessage(position)
+            if (target.anchor != null) messageList.restoreReadingPosition(ChatListView.ReadingPosition(target.anchor))
+            else messageList.scrollToMessage(position)
         } else if (historyCursor != null && online) {
-            loadOlderTurns(::locateConversationJump)
+            loadOlderTurns()
         } else {
             conversationJump = null
             toast("这条消息已无法定位")
@@ -6959,6 +7065,7 @@ internal class MainActivity : ComponentActivity() {
         mainVisible && sidebarOpen && devicesExpanded -> BackTarget.DEVICES
         mainVisible && sidebarOpen -> BackTarget.SIDEBAR
         mainVisible && transferPage != null -> BackTarget.TRANSFERS
+        mainVisible && returningToSearch -> BackTarget.SEARCH
         !mainVisible && devices.any { it.agentId !in expiredAgentIds } -> BackTarget.PAIR
         else -> null
     }
@@ -6968,6 +7075,7 @@ internal class MainActivity : ComponentActivity() {
         BackTarget.DEVICES -> toggleDevices()
         BackTarget.SIDEBAR -> closeSidebar()
         BackTarget.TRANSFERS -> closeTransfers()
+        BackTarget.SEARCH -> searchConversation()
         BackTarget.PAIR -> showMain()
     }
 
@@ -6976,7 +7084,7 @@ internal class MainActivity : ComponentActivity() {
         val target = currentBackTarget() ?: return
         val direction = if (fromRightEdge) -1 else 1
         val preview = when (target) {
-            BackTarget.QUOTA -> null
+            BackTarget.QUOTA, BackTarget.SEARCH -> null
             BackTarget.DEVICES -> panelBackPreview(deviceDropdown, -Ui.dp(this, 16).toFloat())
             BackTarget.SIDEBAR -> sidebarBackPreview()
             BackTarget.TRANSFERS -> transferBackPreview(direction)

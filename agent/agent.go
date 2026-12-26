@@ -116,6 +116,7 @@ type approval struct {
 	TurnID      string
 	Sending     bool
 	NonBlocking bool
+	Timed       bool
 }
 type Agent struct {
 	cfg            Config
@@ -136,6 +137,8 @@ type Agent struct {
 	relay          *websocket.Conn
 	owners         map[string]string
 	approvals      map[string]approval
+	timings        map[timedTurn]*turnTiming
+	timedTurns     []timedTurn
 	queueMu        sync.Mutex
 	queues         map[string]*messageQueue
 	queueCtx       context.Context
@@ -453,6 +456,8 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		a.mu.Lock()
 		a.approvals = map[string]approval{}
+		a.timings = nil
+		a.timedTurns = nil
 		a.mu.Unlock()
 		appCtx, stop := context.WithCancel(ctx)
 		a.providerApp.Store(app)
@@ -590,10 +595,24 @@ func (a *Agent) forward(raw json.RawMessage) {
 	}
 	raw = a.captureComputerUseImages(raw)
 	a.mu.Lock()
+	turnKey := timedTurn{meta.ThreadID, meta.Turn.ID}
+	if method == "turn/started" {
+		a.startTiming(turnKey)
+	}
+	var elapsed *int64
+	if method == "turn/completed" {
+		if t := a.timings[turnKey]; t != nil {
+			ms := t.duration(time.Now())
+			elapsed = &ms
+			t.waited = time.Duration(ms) * time.Millisecond
+			t.pending = 0
+			t.complete = true
+		}
+	}
 	if method == "serverRequest/resolved" {
 		for key, pending := range a.approvals {
 			if string(pending.ID) == string(meta.RequestID) && pending.ThreadID == meta.ThreadID {
-				delete(a.approvals, key)
+				a.resolveApproval(key, pending)
 				var params map[string]json.RawMessage
 				_ = json.Unmarshal(m["params"], &params)
 				params["requestId"] = mustJSON(key)
@@ -618,10 +637,17 @@ func (a *Agent) forward(raw json.RawMessage) {
 		key := "approval_" + uuid.NewString()
 		m["id"] = mustJSON(key)
 		raw = mustJSON(m)
-		a.approvals[key] = approval{ID: id, Raw: raw, Owner: owner, ThreadID: meta.ThreadID, TurnID: meta.TurnID,
+		timed := timedApproval(method, m["params"])
+		if timed {
+			a.timings[timedTurn{meta.ThreadID, meta.TurnID}].change(1, time.Now())
+		}
+		a.approvals[key] = approval{Timed: timed, ID: id, Raw: raw, Owner: owner, ThreadID: meta.ThreadID, TurnID: meta.TurnID,
 			NonBlocking: method == "item/tool/requestUserInput" && meta.IsBlocking != nil && !*meta.IsBlocking}
 	}
 	a.mu.Unlock()
+	if elapsed != nil {
+		raw = withApprovalTime(raw, *elapsed)
+	}
 	a.publishEvent(protocol.Envelope{Type: protocol.TypeServerMessage, ClientID: owner, Message: raw})
 	if extra := a.robotNotificationClient(owner, meta.ThreadID); extra != "" {
 		a.publishEvent(protocol.Envelope{Type: protocol.TypeServerMessage, ClientID: extra, Message: raw})
@@ -838,7 +864,7 @@ func (a *Agent) handle(ctx context.Context, app *appserver.Client, send sendEnve
 			a.mu.Lock()
 			if current, exists := a.approvals[key]; exists {
 				if err == nil {
-					delete(a.approvals, key)
+					a.resolveApproval(key, current)
 				} else {
 					current.Sending = false
 					a.approvals[key] = current
@@ -1009,6 +1035,8 @@ func (a *Agent) handle(ctx context.Context, app *appserver.Client, send sendEnve
 		raw = mustJSON(result)
 	}
 	if len(raw) > 0 {
+		threadID, _ := params["threadId"].(string)
+		raw = a.timedHistory(method, threadID, raw)
 		raw = a.captureComputerUseImages(raw)
 	}
 	if delivery != nil {

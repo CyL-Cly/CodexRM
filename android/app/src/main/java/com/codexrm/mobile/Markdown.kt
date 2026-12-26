@@ -1,5 +1,11 @@
 package com.codexrm.mobile
 
+import android.app.Activity
+import android.app.Dialog
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.view.Gravity
+import android.widget.LinearLayout
 import android.content.Context
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -97,8 +103,16 @@ internal class Markdown(
                                 .setPrimaryClip(ClipData.newPlainText(language, code))
                         }
                     })
+                    visitor.builder().append("   ·   ")
+                    val fullscreen = visitor.length()
+                    visitor.builder().append("全屏阅读")
+                    visitor.setSpans(fullscreen, object : ClickableSpan() {
+                        override fun onClick(widget: android.view.View) {
+                            showLongCode(widget.context, language, code, node.info.orEmpty())
+                        }
+                    })
                     if (language.equals("mermaid", ignoreCase = true) && !streaming && code.isNotBlank()) {
-                        visitor.builder().append("   ?   ")
+                        visitor.builder().append("   ·   ")
                         val diagram = visitor.length()
                         visitor.builder().append("预览图表")
                         visitor.setSpans(diagram, object : ClickableSpan() {
@@ -215,8 +229,12 @@ internal class Markdown(
 
     private fun showLongCode(context: Context, language: String, code: String, info: String) {
         val chunks = code.lineSequence().chunked(80).map { it.joinToString("\n") }.toList()
-        val list = android.widget.ListView(context)
-        list.adapter = object : android.widget.BaseAdapter() {
+        val dialog = Dialog(context, android.R.style.Theme_Material_NoActionBar_Fullscreen)
+        val activity = context as? Activity
+        val original = activity?.requestedOrientation
+        var font = 14
+        val list = android.widget.ListView(context).apply { divider = null }
+        val rows = object : android.widget.BaseAdapter() {
             override fun getCount() = chunks.size
             override fun getItem(position: Int) = chunks[position]
             override fun getItemId(position: Int) = position.toLong()
@@ -227,14 +245,55 @@ internal class Markdown(
                     val spacing = Ui.dp(context, 14)
                     setPadding(spacing, Ui.dp(context, 4), spacing, Ui.dp(context, 4))
                 }
+                view.textSize = font.toFloat()
                 view.text = highlightCode(getItem(position), info)
                 return view
             }
         }
-        MiuixDialog.Builder(context).setTitle(language).setView(list)
-            .setNeutralButton("复制代码") { _, _ ->
-                context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(language, code))
-            }.setPositiveButton("关闭", null).show()
+        list.adapter = rows
+        val toolbar = Ui.column(context, false).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Ui.SURFACE)
+        }
+        fun action(label: String, description: String = label, click: () -> Unit) {
+            toolbar.addView(Ui.text(context, label, 15f).apply {
+                contentDescription = description
+                gravity = Gravity.CENTER
+                background = Ui.ripple(android.graphics.Color.TRANSPARENT, Ui.dp(context, 8).toFloat())
+                setOnClickListener { click() }
+            }, LinearLayout.LayoutParams(Ui.dp(context, 48), Ui.dp(context, 48)))
+        }
+        fun zoom(step: Int) {
+            font = (font + step).coerceIn(10, 32)
+            rows.notifyDataSetChanged()
+            list.announceForAccessibility("字号 $font")
+        }
+        action("关闭") { dialog.dismiss() }
+        toolbar.addView(Ui.text(context, language, 14f, Ui.MUTED).apply {
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        action("A−", "缩小字号") { zoom(-2) }
+        action("A+", "放大字号") { zoom(2) }
+        if (activity != null && original != null) {
+            action("旋转", "切换横屏或竖屏") {
+                val landscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                activity.requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+            dialog.setOnDismissListener { activity.requestedOrientation = original }
+        }
+        action("复制", "复制代码") {
+            context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(language, code))
+        }
+        dialog.setContentView(Ui.column(context).apply {
+            setBackgroundColor(Ui.BACKGROUND)
+            Ui.applyWindowInsets(this)
+            addView(toolbar, LinearLayout.LayoutParams(-1, -2))
+            addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+        })
+        dialog.show()
+        dialog.window?.setLayout(-1, -1)
     }
 
     private companion object {

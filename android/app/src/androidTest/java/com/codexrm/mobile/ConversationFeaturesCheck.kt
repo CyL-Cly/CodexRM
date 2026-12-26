@@ -67,7 +67,7 @@ internal object ConversationFeaturesCheck {
                     val list = field("messageList").get(activity) as ChatListView
                     val text = adapter.messageBody(adapter.getView(0, null, list))?.text as Spanned
                     check(text.contains("复制代码"))
-                    check(text.getSpans(0, text.length, ClickableSpan::class.java).size == 1)
+                    check(text.getSpans(0, text.length, ClickableSpan::class.java).size == 2)
                 }
                 val result = AtomicReference<JSONObject?>()
                 lateinit var client: CodexClient
@@ -112,7 +112,7 @@ internal object ConversationFeaturesCheck {
                 val view = requireNotNull(adapter.messageBody(holder))
                 val text = view.text as Spanned
                 check(text.contains("复制代码"))
-                text.getSpans(0, text.length, ClickableSpan::class.java).single().onClick(view)
+                text.getSpans(0, text.length, ClickableSpan::class.java).single { text.getSpanStart(it) <= text.indexOf("复制代码") }.onClick(view)
                 val copied = activity.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text
                 check(copied?.toString() == "printf hello") { "Code-block clipboard result did not match the source" }
                 list.setSelectionFromTop(0, 0)

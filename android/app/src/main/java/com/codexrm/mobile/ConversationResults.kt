@@ -47,5 +47,5 @@ internal class ConversationResults(
     }
 }
 
-internal data class ConversationJump(val thread: String, val item: String, val archived: Boolean)
+internal data class ConversationJump(val thread: String, val item: String, val archived: Boolean, val anchor: ChatListView.Anchor? = null)
 internal data class BranchDraft(val thread: String, val text: String, val files: List<JSONObject>, val needsAttachments: Boolean)

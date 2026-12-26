@@ -19,7 +19,7 @@ internal object ProtocolFormatter {
         )
     }
 
-    fun fromItem(item: JSONObject, stableId: String = ""): ChatMessage {
+    fun fromItem(item: JSONObject, stableId: String = "", toolLimit: Int = 65_536): ChatMessage {
         // Identity must survive re-parsing the same page; object identity does not.
         val id = item.string("id").ifEmpty { stableId.ifEmpty { "item-${item.toString().hashCode()}" } }
         val type = item.string("type")
@@ -35,34 +35,35 @@ internal object ProtocolFormatter {
                 files = ArtifactCard.fromItem(item), questions = AsyncQuestions.fromItem(item))
             "planMessage" -> ChatMessage(id, MessageKind.ASSISTANT, "Codex", item.string("text"))
             "imageView", "imageGeneration" -> ChatMessage(id, MessageKind.ASSISTANT, "Codex", item.string("text"), item.string("status"))
-            "reasoning" -> ChatMessage(id, MessageKind.TOOL, "思考过程", reasoningText(item).bounded())
+            "reasoning" -> ChatMessage(id, MessageKind.TOOL, "思考过程", reasoningText(item).bounded(toolLimit))
             "commandExecution" -> ChatMessage(
                 id, MessageKind.TOOL, "运行命令",
-                listOf(item.string("command"), item.string("aggregatedOutput").bounded())
+                listOf(item.string("command"), item.string("aggregatedOutput").bounded(toolLimit))
                     .filter { it.isNotEmpty() }.joinToString("\n\n"),
                 commandStatus(item),
             )
-            "fileChange" -> ChatMessage(id, MessageKind.TOOL, "文件变更", fileChanges(item.arrayAt("changes")), item.string("status"), files = ArtifactCard.fromItem(item))
-            "diff" -> ChatMessage(id, MessageKind.TOOL, "本轮变更", item.string("diff").bounded(), "Diff")
+            "fileChange" -> ChatMessage(id, MessageKind.TOOL, "文件变更", fileChanges(item.arrayAt("changes"), toolLimit), item.string("status"), files = ArtifactCard.fromItem(item))
+            "diff" -> ChatMessage(id, MessageKind.TOOL, "本轮变更", item.string("diff").bounded(toolLimit), "Diff")
             "plan" -> if (item.optJSONArray("plan") != null) ChatMessage(id, MessageKind.TOOL, "执行计划", planText(item))
                 else ChatMessage(id, MessageKind.ASSISTANT, "建议计划", item.string("text"))
             "mcpToolCall" -> {
                 val surface = computerUseSurface(item)
-                if (surface != null) ChatMessage(id, MessageKind.TOOL, computerUseTitle(item, surface), computerUseBody(item), item.string("status"))
+                if (surface != null) ChatMessage(id, MessageKind.TOOL, computerUseTitle(item, surface), computerUseBody(item, toolLimit), item.string("status"))
                 else ChatMessage(
                     id, MessageKind.TOOL, "${item.string("server").ifEmpty { "MCP" }} / ${item.string("tool").ifEmpty { "工具" }}",
-                    MessageImages.printable(item.opt("result") ?: item.opt("arguments") ?: JSONObject()).toPrettyString().bounded(), item.string("status"),
+                    MessageImages.printable(item.opt("result") ?: item.opt("arguments") ?: JSONObject()).toPrettyString().bounded(toolLimit), item.string("status"),
                 )
             }
             "dynamicToolCall" -> ChatMessage(id, MessageKind.TOOL, item.string("tool").ifEmpty { "工具" },
-                MessageImages.printable(item.opt("contentItems") ?: item.opt("arguments")).toPrettyString().bounded(), item.string("status"))
+                MessageImages.printable(item.opt("contentItems") ?: item.opt("arguments")).toPrettyString().bounded(toolLimit), item.string("status"))
             "webSearch" -> ChatMessage(
                 id, MessageKind.TOOL, "搜索 · ${item.string("query")}",
-                item.opt("action").toPrettyString().bounded(), item.string("status"),
+                item.opt("action").toPrettyString().bounded(toolLimit), item.string("status"),
             )
             "contextCompaction" -> ChatMessage(id, MessageKind.STATUS, "", "上下文已压缩")
-            else -> ChatMessage(id, MessageKind.TOOL, type.ifEmpty { "执行事件" }, item.toPrettyString().bounded())
+            else -> ChatMessage(id, MessageKind.TOOL, type.ifEmpty { "执行事件" }, item.toPrettyString().bounded(toolLimit))
         }.also {
+            it.phase = item.string("phase")
             it.images = images
             it.sentAt = messageEpochMillis(item.optLong("createdAt", item.optLong("startedAt")))
             it.userInput = userInput
@@ -71,6 +72,7 @@ internal object ProtocolFormatter {
 
     fun update(message: ChatMessage, item: JSONObject) {
         val formatted = fromItem(item)
+        message.phase = formatted.phase
         message.userInput = formatted.userInput
         message.change(formatted.title, formatted.body, formatted.status, formatted.images, formatted.files)
         if (message.questions != formatted.questions || message.questionReplies != formatted.questionReplies) {
@@ -227,16 +229,16 @@ internal object ProtocolFormatter {
         return listOf("操作电脑", label).filter(String::isNotEmpty).joinToString(" · ")
     }
 
-    private fun computerUseBody(item: JSONObject): String {
+    private fun computerUseBody(item: JSONObject, toolLimit: Int): String {
         val parts = ArrayList<String>()
         item.objectAt("arguments").string("code").takeIf(String::isNotEmpty)?.let(parts::add)
         val content = item.objectAt("result").arrayAt("content")
         val texts = (0 until content.length()).mapNotNull(content::optJSONObject)
             .filter { it.string("type") == "text" }.map { it.string("text") }.filter(String::isNotEmpty)
         if (texts.isNotEmpty()) parts += texts.joinToString("\n\n")
-        item.opt("error")?.takeIf { it != JSONObject.NULL }?.let { parts += it.toPrettyString().bounded(4_096) }
-        if (parts.isEmpty()) return MessageImages.printable(item.opt("result") ?: item.opt("arguments") ?: JSONObject()).toPrettyString().bounded()
-        return parts.joinToString("\n\n").bounded()
+        item.opt("error")?.takeIf { it != JSONObject.NULL }?.let { parts += it.toPrettyString().bounded(if (toolLimit == Int.MAX_VALUE) toolLimit else 4_096) }
+        if (parts.isEmpty()) return MessageImages.printable(item.opt("result") ?: item.opt("arguments") ?: JSONObject()).toPrettyString().bounded(toolLimit)
+        return parts.joinToString("\n\n").bounded(toolLimit)
     }
 
     private fun reasoningText(item: JSONObject): String {
@@ -261,11 +263,11 @@ internal object ProtocolFormatter {
         else -> "执行中"
     }
 
-    private fun fileChanges(changes: JSONArray): String {
+    private fun fileChanges(changes: JSONArray, toolLimit: Int): String {
         val parts = ArrayList<String>(changes.length())
         for (index in 0 until changes.length()) {
             val change = changes.optJSONObject(index) ?: continue
-            parts += "${change.string("path")}\n${change.string("diff")}".trimEnd().bounded()
+            parts += "${change.string("path")}\n${change.string("diff")}".trimEnd().bounded(toolLimit)
         }
         return parts.joinToString("\n\n")
     }

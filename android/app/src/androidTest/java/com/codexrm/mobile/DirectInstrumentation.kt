@@ -38,6 +38,11 @@ class DirectInstrumentation : Instrumentation() {
                 finish(Activity.RESULT_OK, result)
                 return
             }
+            if (args.getString("conversationReading") == "true") {
+                result.putString("stream", "\n" + ConversationReadingCheck.run(this) + "\n")
+                finish(Activity.RESULT_OK, result)
+                return
+            }
             if (args.getString("chatAppearance") == "true") {
                 result.putString("stream", "\n" + ChatAppearanceStateCheck.run(this) + "\n")
                 finish(Activity.RESULT_OK, result)

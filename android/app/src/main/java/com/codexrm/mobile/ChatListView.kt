@@ -17,6 +17,9 @@ internal class ChatListView(context: Context) : ListView(context) {
     private var lastDrawnAnchor: Anchor? = null
     private var pendingPosition: ReadingPosition? = null
 
+    // Unlike the live follow-end sentinel, a bookmark must stay put as new rows arrive.
+    fun bookmark(): Anchor? = pendingPosition?.anchor ?: (adapter as? MessageAdapter)?.let(::capture)
+
     fun readingPosition(): ReadingPosition? {
         pendingPosition?.let { return it }
         val messages = adapter as? MessageAdapter ?: return null

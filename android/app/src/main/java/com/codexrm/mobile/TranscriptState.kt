@@ -20,7 +20,7 @@ internal object TurnRenderer {
         "Codex 错误",
         error?.string("message").orEmpty().ifEmpty { "Codex 发生错误" },
     ).apply { this.turnId = turnId }
-    fun messages(turn: JSONObject, readOnly: Boolean): List<ChatMessage> {
+    fun messages(turn: JSONObject, readOnly: Boolean, fullText: Boolean = false): List<ChatMessage> {
         val result = ArrayList<ChatMessage>()
         val items = turn.arrayAt("items")
         val turnId = turn.string("id")
@@ -30,7 +30,7 @@ internal object TurnRenderer {
             // server resends it in a freshly parsed JSONObject.
             val stableId = "$turnId:item:$index"
             if (item.string("id").isEmpty()) item.put("id", stableId)
-            result += ProtocolFormatter.fromItem(item, stableId).apply {
+            result += ProtocolFormatter.fromItem(item, stableId, if (fullText) Int.MAX_VALUE else 65_536).apply {
                 if (sentAt == 0L) sentAt = messageEpochMillis(turn.optLong(
                     if (kind == MessageKind.USER) "startedAt" else "completedAt",
                 ))
