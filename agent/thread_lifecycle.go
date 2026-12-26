@@ -22,14 +22,8 @@ func (a *Agent) callThread(ctx context.Context, app *appserver.Client, owner, me
 	if params == nil {
 		params = map[string]any{}
 	}
-	workspaceRules := params["codexrmWorkspaceReplyButtons"] == true
+	// Discard the retired Android flag from older clients before forwarding.
 	delete(params, "codexrmWorkspaceReplyButtons")
-	if workspaceRules && a.cfg.AppServerURL == "" {
-		if err := a.prepareWorkspaceReplyButtons(ctx, app, method, params); err != nil {
-			// Read-only or otherwise unwritable folders must still be usable for chat.
-			log.Printf("prepare workspace reply buttons: %v", err)
-		}
-	}
 	if method == "thread/turns/list" {
 		page, err := threadHistoryPage(ctx, app, params)
 		if err != nil {

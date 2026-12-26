@@ -52,7 +52,7 @@ internal data class QueuedComposerDraft(val text: String, val files: List<JSONOb
 
     companion object {
         fun fromInput(wireInput: JSONArray): QueuedComposerDraft? {
-            val input = ReplyButtons.withoutRequest(wireInput)
+            val input = LegacyReplyMarkup.withoutRequest(wireInput)
             val text = mutableListOf<String>()
             val files = mutableListOf<JSONObject>()
             val images = mutableListOf<String>()

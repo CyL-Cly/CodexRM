@@ -386,6 +386,9 @@ func (a *Agent) RemoveDevice(ctx context.Context, clientID string) error {
 }
 
 func (a *Agent) Run(ctx context.Context) error {
+	if err := a.migrateReplyPrompts(); err != nil {
+		log.Printf("clean up legacy reply prompts: %v", err)
+	}
 	a.setConnection(Connecting, nil, time.Time{})
 	for {
 		e := a.ensureEnrolled(ctx)

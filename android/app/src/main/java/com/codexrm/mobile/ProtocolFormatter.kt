@@ -24,7 +24,7 @@ internal object ProtocolFormatter {
         val id = item.string("id").ifEmpty { stableId.ifEmpty { "item-${item.toString().hashCode()}" } }
         val type = item.string("type")
         val images = MessageImages.fromItem(item)
-        val userInput = if (type == "userMessage") item.optJSONArray("content")?.let(ReplyButtons::withoutRequest) else null
+        val userInput = if (type == "userMessage") item.optJSONArray("content")?.let(LegacyReplyMarkup::withoutRequest) else null
         return when (type) {
             "userMessage" -> {
                 val content = userInput ?: JSONArray()
@@ -66,21 +66,12 @@ internal object ProtocolFormatter {
             it.images = images
             it.sentAt = messageEpochMillis(item.optLong("createdAt", item.optLong("startedAt")))
             it.userInput = userInput
-            if (type == "agentMessage") it.replyPhase = when (item.string("phase")) {
-                "final_answer" -> ReplyPhase.FINAL
-                "" -> ReplyPhase.LEGACY
-                else -> ReplyPhase.NON_FINAL
-            }
         }
     }
 
     fun update(message: ChatMessage, item: JSONObject) {
         val formatted = fromItem(item)
         message.userInput = formatted.userInput
-        // Sparse snapshots can omit phase even when an item notification supplied it.
-        if (formatted.replyPhase != ReplyPhase.LEGACY || message.replyPhase == ReplyPhase.NOT_ANSWER) {
-            message.replyPhase = formatted.replyPhase
-        }
         message.change(formatted.title, formatted.body, formatted.status, formatted.images, formatted.files)
         if (message.questions != formatted.questions || message.questionReplies != formatted.questionReplies) {
             message.questions = formatted.questions
@@ -90,7 +81,7 @@ internal object ProtocolFormatter {
     }
 
     fun userText(item: JSONObject): String {
-        val content = ReplyButtons.withoutRequest(item.arrayAt("content"))
+        val content = LegacyReplyMarkup.withoutRequest(item.arrayAt("content"))
         return userText(content, AsyncQuestions.repliesIn(content))
     }
 

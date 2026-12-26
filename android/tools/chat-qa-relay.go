@@ -39,8 +39,6 @@ type request struct {
 		TurnID            string   `json:"turnId"`
 		Input             []object `json:"input"`
 		CollaborationMode object   `json:"collaborationMode"`
-		Path              string   `json:"path"`
-		Enabled           bool     `json:"enabled"`
 	} `json:"params"`
 }
 type approval struct {
@@ -51,20 +49,19 @@ type approval struct {
 }
 type fixture struct {
 	sync.Mutex
-	online               bool
-	receiptID            string
-	acknowledged         bool
-	checks               int
-	peers                map[*peer]bool
-	turns                map[string][]object
-	waiting              []approval
-	sent                 []string
-	sends                []object
-	desktopWriter        bool
-	desktopCloseCalls    int
-	replyButtonsDisabled bool
-	deleteUnsupported    bool
-	deleteCalls          int
+	online            bool
+	receiptID         string
+	acknowledged      bool
+	checks            int
+	peers             map[*peer]bool
+	turns             map[string][]object
+	waiting           []approval
+	sent              []string
+	sends             []object
+	desktopWriter     bool
+	desktopCloseCalls int
+	deleteUnsupported bool
+	deleteCalls       int
 }
 
 func (f *fixture) thread(thread string) object {
@@ -118,14 +115,13 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 		f.online, f.waiting, f.sent = false, nil, []string{}
 		f.sends = []object{}
 		f.desktopWriter, f.desktopCloseCalls = false, 0
-		f.replyButtonsDisabled = false
 		f.deleteUnsupported, f.deleteCalls = false, 0
 		f.turns = map[string][]object{id: {{"id": "cached-turn", "status": "completed", "startedAt": 1796406600, "completedAt": 1796406600,
 			"items": []object{
 				{"id": "cached-user", "type": "userMessage", "content": []object{{"type": "text", "text": "请给出下一步选项。"}}},
 				{"id": "progress", "type": "agentMessage", "phase": "commentary", "text": "进度而不是最终回复。\n\n" +
 					"```codexrm-actions\n[[{\"label\":\"错误的进度按钮\",\"prompt\":\"Should not be a button\"}]]\n```"},
-				{"id": "cached-reply", "type": "agentMessage", "phase": "final_answer", "text": "离线也能读到这条回复。\n\n可点击下面的建议继续。\n\n" +
+				{"id": "cached-reply", "type": "agentMessage", "phase": "final_answer", "text": "离线也能读到这条回复。\n\n" +
 					"```codexrm-actions\n[[{\"label\":\"列出改动\",\"prompt\":\"请列出改动。\"},{\"label\":\"查看文档\",\"url\":\"https://example.org/docs\"}]]\n```"},
 			}}}, otherID: {}}
 	case "/qa/delete-unsupported", "/qa/delete-supported":
@@ -256,13 +252,7 @@ func (f *fixture) rpc(p *peer, req request) {
 	case "codexrm/thread/snapshot":
 		r["thread"] = f.thread(req.Params.ThreadID)
 	case "codexrm/workspace/list":
-		r["workspaceReplyButtons"] = true
-		r["workspaces"] = []object{{"name": "QA", "path": cwd, "replyButtonsDisabled": f.replyButtonsDisabled}, {"name": "Other", "path": "/qa-other"}}
-	case "codexrm/workspace/replyButtons":
-		if req.Params.Path == cwd {
-			f.replyButtonsDisabled = !req.Params.Enabled
-			r = object{"name": "QA", "path": cwd, "replyButtonsDisabled": f.replyButtonsDisabled}
-		}
+		r["workspaces"] = []object{{"name": "QA", "path": cwd}, {"name": "Other", "path": "/qa-other"}}
 	case "model/list":
 		r["data"] = []object{{"id": "qa-model", "model": "qa-model", "isDefault": true, "defaultReasoningEffort": "medium"}}
 	case "thread/list":

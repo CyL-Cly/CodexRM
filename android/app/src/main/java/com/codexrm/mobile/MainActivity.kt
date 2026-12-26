@@ -183,13 +183,6 @@ internal class MainActivity : ComponentActivity() {
     private lateinit var diffButton: TextView
     private val conversationCache by lazy { ConversationCache(this) }
     private val conversationPrefs by lazy { getSharedPreferences("conversation_ui", MODE_PRIVATE) }
-    private var workspaceReplyButtonsSupported = false
-    private var workspaceReplyButtonsChange = 0L
-    private var workspaceReplyButtonsUpdating = false
-    private fun replyButtonsWorkspace(): Workspace? = currentCwd.takeIf(String::isNotBlank)?.let { cwd ->
-        workspaces.firstOrNull { pathKey(it.path) == pathKey(cwd) }
-    }
-    private val replyButtonsEnabled: Boolean get() = replyButtonsWorkspace()?.replyButtonsDisabled == false
     private var cachedAt = 0L
     private var latestDiff = ""
     private var diffTurn = ""
@@ -779,9 +772,8 @@ internal class MainActivity : ComponentActivity() {
             workspaceFiles.size(RemoteFile(currentCwd, currentThreadId, file.path), done)
         }, ::openMessageFile, { file ->
             workspaceFiles.isDownloaded(RemoteFile(currentCwd, currentThreadId, file.path))
-        }, ::showAsyncQuestions, ::asyncQuestionStatus, { message -> replySpeech.toggle(message.id, message.presentation().text) },
-            ::loadVisualization, ::acceptReplyButton, ::showPendingSend)
-        adapter.showReplyButtons = replyButtonsEnabled
+        }, ::showAsyncQuestions, ::asyncQuestionStatus, { message -> replySpeech.toggle(message.id, message.displayText) },
+            ::loadVisualization, ::showPendingSend)
         updateDirectFiles()
         mainRoot = SidebarSwipeLayout(
             this,
@@ -1219,13 +1211,6 @@ internal class MainActivity : ComponentActivity() {
             },
             ChatCommand("info", "连接状态", "查看设备与连接详情") { showConnectionDetails() },
         )
-        replyButtonsWorkspace()?.let { workspace ->
-            if (workspaceReplyButtonsSupported) {
-                commands += ChatCommand("menu", "回复按钮", "仅作用于当前工作区", checked = !workspace.replyButtonsDisabled) {
-                    setWorkspaceReplyButtons(workspace)
-                }
-            }
-        }
         commands += ChatCommand("settings", "应用设置", "主题、模型和其他设置") { showAppSettings() }
         val pending = outbox.values().filter { it.stage != PendingSendStage.WAITING }
         if (pending.isNotEmpty()) commands.add(sendActions + 1, ChatCommand("info", "待发消息", "查看或取消 ${pending.size} 条待处理消息") {
@@ -1239,31 +1224,6 @@ internal class MainActivity : ComponentActivity() {
                 })
         })
         ChatCommandPopup.show(anchor, commands)
-    }
-
-    private fun setWorkspaceReplyButtons(workspace: Workspace) {
-        if (!online || !loaded) { toast("连接工作区所在设备后再切换"); return }
-        val currentGeneration = generation
-        if (workspaceReplyButtonsUpdating) { toast("正在更新工作区规则"); return }
-        workspaceReplyButtonsUpdating = true
-        val change = ++workspaceReplyButtonsChange
-        rpc(ReplyButtons.WORKSPACE_METHOD, JSONObject().put("path", workspace.path)
-            .put("enabled", workspace.replyButtonsDisabled)) { result, error ->
-            if (change != workspaceReplyButtonsChange) return@rpc
-            workspaceReplyButtonsUpdating = false
-            if (!active(currentGeneration)) return@rpc
-            val updated = result?.let(Workspace::fromJson)
-            if (updated == null || pathKey(updated.path) != pathKey(workspace.path)) {
-                toast(error?.message ?: "无法更新工作区的回复按钮规则")
-                return@rpc
-            }
-            // Invalidate workspace lists fetched before this acknowledgement.
-            workspaceReplyButtonsChange++
-            workspaces = workspaces.map { if (pathKey(it.path) == pathKey(updated.path)) updated else it }
-            saveConversationIndex()
-            updateControls()
-            toast(if (updated.replyButtonsDisabled) "已关闭此工作区的回复按钮" else "已开启此工作区的回复按钮")
-        }
     }
 
     private fun composerMode(): ComposerMode? = store.composerMode(composerBinding, pathKey(composerBinding.cwd))
@@ -1298,16 +1258,6 @@ internal class MainActivity : ComponentActivity() {
             .setMessage(prompt.take(1500))
             .setPositiveButton("追加到草稿") { _, _ -> fill("$before\n\n$prompt") }
             .setNegativeButton("取消", null))
-    }
-
-    private fun acceptReplyButton(button: ReplyButton) {
-        if (!replyButtonsEnabled) return
-        if (button.prompt.isNotEmpty()) { insertSuggestedPrompt(button.prompt); return }
-        styledDialog(MiuixDialog.Builder(this).setTitle("打开外部链接？").setMessage(button.url)
-            .setPositiveButton("在浏览器打开") { _, _ ->
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(button.url)).addCategory(Intent.CATEGORY_BROWSABLE)
-                if (runCatching { startActivity(intent) }.isFailure) toast("无法打开链接")
-            }.setNegativeButton("取消", null))
     }
 
     private fun sidebarPill(radiusDp: Int = ChatHeaderSurface.PILL_DP / 2, selected: Boolean = false) =
@@ -1715,11 +1665,9 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun loadWorkspaces(currentGeneration: Int, complete: () -> Unit = {}) {
-        val change = workspaceReplyButtonsChange
         rpc("codexrm/workspace/list") { result, _ ->
             if (!active(currentGeneration)) return@rpc
-            if (result != null && change == workspaceReplyButtonsChange) {
-                workspaceReplyButtonsSupported = result.optBoolean("workspaceReplyButtons")
+            if (result != null) {
                 val array = result.arrayAt("workspaces")
                 workspaces = (0 until array.length()).mapNotNull { array.optJSONObject(it)?.let(Workspace::fromJson) }
                 if (loaded) saveConversationIndex()
@@ -2127,10 +2075,8 @@ internal class MainActivity : ComponentActivity() {
     private fun resetConversation() {
         generation++; openGeneration++; invalidateSnapshots()
         currentThread = null; currentThreadId = ""; openingThreadId = ""
-        currentCwd = store.selectedWorkspace(currentAgent()); info = JSONObject(); workspaceReplyButtonsSupported = false
+        currentCwd = store.selectedWorkspace(currentAgent()); info = JSONObject()
         infoImagesReady = false
-        workspaceReplyButtonsUpdating = false
-        workspaceReplyButtonsChange++
         modelCatalog = ModelCatalog(); selectedModelOption = null
         explicitModelChoice = null
         modelCatalogLoaded = false
@@ -2358,13 +2304,11 @@ internal class MainActivity : ComponentActivity() {
         userMessages.observeTurn(turn.string("id"))
         if (!readOnly && turn.string("status") == "inProgress") { running = true; activeTurnId = turn.string("id"); startedAt = System.currentTimeMillis() }
         val turnItems = turn.arrayAt("items")
-        val lastAnswer = TurnRenderer.lastAssistantIndex(turn)
         for (itemIndex in 0 until turnItems.length()) turnItems.optJSONObject(itemIndex)?.let {
             if (it.string("type") == "diff") latestDiff = it.string("diff")
             it.put("codexrmTurnTime", turn.optLong(if (it.string("type") == "userMessage") "startedAt" else "completedAt"))
             upsertItem(turn.string("id"), it, immediate = true,
                 streaming = it.string("type") == "agentMessage" && turn.string("status") == "inProgress")
-            if (itemIndex == lastAnswer) adapter.message(it.string("id"))?.legacyFinalReply = true
         }
         TurnRenderer.terminalMessages(turn, readOnly).forEach(adapter::add)
     }
@@ -3161,7 +3105,7 @@ internal class MainActivity : ComponentActivity() {
             val choice = modelCatalog.selectedOption(modelCatalog.options(provider), provider, model)
             val submission = markSending(value) ?: run { finish(defer = outbox.get(value.id) == value); return }
             backgroundSent = true
-            val params = workspaceInstructionParams("thread/start", threadStartParams(path, choice))
+            val params = threadStartParams(path, choice)
             transport.request("thread/start", deliveryParams(submission, params)) { result, error ->
                 if (!active()) return@request
                 val thread = result?.optJSONObject("thread")
@@ -3185,7 +3129,7 @@ internal class MainActivity : ComponentActivity() {
         fun resume() {
             if (!active()) return
             if (outbox.get(value.id) != value || !canTryOtherTarget(value) || id == currentThreadId || id == openingThreadId) { finish(); return }
-            transport.request("thread/resume", workspaceInstructionParams("thread/resume", JSONObject().put("threadId", id).put("excludeTurns", true)), timeoutMs = 20_000) { result, error ->
+            transport.request("thread/resume", JSONObject().put("threadId", id).put("excludeTurns", true), timeoutMs = 20_000) { result, error ->
                 if (!active()) return@request
                 if (outbox.get(value.id) != value) { finish(); return@request }
                 val thread = result?.optJSONObject("thread")
@@ -3370,7 +3314,7 @@ internal class MainActivity : ComponentActivity() {
                 val item = turnItems.optJSONObject(index) ?: continue
                 upsertItem(started.id, item, immediate = true)
             }
-            if (started.status != "inProgress") finalizeReplyButtons(started)
+            if (started.status != "inProgress") finishReplyRendering(started)
             pending.mode?.let { currentThread?.put("codexrmCollaborationMode", it.wire) }
             cacheTurn(turn, text)
             if (creating) rpc("thread/name/set", JSONObject().put("threadId", threadId).put("name", text.ifEmpty { files.firstOrNull()?.string("name").orEmpty() }.lineSequence().first().take(40))) { _, _ -> }
@@ -3575,7 +3519,7 @@ internal class MainActivity : ComponentActivity() {
                 val turnItems = turn.arrayAt("items"); for (index in 0 until turnItems.length()) turnItems.optJSONObject(index)?.let { upsertItem(turn.string("id"), it) }
                 // Some terminal events omit items that have already been streamed.
                 flushDeltas()
-                finalizeReplyButtons(finished)
+                finishReplyRendering(finished)
                 val retryId = TurnRenderer.retryErrorId(finished.id)
                 val error = turn.optJSONObject("error")
                 if (error != null) {
@@ -3677,7 +3621,6 @@ internal class MainActivity : ComponentActivity() {
         if (message.sentAt == 0L) {
             message.sentAt = if (immediate) messageEpochMillis(item.optLong("codexrmTurnTime")) else System.currentTimeMillis()
         }
-        if (message.kind == MessageKind.ASSISTANT) message.replyStreaming = streaming
         val previous = message.rendered
         if (existing != null) ProtocolFormatter.update(message, item)
         if (item.string("type") == "reasoning") {
@@ -3705,11 +3648,9 @@ internal class MainActivity : ComponentActivity() {
         return merged
     }
 
-    private fun finalizeReplyButtons(turn: TurnProgress) {
+    private fun finishReplyRendering(turn: TurnProgress) {
         val replies = adapter.snapshot().filter { it.turnId == turn.id && it.kind == MessageKind.ASSISTANT }
-        val final = replies.lastOrNull { it.replyPhase != ReplyPhase.NOT_ANSWER }
         replies.forEach { reply ->
-            reply.legacyFinalReply = reply === final && turn.status == "completed"
             adapter.prepareReply(reply, streaming = false)
         }
     }
@@ -3760,7 +3701,7 @@ internal class MainActivity : ComponentActivity() {
             val text = buffer.text.toString()
             val existing = adapter.message(id)
             val message = existing ?: when (buffer.type) {
-                "agentMessage" -> ChatMessage(id, MessageKind.ASSISTANT, "Codex", text).apply { replyPhase = ReplyPhase.LEGACY }
+                "agentMessage" -> ChatMessage(id, MessageKind.ASSISTANT, "Codex", text)
                 "plan" -> ChatMessage(id, MessageKind.ASSISTANT, "建议计划", text)
                 "reasoning" -> ChatMessage(id, MessageKind.TOOL, "思考过程", text)
                 else -> ChatMessage(id, MessageKind.TOOL, "运行命令", text, "执行中")
@@ -3985,7 +3926,7 @@ internal class MainActivity : ComponentActivity() {
         val entries = messageQueues[currentThreadId]?.arrayAt("entries") ?: return null
         for (index in 0 until entries.length()) {
             val input = entries.optJSONObject(index)?.arrayAt("input") ?: continue
-            if (AsyncQuestions.repliesIn(ReplyButtons.withoutRequest(input)).any { it.id in ids }) return "回答已排队"
+            if (AsyncQuestions.repliesIn(LegacyReplyMarkup.withoutRequest(input)).any { it.id in ids }) return "回答已排队"
         }
         return null
     }
@@ -5676,7 +5617,6 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun updateControls() {
-        if (::adapter.isInitialized) adapter.showReplyButtons = replyButtonsEnabled
         if (!mainBuilt) return
         renderBootstrapState(); renderOutbox(); updateModelButton()
         updateConnectionIndicator()
@@ -6451,7 +6391,7 @@ internal class MainActivity : ComponentActivity() {
             selected = -1
             val term = query.text.toString().trim()
             if (term.isEmpty()) return
-            val hits = adapter.snapshot().filter { it.body.contains(term, ignoreCase = true) }.take(100)
+            val hits = adapter.snapshot().filter { it.displayText.contains(term, ignoreCase = true) }.take(100)
             fun cycle(by: Int) {
                 if (hits.isEmpty()) return
                 if (selected >= 0) results.getChildAt(selected).setBackgroundColor(Color.TRANSPARENT)
@@ -6475,9 +6415,10 @@ internal class MainActivity : ComponentActivity() {
                 results.addView(older, matchWidth(top = 8))
             }
             for ((index, hit) in hits.withIndex()) {
-                val offset = hit.body.indexOf(term, ignoreCase = true)
+                val body = hit.displayText
+                val offset = body.indexOf(term, ignoreCase = true)
                 val start = (offset - 36).coerceAtLeast(0)
-                val excerpt = hit.body.substring(start, (offset + term.length + 84).coerceAtMost(hit.body.length))
+                val excerpt = body.substring(start, (offset + term.length + 84).coerceAtMost(body.length))
                 val highlighted = android.text.SpannableString(excerpt)
                 highlighted.setSpan(android.text.style.BackgroundColorSpan(0x5575b7ff), offset - start,
                     offset - start + term.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -6734,15 +6675,8 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun showMessageActions(message: ChatMessage) {
-        if (message.kind == MessageKind.ASSISTANT && replyButtonsEnabled && message.presentation().rows.isNotEmpty()) {
-            val text = message.presentation().text
-            styledDialog(MiuixDialog.Builder(this).setItems(arrayOf("复制回复", "朗读回复")) { _, index ->
-                if (index == 0) copyMessage(text) else replySpeech.toggle(message.id, text)
-            })
-            return
-        }
         if (message.kind != MessageKind.USER || message.turnId.isEmpty() || !online || running || loading || sending || archivedThreadId.isNotEmpty()) {
-            copyMessage(message.presentation().text)
+            copyMessage(message.displayText)
             return
         }
         val actions = linkedMapOf<String, () -> Unit>(
@@ -6910,19 +6844,10 @@ internal class MainActivity : ComponentActivity() {
             .setItems(actions.keys.toTypedArray()) { _, which -> actions.values.elementAt(which).invoke() })
     }
 
-    private fun workspaceInstructionParams(method: String, params: JSONObject): JSONObject {
-        if (workspaceReplyButtonsSupported && method in workspaceInstructionMethods) {
-            params.put(ReplyButtons.WORKSPACE_PARAM, true)
-        }
-        return params
-    }
-
-    private val workspaceInstructionMethods = setOf("thread/start", "thread/resume", "thread/fork")
-
     private fun rpc(method: String, params: JSONObject = JSONObject(), callback: RpcCallback) {
         val current = client
         if (current == null) callback.onComplete(null, IOException("设备未连接"))
-        else current.request(method, workspaceInstructionParams(method, params), callback = callback)
+        else current.request(method, params, callback = callback)
     }
     private fun active(value: Int): Boolean = value == generation && online && mainVisible
     private fun openActive(id: String, value: Int): Boolean = value == openGeneration && id == openingThreadId && online

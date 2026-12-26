@@ -271,36 +271,6 @@ internal object TelegramChatCheck {
                 check(!hasSpinner()) { "Sidebar still shows a spinner after interruption" }
                 return "sidebar-start-receipt=pass sidebar-completion=pass"
             }
-            if (args.getString("workspaceReplyButtons") == "true") {
-                control("online")
-                await("workspace capabilities ready") { ui {
-                    field("loaded") == true && field("workspaceReplyButtonsSupported") == true && field("currentThreadId") == id
-                } }
-                ui { composer().setText("Keep this draft") }
-                click("菜单")
-                check(node("回复按钮")?.let { it.isCheckable && it.isChecked } == true)
-                click("回复按钮")
-                await("workspace disabled") { ui { !adapter().showReplyButtons } }
-                check(ui { composer().text.toString() == "Keep this draft" })
-                check(texts().isEmpty())
-                click("菜单")
-                check(node("回复按钮")?.isChecked == false)
-                check(test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK))
-                await("menu dismissed") { node("回复按钮") == null }
-                fun select(path: String) = ui {
-                    activity.javaClass.getDeclaredMethod("selectWorkspace", String::class.java, Boolean::class.javaPrimitiveType)
-                        .apply { isAccessible = true }.invoke(activity, path, false)
-                }
-                select("/qa-other")
-                await("other workspace defaults on") { ui { field("currentCwd") == "/qa-other" && adapter().showReplyButtons } }
-                open(id)
-                await("same workspace still disabled") { ui { field("currentThreadId") == id && !adapter().showReplyButtons } }
-                ui { activity.finish() }
-                activity = launch()
-                await("opt-out restored after reopening") { ui { field("loaded") == true && field("currentThreadId") == id && !adapter().showReplyButtons } }
-                check(texts().isEmpty())
-                return "workspace-reply-switch=pass draft-unchanged=pass workspace-isolation=pass persisted-opt-out=pass"
-            }
             if (args.getString("desktopClose") == "true") {
                 control("desktop-writer")
                 control("online")
@@ -336,20 +306,16 @@ internal object TelegramChatCheck {
                 return "desktop-close=pass read-only-no-op-refresh=pass writer-conflict-refresh=pass draft-not-resent=pass"
             }
             await("offline cached chat") { node("离线也能读到这条回复") != null }
-            check(ui { messages().single { it.id == "progress" }.presentation().let { it.rows.isEmpty() && !it.text.contains("codexrm-actions") } })
+            check(ui { messages().none { it.displayText.contains("codexrm-actions") } })
+            check(node("列出改动") == null && node("查看文档") == null)
             check(ui { !visible("modeButton") && visible("sendButton") && !visible("stopButton") })
             capture("telegram-offline")
             click("菜单")
             await("command popup") { node("代码审查") != null && node("连接状态") != null }
+            check(node("回复按钮") == null)
             capture("telegram-menu")
             click("代码审查")
             await("code review draft") { ui { composer().text.toString().startsWith("请审查") } }
-            ui { composer().setText("") }
-            SystemClock.sleep(400)
-            hideIme()
-            click("列出改动")
-            await("inline action draft") { ui { composer().text.toString() == "请列出改动。" } }
-            check(texts().isEmpty())
             ui { composer().setText("") }
             SystemClock.sleep(400)
             hideIme()
@@ -365,7 +331,6 @@ internal object TelegramChatCheck {
             await("offline composer restored without sent draft") {
                 ui { composer().isEnabled && composer().text.isEmpty() } && node("second-in-order") != null
             }
-            check(ui { adapter().showReplyButtons })
             SystemClock.sleep(1800) // Let the earlier cancellation toast clear from the evidence capture.
             capture("telegram-waiting")
             check(texts().isEmpty())
@@ -490,7 +455,7 @@ internal object TelegramChatCheck {
             check(texts() == listOf("survive-restart", "second-in-order", "Plan from A without opening it", "Default from A after the plan", "uncertain-no-auto-retry"))
             check(ui { messages().none { it.body == "uncertain-no-auto-retry" && it.delivery == Delivery.RECEIVED } })
             check(submission("second-in-order").getJSONArray("input").length() == 1)
-            return "offline-cache=pass streamed-cache=pass delivered-cache=pass command-menu=pass reply-button-draft=pass cancel=pass restart=pass FIFO=pass acknowledgement=pass single-bubble=pass send-stop-slot=pass running-menu=pass inactive-plan-hidden=pass uncertain-not-resent=pass offscreen=pass background-streamed-cache=pass waiting-guard=pass superseded-navigation=pass native-plan=pass default-switch=pass final-buttons=pass"
+            return "offline-cache=pass streamed-cache=pass delivered-cache=pass command-menu=pass legacy-markup-hidden=pass cancel=pass restart=pass FIFO=pass acknowledgement=pass single-bubble=pass send-stop-slot=pass running-menu=pass inactive-plan-hidden=pass uncertain-not-resent=pass offscreen=pass background-streamed-cache=pass waiting-guard=pass superseded-navigation=pass native-plan=pass default-switch=pass"
         } catch (failure: Throwable) {
             runCatching { capture("telegram-failure") }
             throw failure

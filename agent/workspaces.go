@@ -14,9 +14,8 @@ import (
 )
 
 type workspace struct {
-	Name                 string `json:"name"`
-	Path                 string `json:"path"`
-	ReplyButtonsDisabled bool   `json:"replyButtonsDisabled,omitempty"`
+	Name string `json:"name"`
+	Path string `json:"path"`
 }
 
 type directoryListing struct {
@@ -72,8 +71,7 @@ func (a *Agent) workspaceRPC(method string, params map[string]any) (any, error) 
 		hidden, _ := params["showHidden"].(bool)
 		return listDirectories(path, hidden)
 	}
-	const replyButtonsMethod = "codexrm/workspace/replyButtons"
-	if method != "codexrm/workspace/list" && method != "codexrm/workspace/add" && method != "codexrm/workspace/remove" && method != replyButtonsMethod {
+	if method != "codexrm/workspace/list" && method != "codexrm/workspace/add" && method != "codexrm/workspace/remove" {
 		return nil, &appserver.RPCError{Code: -32601, Message: "Unknown CodexRM method"}
 	}
 	a.mu.Lock()
@@ -87,30 +85,6 @@ func (a *Agent) workspaceRPC(method string, params map[string]any) (any, error) 
 		return nil, err
 	} else if err = json.Unmarshal(data, &workspaces); err != nil {
 		return nil, fmt.Errorf("读取工作区列表失败: %w", err)
-	}
-	if method == replyButtonsMethod {
-		if a.cfg.AppServerURL != "" {
-			return nil, errors.New("当前的 Codex 服务不在本机，无法同步工作区规则")
-		}
-		enabled, ok := params["enabled"].(bool)
-		if !ok || path == "" {
-			return nil, &appserver.RPCError{Code: -32602, Message: "请指定工作区路径和开关状态"}
-		}
-		for i := range workspaces {
-			w := &workspaces[i]
-			if !samePath(w.Path, path) {
-				continue
-			}
-			if err = syncReplyButtonInstructions(w.Path, enabled); err != nil {
-				return nil, err
-			}
-			w.ReplyButtonsDisabled = !enabled
-			if err = saveWorkspaceList(file, workspaces); err != nil {
-				return nil, err
-			}
-			return w, nil
-		}
-		return nil, errors.New("请先将该目录添加为工作区")
 	}
 	if method == "codexrm/workspace/add" {
 		path, err = directoryPath(path)
@@ -146,7 +120,7 @@ func (a *Agent) workspaceRPC(method string, params map[string]any) (any, error) 
 			return nil, err
 		}
 	}
-	return map[string]any{"workspaces": workspaces, "workspaceReplyButtons": a.cfg.AppServerURL == ""}, nil
+	return map[string]any{"workspaces": workspaces}, nil
 }
 
 func saveWorkspaceList(file string, workspaces []workspace) error {

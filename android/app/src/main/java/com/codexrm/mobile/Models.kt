@@ -84,13 +84,12 @@ internal data class ThreadSummary(
     val lastActivityAt: Long get() = if (updatedAt != 0L) updatedAt else createdAt
 }
 
-internal data class Workspace(val name: String, val path: String, val replyButtonsDisabled: Boolean = false) {
+internal data class Workspace(val name: String, val path: String) {
     fun toJson(): JSONObject = JSONObject().put("name", name).put("path", path)
-        .put("replyButtonsDisabled", replyButtonsDisabled)
 
     companion object {
         fun fromJson(value: JSONObject): Workspace? = value.string("path").takeIf(String::isNotBlank)?.let {
-            Workspace(value.string("name"), it, value.optBoolean("replyButtonsDisabled"))
+            Workspace(value.string("name"), it)
         }
     }
 }
@@ -114,8 +113,6 @@ internal fun messageEpochMillis(value: Long): Long = when {
     else -> value
 }
 
-internal enum class ReplyPhase { LEGACY, FINAL, NON_FINAL, NOT_ANSWER }
-
 internal enum class MessageKind { USER, ASSISTANT, TOOL, ERROR, STATUS }
 
 internal data class ChatMessage(
@@ -134,28 +131,13 @@ internal data class ChatMessage(
     var turnId: String = ""
     var userInput: JSONArray? = null
     var outboxEchoId: String? = null
-    var replyPhase = ReplyPhase.NOT_ANSWER
-        set(value) { if (field != value) dirty = true; field = value }
-    var legacyFinalReply = false
-        set(value) { if (field != value) dirty = true; field = value }
     var replyStreaming = false
         set(value) {
             if (field != value) dirty = true
             field = value
         }
-    private var presentedSource: String? = null
-    private var presentedStreaming = false
-    private var replyPresentation = ReplyPresentation("")
-    fun presentation(): ReplyPresentation {
-        if (replyPhase == ReplyPhase.NOT_ANSWER) return ReplyPresentation(body)
-        val hideButtons = replyStreaming || replyPhase == ReplyPhase.NON_FINAL || replyPhase == ReplyPhase.LEGACY && !legacyFinalReply
-        if (presentedSource != body || presentedStreaming != hideButtons) {
-            replyPresentation = ReplyButtons.parse(body, hideButtons)
-            presentedSource = body
-            presentedStreaming = hideButtons
-        }
-        return replyPresentation
-    }
+    val displayText: String
+        get() = if (kind == MessageKind.ASSISTANT) LegacyReplyMarkup.withoutActions(body, replyStreaming) else body
     @Volatile var rendered: CharSequence? = null
     @Volatile var dirty = true
     fun change(title: String = this.title, body: String = this.body, status: String = this.status, images: List<MessageImage> = this.images, files: List<ArtifactCard> = this.files) {

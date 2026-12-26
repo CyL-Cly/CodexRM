@@ -2,15 +2,10 @@ package com.codexrm.mobile
 
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.URI
 
-internal data class ReplyButton(val label: String, val prompt: String = "", val url: String = "")
-internal data class ReplyPresentation(val text: String, val rows: List<List<ReplyButton>> = emptyList())
-
-internal object ReplyButtons {
-    const val FENCE = "codexrm-actions"
-    const val WORKSPACE_METHOD = "codexrm/workspace/replyButtons"
-    const val WORKSPACE_PARAM = "codexrmWorkspaceReplyButtons"
+/** Hide metadata in old transcripts without creating actions or changing the original messages. */
+internal object LegacyReplyMarkup {
+    private const val FENCE = "codexrm-actions"
 
     // Read compatibility for conversations saved by the version that appended a user input item.
     private val instructions = "[CodexRM 回复按钮] 在最终回复末尾，如有适合用户选择的下一步，附一个 codexrm-actions 围栏。" +
@@ -42,8 +37,8 @@ internal object ReplyButtons {
 
     private val fence = Regex("^ {0,3}(`{3,}|~{3,})(.*)$")
 
-    fun parse(source: String, streaming: Boolean = false): ReplyPresentation {
-        if (!source.contains(FENCE)) return ReplyPresentation(source)
+    fun withoutActions(source: String, streaming: Boolean): String {
+        if (!source.contains(FENCE)) return source
         var open = ""
         var actionOffset = -1
         var bodyOffset = -1
@@ -65,10 +60,9 @@ internal object ReplyButtons {
                     }
                 } else if (delimiter.first() == open.first() && delimiter.length >= open.length && info.isEmpty()) {
                     if (actionOffset >= 0 && (lineEnd until source.length).all { source[it].isWhitespace() }) {
-                        if (streaming) return ReplyPresentation(source.take(actionOffset).trimEnd())
-                        val json = source.substring(bodyOffset, offset).trim()
-                        val rows = parseRows(json) ?: return ReplyPresentation(source)
-                        return ReplyPresentation(source.take(actionOffset).trimEnd(), rows)
+                        val payload = source.substring(bodyOffset, offset).trim()
+                        if (streaming || isLegacyPayload(payload)) return source.take(actionOffset).trimEnd()
+                        return source
                     }
                     open = ""
                     actionOffset = -1
@@ -76,33 +70,20 @@ internal object ReplyButtons {
             }
             offset = nextLine
         }
-        return ReplyPresentation(if (streaming && actionOffset >= 0) source.take(actionOffset).trimEnd() else source)
+        return if (streaming && actionOffset >= 0) source.take(actionOffset).trimEnd() else source
     }
 
-    private fun parseRows(text: String): List<List<ReplyButton>>? {
-        if (text.length !in 2..6144 || !text.endsWith("]")) return null
+    private fun isLegacyPayload(text: String): Boolean {
+        if (text.length !in 2..6144 || !text.endsWith("]")) return false
         return runCatching {
-            val input = org.json.JSONTokener(text)
-            val rows = input.nextValue() as? JSONArray ?: return null
-            if (input.nextClean() != '\u0000' || rows.length() !in 1..3) return null
-            (0 until rows.length()).map { i ->
-                val row = rows.optJSONArray(i) ?: return null
-                if (row.length() !in 1..2) return null
-                (0 until row.length()).map { j ->
-                    val button = row.optJSONObject(j) ?: return null
-                    val label = (button.opt("label") as? String)?.trim().orEmpty()
-                    val prompt = (button.opt("prompt") as? String)?.trim().orEmpty()
-                    val url = (button.opt("url") as? String)?.trim().orEmpty()
-                    if (label.length !in 1..40 || label.any(Char::isISOControl) || prompt.length > 1500 ||
-                        (prompt.isEmpty() == url.isEmpty()) || (url.isNotEmpty() && !isHttps(url))) return null
-                    ReplyButton(label, prompt, url)
+            val rows = JSONArray(text)
+            rows.length() in 1..3 && (0 until rows.length()).all { i ->
+                val row = rows.getJSONArray(i)
+                row.length() in 1..2 && (0 until row.length()).all { j ->
+                    val entry = row.getJSONObject(j)
+                    entry.has("label") && (entry.has("prompt") || entry.has("url"))
                 }
             }
-        }.getOrNull()
+        }.getOrDefault(false)
     }
-
-    private fun isHttps(text: String): Boolean = text.length <= 2048 && runCatching {
-        val uri = URI(text)
-        uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrEmpty() && uri.userInfo == null
-    }.getOrDefault(false)
 }
