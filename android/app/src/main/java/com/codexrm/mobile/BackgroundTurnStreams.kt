@@ -57,7 +57,8 @@ internal class BackgroundTurnStreams {
             return null
         }
         when (method) {
-            "item/started", "item/completed" -> params.optJSONObject("item")?.let { stream.item(it, method == "item/completed") }
+            "item/started", "item/completed", "item/updated" ->
+                params.optJSONObject("item")?.let { stream.item(it, method == "item/completed", method == "item/updated") }
             "item/agentMessage/delta" -> stream.delta(params.string("itemId"), "agentMessage", params.string("delta"))
             "item/plan/delta" -> stream.delta(params.string("itemId"), "plan", params.string("delta"))
         }
@@ -108,15 +109,18 @@ internal class BackgroundTurnStreams {
         var completed: JSONObject? = null
         var dirty = false
 
-        fun item(value: JSONObject, complete: Boolean) {
+        fun item(value: JSONObject, complete: Boolean, merge: Boolean = false) {
             val id = value.string("id")
             val type = value.string("type")
             if (id.isEmpty() || type.isEmpty()) return
             val item = getOrAdd(id, type) ?: return
-            val incomingText = value.string("text")
+            // A sparse update carries only the changed fields; keep the rest of the known item.
+            val known = item.metadata
+            val source = if (merge && known != null) mergeFields(known, value) else value
+            val incomingText = source.string("text")
             val previousText = item.metadata?.string("text").orEmpty()
             val preserve = incomingText.isEmpty() && previousText.isNotEmpty()
-            val encoded = if (preserve) (cachedReplyItem(value, id, type, previousText) ?: value).toString() else value.toString()
+            val encoded = if (preserve) (cachedReplyItem(source, id, type, previousText) ?: source).toString() else source.toString()
             val replaceText = complete && incomingText.isNotEmpty()
             val available = remaining + item.size + if (replaceText) item.text.length else 0
             if (encoded.length > available) return
@@ -128,6 +132,12 @@ internal class BackgroundTurnStreams {
                 item.text.clear()
             }
             dirty = true
+        }
+
+        private fun mergeFields(existing: JSONObject, incoming: JSONObject): JSONObject {
+            val merged = JSONObject(existing.toString())
+            for (key in incoming.keys()) merged.put(key, incoming.opt(key))
+            return merged
         }
 
         fun delta(id: String, type: String, value: String) {
@@ -154,6 +164,6 @@ internal class BackgroundTurnStreams {
     }
 
     companion object {
-        private val eventMethods = setOf("turn/completed", "item/started", "item/completed", "item/agentMessage/delta", "item/plan/delta")
+        private val eventMethods = setOf("turn/completed", "item/started", "item/completed", "item/updated", "item/agentMessage/delta", "item/plan/delta")
     }
 }

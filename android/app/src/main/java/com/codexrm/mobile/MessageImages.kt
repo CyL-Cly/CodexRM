@@ -9,8 +9,11 @@ internal data class MessageImage(
     val name: String = "图片",
     val attachmentId: String = "",
     val messageId: String = "",
+    // The Agent replaces inline computer use screenshots with an RPC reference; they have no path.
+    val referenceId: String = "",
 ) {
     fun cacheKey(scope: String, cwd: String): String = "$scope\n" + when {
+        referenceId.isNotEmpty() -> "computerUse:$referenceId"
         attachmentId.isNotEmpty() -> "attachment:$attachmentId"
         else -> {
             val resource = if (isRemote || source.startsWith("/") || WINDOWS_PATH.containsMatchIn(source)) source else "$cwd\n$source"
@@ -21,7 +24,7 @@ internal data class MessageImage(
     val isRemote: Boolean get() = source.startsWith("https://", true) || source.startsWith("http://", true) || source.startsWith("data:image/", true)
 
     // Local files are mutable. Bind their cached copies to the original message.
-    val allowsEarlyCache: Boolean get() = isRemote || attachmentId.isNotEmpty() || messageId.isNotEmpty()
+    val allowsEarlyCache: Boolean get() = isRemote || attachmentId.isNotEmpty() || messageId.isNotEmpty() || referenceId.isNotEmpty()
 
     companion object {
         private val WINDOWS_PATH = Regex("^[A-Za-z]:[/\\\\]")
@@ -56,16 +59,27 @@ internal data class MessageImage(
                 !source.startsWith("data:image/", true)) return null
             return MessageImage(source, name.ifBlank { "图片" }, attachmentId)
         }
+
+        fun fromReference(ref: JSONObject, name: String = "电脑截图"): MessageImage? =
+            ref.string("id").takeIf(String::isNotEmpty)?.let {
+                MessageImage("", name.ifBlank { "电脑截图" }, referenceId = it)
+            }
     }
 }
 
 internal object MessageImages {
+    private const val REFERENCE_FIELD = "codexrmImage"
+
     fun printable(value: Any?): Any? = when (value) {
         is JSONObject -> JSONObject().also { result ->
             val image = value.string("type") in setOf("image", "inputImage", "input_image", "output_image", "image_url") ||
                 value.string("mimeType").startsWith("image/")
             value.keys().forEach { key ->
-                result.put(key, if (image && key in setOf("data", "blob")) "[图片]" else printable(value.opt(key)))
+                result.put(key, when {
+                    key == REFERENCE_FIELD -> "[图片]"
+                    image && key in setOf("data", "blob") -> "[图片]"
+                    else -> printable(value.opt(key))
+                })
             }
         }
         is JSONArray -> JSONArray().also { result -> for (index in 0 until value.length()) result.put(printable(value.opt(index))) }
@@ -84,6 +98,19 @@ internal object MessageImages {
         val images = LinkedHashMap<String, MessageImage>()
         fun add(source: String, name: String = "图片", id: String = "") {
             MessageImage.fromSource(source, name, id)?.let { images.putIfAbsent(it.source, it) }
+        }
+        // The reference can sit on the tool call itself or on any nested content entry.
+        fun references(value: Any?, depth: Int = 0) {
+            if (depth > 8) return
+            when (value) {
+                is JSONObject -> {
+                    value.optJSONObject(REFERENCE_FIELD)?.let { ref ->
+                        MessageImage.fromReference(ref, value.string("name"))?.let { images.putIfAbsent("reference:${it.referenceId}", it) }
+                    }
+                    for (key in value.keys()) references(value.opt(key), depth + 1)
+                }
+                is JSONArray -> for (index in 0 until value.length()) references(value.opt(index), depth + 1)
+            }
         }
         fun content(array: JSONArray) {
             for (index in 0 until array.length()) {
@@ -116,6 +143,7 @@ internal object MessageImages {
         content(values)
         content(item.objectAt("result").arrayAt("content"))
         content(item.arrayAt("contentItems"))
+        references(item)
         if (item.string("type") in setOf("imageView", "imageGeneration")) {
             val path = listOf("path", "savedPath", "outputPath", "imageUrl", "url").map(item::string).firstOrNull { it.isNotEmpty() }
             if (path != null) add(path)

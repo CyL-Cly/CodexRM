@@ -73,4 +73,18 @@ class BackgroundTurnStreamsTest {
         assertEquals(listOf("cached without receipt"), rows.map { it.body })
         assertTrue(streams.abandonAttempt().isEmpty())
     }
+
+    @Test fun `sparse item updates merge into the item already streamed`() {
+        val streams = BackgroundTurnStreams()
+        streams.awaitAcknowledgement("background")
+        streams.record("background", "item/started", JSONObject().put("turnId", "target").put("item",
+            JSONObject().put("id", "call").put("type", "mcpToolCall").put("server", "cua_repl").put("tool", "js")))
+        streams.record("background", "item/updated", JSONObject().put("turnId", "target").put("item",
+            JSONObject().put("id", "call").put("type", "mcpToolCall").put("status", "completed")))
+        val restored = cachedTurn(streams.acknowledge("background", turn("inProgress")).mergeInto(JSONObject().put("id", "background")))
+        val item = restored.getJSONArray("items").getJSONObject(0)
+        assertEquals("cua_repl", item.string("server"))
+        assertEquals("js", item.string("tool"))
+        assertEquals("completed", item.string("status"))
+    }
 }

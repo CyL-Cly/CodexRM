@@ -148,6 +148,9 @@ type Agent struct {
 	uploads        map[string]*attachmentUpload
 	providerApp    atomic.Pointer[appserver.Client]
 
+	computerUseMu         sync.Mutex
+	computerUseImageStore *computerUseImageStore
+
 	textMu           sync.Mutex
 	textApp          *appserver.Client
 	textVerified     bool
@@ -582,6 +585,7 @@ func (a *Agent) forward(raw json.RawMessage) {
 			a.mentionedFiles.addTurns(meta.ThreadID, []assistantFileTurn{turn.Turn})
 		}
 	}
+	raw = a.captureComputerUseImages(raw)
 	a.mu.Lock()
 	if method == "serverRequest/resolved" {
 		for key, pending := range a.approvals {
@@ -870,7 +874,7 @@ func (a *Agent) handle(ctx context.Context, app *appserver.Client, send sendEnve
 			}
 		}
 		canCloseDesktop := env.ClientKind != protocol.ClientKindRobot && a.supportsCodexDesktopClose()
-		a.respond(send, env, mustJSON(map[string]any{"name": a.cfg.Name, "cwd": a.cfg.Cwd, "mock": a.cfg.Mock, "version": release.VersionName, "os": runtime.GOOS, "workspaces": true, "threadSnapshots": true, "inlineVisualizations": a.supportsDirectFiles(), "conversationTools": true, "threadDelete": a.cfg.ThreadDelete, "threadFork": a.cfg.ThreadFork, "providerModels": true, "providerManagement": a.supportsProviderManagement(), "sameModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "", "threadModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "" && a.cfg.DataDir != "", "messageQueue": true, "deliveryReceipts": a.cfg.DataDir != "", "images": true, "directFiles": a.allowsFileManagement(), "computerFiles": a.allowsFileManagement(), "mentionedFileDownloads": a.supportsDirectFiles(), "attachments": map[string]any{"maxSize": attachmentMaxSize, "chunkSize": attachmentChunkSize, "relayImages": true, "relayHistoryImages": a.supportsDirectFiles()}, "lanClipboard": clipboard.Available(), "phoneTransfer": true, "phoneTransferBatches": desktop.ReceivesFiles, "desktopShare": a.cfg.AllowFileManagement && desktop.ReceivesFiles, "remoteUpdate": a.cfg.CheckForUpdate != nil, "closeCodexDesktop": canCloseDesktop, "forceCloseCodexDesktop": canCloseDesktop, "transport": map[bool]string{true: "websocket", false: "stdio"}[a.cfg.AppServerURL != ""]}), nil)
+		a.respond(send, env, mustJSON(map[string]any{"name": a.cfg.Name, "cwd": a.cfg.Cwd, "mock": a.cfg.Mock, "version": release.VersionName, "os": runtime.GOOS, "workspaces": true, "threadSnapshots": true, "inlineVisualizations": a.supportsDirectFiles(), "conversationTools": true, "threadDelete": a.cfg.ThreadDelete, "threadFork": a.cfg.ThreadFork, "providerModels": true, "providerManagement": a.supportsProviderManagement(), "sameModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "", "threadModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "" && a.cfg.DataDir != "", "messageQueue": true, "deliveryReceipts": a.cfg.DataDir != "", "images": true, "computerUse": true, "computerUseImages": true, "directFiles": a.allowsFileManagement(), "computerFiles": a.allowsFileManagement(), "mentionedFileDownloads": a.supportsDirectFiles(), "attachments": map[string]any{"maxSize": attachmentMaxSize, "chunkSize": attachmentChunkSize, "relayImages": true, "relayHistoryImages": a.supportsDirectFiles()}, "lanClipboard": clipboard.Available(), "phoneTransfer": true, "phoneTransferBatches": desktop.ReceivesFiles, "desktopShare": a.cfg.AllowFileManagement && desktop.ReceivesFiles, "remoteUpdate": a.cfg.CheckForUpdate != nil, "closeCodexDesktop": canCloseDesktop, "forceCloseCodexDesktop": canCloseDesktop, "transport": map[bool]string{true: "websocket", false: "stdio"}[a.cfg.AppServerURL != ""]}), nil)
 		a.mu.Lock()
 		pending := []approval{}
 		for _, p := range a.approvals {
@@ -973,6 +977,8 @@ func (a *Agent) handle(ctx context.Context, app *appserver.Client, send sendEnve
 		result, err = a.attachmentRPC(env.ClientID, method, params, direct)
 	case method == "codexrm/image/read":
 		result, err = a.remoteImage(ctx, app, params)
+	case method == computerUseImageMethod:
+		result, err = a.computerUseImageRPC(params)
 	case method == switchProviderMethod:
 		callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -996,6 +1002,9 @@ func (a *Agent) handle(ctx context.Context, app *appserver.Client, send sendEnve
 	}
 	if result != nil {
 		raw = mustJSON(result)
+	}
+	if len(raw) > 0 {
+		raw = a.captureComputerUseImages(raw)
 	}
 	if delivery != nil {
 		delivery.finish(raw, err)

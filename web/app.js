@@ -253,6 +253,7 @@ const attachmentMarker = "[CodexRM attachment] ";
 const visionMimeTypes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const chatImageRPC = "codexrm/chatImage/";
 const relayHistoryImageRPC = `${chatImageRPC}readHistory`;
+const computerUseImageRPC = "codexrm/computerUse/image";
 const cachedImageTypes = new Set([...visionMimeTypes, "image/bmp", "image/x-icon", "image/vnd.microsoft.icon", "image/avif"]);
 const maxHistoryImageBytes = 20 * 1024 * 1024;
 const historyImageDisk = {
@@ -612,7 +613,7 @@ async function readCachedImage(key, fetchImage, persistImage = true) {
 }
 async function readImageChunks(method, params) {
   const relayImage = method === `${chatImageRPC}read`;
-  if (state.fileTransferDirectOnly && !relayImage && method !== relayHistoryImageRPC)
+  if (state.fileTransferDirectOnly && !relayImage && method !== relayHistoryImageRPC && method !== computerUseImageRPC)
     throw new Error("此文件传输需要安卓端 P2P 直连");
   const generation = state.generation;
   const chunks = [];
@@ -700,6 +701,17 @@ function readHistoryImage(source, itemId, cwd, threadId = state.current?.id || "
     return { blob: new Blob(chunks, { type }), file: { mimeType: type, size } };
   }, !relayed);
 }
+function computerUseImageRef(value) {
+  const ref = value?.codexrmImage;
+  return ref && typeof ref.id === "string" && ref.id && cachedImageTypes.has(ref.mimeType) ? ref : null;
+}
+function computerUseImageHTML(ref, name, itemId) {
+  return `<img class="history-image" data-computer-use-image="${escapeHTML(ref.id)}" data-image-item="${escapeHTML(itemId || "")}" alt="${escapeHTML(name || "电脑截图")}" loading="lazy" decoding="async" />`;
+}
+function readComputerUseImage(id) {
+  return readCachedImage(JSON.stringify(["computer-use", imageScope() || state.selected, id]),
+    () => readImageChunks(computerUseImageRPC, { imageId: id }));
+}
 function historyItemImages(item, initialSources = []) {
   const seen = new Set(initialSources.map(historyImageSource));
   const previews = [];
@@ -715,6 +727,14 @@ function historyItemImages(item, initialSources = []) {
     if (!Array.isArray(list)) continue;
     for (const value of list) {
       if (["image", "inputImage", "input_image", "output_image", "image_url", "localImage"].includes(value?.type)) {
+        const ref = computerUseImageRef(value);
+        if (ref) {
+          if (!seen.has(ref.id)) {
+            seen.add(ref.id);
+            previews.push(computerUseImageHTML(ref, value.name, item.id));
+          }
+          continue;
+        }
         add(value.url || value.path || value.imageUrl || value.image_url?.url || value.image_url || inlineData(value.data, value.mimeType), value.name);
       } else if (value?.type === "resource") {
         add(inlineData(value.resource?.blob, value.resource?.mimeType));
@@ -726,6 +746,18 @@ function historyItemImages(item, initialSources = []) {
       (item.type === "imageGeneration" && typeof item.result === "string" &&
         (/^data:/i.test(item.result) ? item.result : inlineData(item.result, "image/png"))), item.name);
   }
+  // The Agent may attach a screenshot reference to any node of a tool result.
+  const walk = (value, depth) => {
+    if (!value || typeof value !== "object" || depth > 6) return;
+    if (Array.isArray(value)) { for (const entry of value) walk(entry, depth + 1); return; }
+    const ref = computerUseImageRef(value);
+    if (ref && !seen.has(ref.id)) {
+      seen.add(ref.id);
+      previews.push(computerUseImageHTML(ref, value.name, item.id));
+    }
+    for (const entry of Object.values(value)) walk(entry, depth + 1);
+  };
+  walk(item, 0);
   return previews.length ? `<div class="history-images"${item.imagePreviewPending ? " data-image-preview-pending" : ""}>${previews.join("")}</div>` : "";
 }
 function hydrateAttachmentImages() {
@@ -735,9 +767,10 @@ function hydrateAttachmentImages() {
       const img = entry.target;
       attachmentImageObserver.unobserve(img);
       const generation = state.generation;
-      const { attachmentImage, historyImage, imageItem } = img.dataset;
+      const { attachmentImage, historyImage, computerUseImage, imageItem } = img.dataset;
       const valid = () => img.isConnected && generation === state.generation;
-      const load = attachmentImage ? readAttachment(attachmentImage, true) : readHistoryImage(historyImage, imageItem, state.current?.cwd || selectedCwd());
+      const load = computerUseImage ? readComputerUseImage(computerUseImage)
+        : attachmentImage ? readAttachment(attachmentImage, true) : readHistoryImage(historyImage, imageItem, state.current?.cwd || selectedCwd());
       load.then((file) => { if (valid()) img.src = file.url; }).catch((error) => {
         if (!valid()) return;
         if (/^https?:\/\//i.test(historyImage || "")) img.src = historyImage;
@@ -750,9 +783,10 @@ function hydrateAttachmentImages() {
   });
   attachmentImageObserver.disconnect();
   for (const root of [$("messages"), $("attachments")])
-    root.querySelectorAll("img[data-attachment-image]:not([src]), img[data-history-image]:not([src])").forEach((img) => {
+    root.querySelectorAll("img[data-attachment-image]:not([src]), img[data-history-image]:not([src]), img[data-computer-use-image]:not([src])").forEach((img) => {
       // The Agent authorizes relayed paths after the producing item completes.
-      if (!state.fileTransferDirectOnly || !img.closest("[data-image-preview-pending]")) attachmentImageObserver.observe(img);
+      // Computer use screenshots are references, so they need no such wait.
+      if (img.dataset?.computerUseImage || !state.fileTransferDirectOnly || !img.closest("[data-image-preview-pending]")) attachmentImageObserver.observe(img);
     });
 }
 let attachmentImageObserver;
@@ -2798,7 +2832,7 @@ function onEvent(msg) {
     announceTurn(p.turn.error?.message ? `任务失败：${p.turn.error.message}`
       : p.turn.status === "failed" ? "任务失败" : p.turn.status === "interrupted" ? "任务已停止"
         : "任务已完成");
-  } else if (method === "item/started" || method === "item/completed") {
+  } else if (method === "item/started" || method === "item/completed" || method === "item/updated") {
     if (p.item) {
       const t = turnFor(p.turnId);
       const imagePreview = ["agentMessage", "imageView", "imageGeneration"].includes(p.item.type);
@@ -2996,6 +3030,25 @@ function groupOperationItems(items) {
   }
   return groups;
 }
+function computerUseSurface(item) {
+  const surface = item?.result?._meta?.["codex/toolSurface"];
+  if (surface?.kind === "computerUse") return surface;
+  return ["cua_repl", "node_repl"].includes(item?.server) ? { kind: "computerUse", app: null } : null;
+}
+function computerUseTitle(item) {
+  const surface = computerUseSurface(item);
+  const app = surface?.app?.displayName || surface?.app?.appId || "";
+  const action = typeof item.arguments?.title === "string" ? item.arguments.title : "";
+  return ["操作电脑", app, action].filter(Boolean).join(" · ");
+}
+function computerUseBody(item) {
+  const parts = [];
+  if (typeof item.arguments?.code === "string" && item.arguments.code) parts.push(item.arguments.code);
+  const texts = (item.result?.content || []).filter((entry) => entry?.type === "text" && typeof entry.text === "string").map((entry) => entry.text);
+  if (texts.length) parts.push(texts.join("\n\n"));
+  if (item.error) parts.push(typeof item.error === "string" ? item.error : JSON.stringify(item.error, null, 2));
+  return parts.join("\n\n");
+}
 function operationTitle(item) {
   switch (item.type) {
     case "reasoning": return "思考过程";
@@ -3005,6 +3058,7 @@ function operationTitle(item) {
     case "plan": return "执行计划";
     case "mcpToolCall":
     case "dynamicToolCall":
+      if (computerUseSurface(item)) return computerUseTitle(item);
       return `${item.server || "MCP"} / ${item.tool || "工具"}`;
     case "webSearch": return `搜索 · ${item.query || ""}`;
     default: return item.type || "执行事件";
@@ -3119,6 +3173,10 @@ function itemHTML(item, questionStatus, active = false) {
   }
   if (type === "mcpToolCall" || type === "dynamicToolCall") {
     const images = historyItemImages(item);
+    if (computerUseSurface(item)) {
+      const body = computerUseBody(item);
+      return images + toolHTML(item.id, operationTitle(item), body || JSON.stringify(item.arguments || {}, null, 2), operationStatus(item));
+    }
     const details = item.result || item.contentItems || item.arguments || {};
     return images + toolHTML(
       item.id,
@@ -3387,6 +3445,29 @@ function permissionResult(msg, decision) {
     return { permissions: decision === "decline" ? {} : msg.params.permissions || {}, scope: decision === "acceptForSession" ? "session" : "turn" };
   return { decision };
 }
+function isComputerUseElicitation(msg) {
+  if (msg.method !== "mcpServer/elicitation/request") return false;
+  const p = msg.params || {};
+  const meta = p._meta || {};
+  if (meta.codex_approval_kind) return true;
+  // A form elicitation asks for structured input, not for a decision.
+  if (p.requestedSchema?.properties && Object.keys(p.requestedSchema.properties).length) return false;
+  return ["cua_repl", "node_repl"].includes(p.serverName);
+}
+function elicitationChoices(msg) {
+  const persist = msg.params?._meta?.persist;
+  const choices = [["允许一次", "accept"]];
+  if (persist === undefined || persist === "always" || persist === "session") choices.push(["始终允许", "acceptForSession"]);
+  choices.push(["拒绝", "decline"]);
+  return choices;
+}
+function elicitationResult(msg, decision) {
+  if (decision === "decline") return { action: "decline" };
+  if (decision === "cancel") return { action: "cancel" };
+  const result = { action: "accept" };
+  if (decision === "acceptForSession") result._meta = { persist: msg.params?._meta?.persist === "session" ? "session" : "always" };
+  return result;
+}
 function answerRequest(id, result, error) {
   if (!state.requests.has(id) || state.responding.has(id)) return false;
   if (!sendResponse(id, result, error)) return false;
@@ -3531,7 +3612,9 @@ function renderApprovals() {
         ? "允许修改文件？"
         : msg.method.includes("requestUserInput")
           ? "Codex 需要你的回答"
-          : "Codex 需要你的操作";
+          : isComputerUseElicitation(msg)
+            ? "允许操作你的电脑？"
+            : "Codex 需要你的操作";
     card.append(heading);
     if (p.reason) {
       const reason = document.createElement("p");
@@ -3550,6 +3633,30 @@ function renderApprovals() {
     }
     if (Array.isArray(p.questions)) {
       renderUserInput(card, id, p);
+    } else if (isComputerUseElicitation(msg)) {
+      if (p.message) {
+        const message = document.createElement("p");
+        message.textContent = p.message;
+        card.append(message);
+      }
+      const meta = p._meta || {};
+      if (meta.tool_name || meta.tool_params) {
+        const details = document.createElement("pre");
+        details.textContent = meta.tool_params ? JSON.stringify(meta.tool_params, null, 2) : String(meta.tool_name);
+        card.append(details);
+      }
+      const actions = document.createElement("div");
+      actions.className = "approval-buttons";
+      for (const [label, decision] of elicitationChoices(msg)) {
+        const button = document.createElement("button");
+        button.textContent = label;
+        if (decision === "accept") button.className = "accept";
+        button.onclick = () => {
+          answerRequest(id, elicitationResult(msg, decision));
+        };
+        actions.append(button);
+      }
+      card.append(actions);
     } else if (isPermissionRequest(msg)) {
       if (p.permissions) {
         const details = document.createElement("pre");

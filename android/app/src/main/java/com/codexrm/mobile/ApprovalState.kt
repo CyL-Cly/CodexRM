@@ -31,6 +31,11 @@ internal object ApprovalFilter {
     fun isNonBlockingQuestion(message: JSONObject): Boolean = message.string("method") == "item/tool/requestUserInput" &&
         !message.objectAt("params").optBoolean("isBlocking", true)
 
+    /** Computer use confirmations are approvals delivered as MCP elicitations. */
+    fun isPermissionRequest(message: JSONObject): Boolean = message.string("method") in setOf(
+        "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval",
+    ) || ProtocolFormatter.isElicitationApproval(message)
+
     /** Batch actions never cross agents or threads, even if their request methods match. */
     fun canBatch(scopes: List<ApprovalScope>): Boolean {
         if (scopes.size < 2 || scopes.any { it.agentId.isEmpty() || it.threadId.isEmpty() }) return false

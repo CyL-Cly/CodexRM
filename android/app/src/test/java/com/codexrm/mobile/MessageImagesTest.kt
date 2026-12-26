@@ -139,4 +139,49 @@ class MessageImagesTest {
         assertFalse(shouldUseRelayChatImage(relayImages = false, usingDirect = false, name = "photo.png", mimeType = "image/png"))
         assertFalse(shouldUseRelayChatImage(relayImages = true, usingDirect = false, name = "report.pdf", mimeType = "application/pdf"))
     }
+
+    @Test fun computerUseScreenshotsBecomeReferencesInsteadOfInlinePayloads() {
+        val reference = JSONObject().put("id", "shot-1").put("size", 2048).put("mimeType", "image/png")
+        val item = JSONObject().put("id", "call").put("type", "mcpToolCall").put("server", "cua_repl").put("tool", "js")
+            .put("arguments", JSONObject().put("title", "打开浏览器").put("code", "await page.goto('https://example.test')"))
+            .put("result", JSONObject().put("content", JSONArray()
+                .put(JSONObject().put("type", "image").put("codexrmImage", reference))
+                .put(JSONObject().put("type", "text").put("text", "已截图"))))
+        val message = ProtocolFormatter.fromItem(item)
+        assertEquals("操作电脑 · 打开浏览器", message.title)
+        assertTrue(message.body.contains("await page.goto"))
+        assertTrue(message.body.contains("已截图"))
+        assertEquals(listOf("shot-1"), message.images.map { it.referenceId })
+        assertTrue(message.images.single().allowsEarlyCache)
+        // The same reference repeated in a result and on the tool call stays one image.
+        item.put("codexrmImage", reference)
+        assertEquals(1, MessageImages.fromItem(item).size)
+    }
+
+    @Test fun computerUseTitleFallsBackToTheAppSurfaceAndKeepsOtherToolsUntouched() {
+        val surface = JSONObject().put("id", "call").put("type", "mcpToolCall").put("server", "node_repl")
+            .put("result", JSONObject().put("_meta", JSONObject().put("codex/toolSurface",
+                JSONObject().put("kind", "computerUse").put("app", JSONObject().put("displayName", "Chrome")))))
+        assertEquals("操作电脑 · Chrome", ProtocolFormatter.fromItem(surface).title)
+        val other = JSONObject().put("id", "call").put("type", "mcpToolCall").put("server", "github").put("tool", "search")
+        assertEquals("github / search", ProtocolFormatter.fromItem(other).title)
+    }
+
+    @Test fun referencesReadThroughTheComputerUseRpcEvenOverRelay() {
+        val env = ImageEnvironment("agent", "/project", null, localImages = false, computerUseImages = true)
+        val image = MessageImage("", "电脑截图", referenceId = "shot-1")
+        assertNotEquals(image.cacheKey("agent", "/one"), image.copy(referenceId = "shot-2").cacheKey("agent", "/one"))
+        val (method, params) = imageReadRequest(image, env, 0L, "")
+        assertEquals("codexrm/computerUse/image", method)
+        assertEquals("shot-1", params.string("imageId"))
+        assertEquals(0L, params.optLong("offset"))
+        assertFalse(params.has("version"))
+        val (resumed, next) = imageReadRequest(image, env, 262_144L, "v1")
+        assertEquals("codexrm/computerUse/image", resumed)
+        assertEquals("v1", next.string("version"))
+        // Ordinary paths keep their existing method and parameters.
+        val (pathMethod, pathParams) = imageReadRequest(MessageImage("/tmp/a.png"), env, 0L, "")
+        assertEquals("codexrm/image/read", pathMethod)
+        assertEquals("/tmp/a.png", pathParams.string("path"))
+    }
 }

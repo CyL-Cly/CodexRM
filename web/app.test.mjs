@@ -3094,3 +3094,65 @@ test("background turn failure alerts once and retrying errors are silent", () =>
   app.onEvent(event);
   assert.equal(toast.textContent, "next");
 });
+
+test("computer use tool calls render the action, code and screenshot reference", () => {
+  const { app } = loadApp();
+  const html = app.itemHTML({
+    id: "call_1", type: "mcpToolCall", server: "cua_repl", tool: "js", status: "completed",
+    arguments: { code: "await cua.getState();", title: "查看桌面" },
+    result: {
+      content: [
+        { type: "text", text: "已读取桌面状态" },
+        { type: "image", codexrmImage: { id: "img-1", size: 12, mimeType: "image/png" } },
+      ],
+      _meta: { "codex/toolSurface": { kind: "computerUse", app: { kind: "displayName", displayName: "记事本" } } },
+    },
+  });
+  assert.match(html, /操作电脑 · 记事本 · 查看桌面/);
+  assert.match(html, /await cua\.getState\(\);/);
+  assert.match(html, /已读取桌面状态/);
+  assert.match(html, /data-computer-use-image="img-1"/);
+  assert.doesNotMatch(html, /\[图片\]/);
+});
+
+test("computer use confirmations answer with MCP elicitation actions", () => {
+  const { app } = loadApp();
+  const sent = [];
+  app.state.online = true;
+  app.state.socket = { readyState: 1, send: (raw) => sent.push(JSON.parse(raw)) };
+  app.state.current = { id: "thread" };
+  app.onEvent({
+    id: "cua1", method: "mcpServer/elicitation/request",
+    params: { threadId: "thread", serverName: "cua_repl", message: "允许点击「保存」？", _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "js", tool_params: { action: "click" } } },
+  });
+  const card = app.state.approvalCards.get("cua1");
+  assert.equal(card.querySelectorAll("h3")[0].textContent, "允许操作你的电脑？");
+  const buttons = card.querySelectorAll("button");
+  assert.deepEqual(buttons.map((button) => button.textContent), ["允许一次", "始终允许", "拒绝"]);
+  buttons[1].onclick();
+  assert.deepEqual(sent.map(({ message }) => message.result), [{ action: "accept", _meta: { persist: "always" } }]);
+});
+
+test("form elicitations keep the raw JSON response path", () => {
+  const { app } = loadApp();
+  app.state.online = true;
+  app.state.socket = { readyState: 1, send: () => {} };
+  app.state.current = { id: "thread" };
+  app.onEvent({
+    id: "form1", method: "mcpServer/elicitation/request",
+    params: { threadId: "thread", serverName: "other", mode: "form", message: "填写信息", requestedSchema: { type: "object", properties: { name: { type: "string" } } } },
+  });
+  const buttons = app.state.approvalCards.get("form1").querySelectorAll("button");
+  assert.equal(buttons.some((button) => button.textContent === "允许一次"), false);
+  assert.equal(buttons.some((button) => button.textContent === "返回结果"), true);
+});
+
+test("item/updated notifications merge into the existing item", () => {
+  const { app } = loadApp();
+  app.state.current = { id: "thread" };
+  app.onEvent({ method: "item/started", params: { threadId: "thread", turnId: "turn", item: { id: "call_1", type: "mcpToolCall", server: "cua_repl", status: "inProgress" } } });
+  app.onEvent({ method: "item/updated", params: { threadId: "thread", turnId: "turn", item: { id: "call_1", type: "mcpToolCall", server: "cua_repl", status: "completed" } } });
+  const item = app.state.turns.flatMap((turn) => turn.items || []).find((entry) => entry.id === "call_1");
+  assert.equal(item.status, "completed");
+});
+

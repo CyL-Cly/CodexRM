@@ -76,4 +76,58 @@ class ApprovalStateTest {
         assertFalse(ApprovalFilter.canBatch(listOf(scope, scope.copy(threadId = ""))))
         assertFalse(ApprovalFilter.canBatch(listOf(scope)))
     }
+
+    private fun elicitation(meta: JSONObject, params: JSONObject = JSONObject()): JSONObject = JSONObject()
+        .put("method", "mcpServer/elicitation/request")
+        .put("params", params.put("serverName", "cua_repl").put("threadId", "thread-a").put("_meta", meta))
+
+    @Test fun `computer use elicitation is an approval with an optional persistent grant`() {
+        val request = elicitation(
+            JSONObject().put("codex_approval_kind", "mcp_tool_call").put("tool_name", "js")
+                .put("tool_params", JSONObject().put("title", "点击登录")),
+            JSONObject().put("message", "允许操作电脑？"),
+        )
+        assertTrue(ApprovalFilter.isPermissionRequest(request))
+        assertEquals("允许操作电脑？", ProtocolFormatter.requestTitle(request))
+        assertEquals(listOf("accept", "acceptForSession", "decline"), ProtocolFormatter.permissionDecisions(request))
+        assertEquals(
+            listOf("允许", "始终允许", "拒绝"),
+            ProtocolFormatter.permissionDecisions(request).map { ProtocolFormatter.permissionLabel(request, it) },
+        )
+        val details = ProtocolFormatter.requestDetails(request)
+        assertTrue(details.contains("允许操作电脑？"))
+        assertTrue(details.contains("js"))
+        val once = ProtocolFormatter.permissionResult(request, "accept") as JSONObject
+        assertEquals("accept", once.getString("action"))
+        assertFalse(once.has("_meta"))
+        val always = ProtocolFormatter.permissionResult(request, "acceptForSession") as JSONObject
+        assertEquals("accept", always.getString("action"))
+        assertEquals("always", always.getJSONObject("_meta").getString("persist"))
+        assertEquals("decline", (ProtocolFormatter.permissionResult(request, "decline") as JSONObject).getString("action"))
+    }
+
+    @Test fun `session persistence and refused persistence follow the server metadata`() {
+        val session = elicitation(JSONObject().put("codex_approval_kind", "mcp_tool_call").put("persist", "session"))
+        assertEquals(listOf("accept", "acceptForSession", "decline"), ProtocolFormatter.permissionDecisions(session))
+        val granted = ProtocolFormatter.permissionResult(session, "acceptForSession") as JSONObject
+        assertEquals("session", granted.getJSONObject("_meta").getString("persist"))
+        val refused = elicitation(JSONObject().put("codex_approval_kind", "mcp_tool_call").put("persist", "never"))
+        assertEquals(listOf("accept", "decline"), ProtocolFormatter.permissionDecisions(refused))
+    }
+
+    @Test fun `form elicitations and unrelated servers stay raw requests`() {
+        val form = elicitation(
+            JSONObject(),
+            JSONObject().put("requestedSchema", JSONObject().put("properties", JSONObject().put("name", JSONObject().put("type", "string")))),
+        )
+        assertFalse(ProtocolFormatter.isElicitationApproval(form))
+        assertFalse(ApprovalFilter.isPermissionRequest(form))
+        assertEquals("Codex 需要你的操作", ProtocolFormatter.requestTitle(form))
+        assertTrue(ProtocolFormatter.requestDetails(form).contains("requestedSchema"))
+        val other = JSONObject().put("method", "mcpServer/elicitation/request")
+            .put("params", JSONObject().put("serverName", "github").put("message", "选择仓库"))
+        assertFalse(ApprovalFilter.isPermissionRequest(other))
+        val sensitive = elicitation(JSONObject().put("codex_approval_kind", "codex_sensitive_action"))
+        assertEquals("允许执行敏感操作？", ProtocolFormatter.requestTitle(sensitive))
+    }
 }

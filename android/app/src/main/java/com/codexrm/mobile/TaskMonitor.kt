@@ -96,7 +96,7 @@ internal class TaskMonitor : Service() {
                     finishTask(thread)
                     return
                 }
-                notifyTaskEvent(device, method, thread, id, turn)
+                notifyTaskEvent(device, method, thread, id, turn, approval = ProtocolFormatter.isElicitationApproval(message))
                 when (method) {
                     "turn/started" -> activeTurns[thread] = ActiveTurn(turn.string("id"))
                     "thread/archived", "thread/deleted" -> finishTask(thread)
@@ -114,10 +114,10 @@ internal class TaskMonitor : Service() {
         }
     }
 
-    private fun notifyTaskEvent(device: Device, method: String, thread: String, id: String, turn: JSONObject) {
+    private fun notifyTaskEvent(device: Device, method: String, thread: String, id: String, turn: JSONObject, approval: Boolean = false) {
         val event = when {
             id.isNotEmpty() && method == "item/tool/requestUserInput" -> "request:$id" to "Codex 需要回答"
-            id.isNotEmpty() && (method.endsWith("/requestApproval") ||
+            id.isNotEmpty() && (approval || method.endsWith("/requestApproval") ||
                 method == "execCommandApproval" || method == "applyPatchApproval") -> "request:$id" to "Codex 需要审批"
             method == "turn/completed" && turn.string("id").isNotEmpty() ->
                 "done:$thread:${turn.string("id")}" to (TaskResult.title(turn.string("status")) ?: return)

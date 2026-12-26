@@ -390,6 +390,7 @@ internal class MainActivity : ComponentActivity() {
                 attachments?.optBoolean("relayImages") == true,
                 currentThreadId,
                 attachments?.optBoolean("relayHistoryImages") == true,
+                info.optBoolean("computerUseImages"),
             )
         }
         workspaceFiles = WorkspaceFileUi(this, { client }, { device }, { supportsFileDownloads() }) {
@@ -3610,13 +3611,13 @@ internal class MainActivity : ComponentActivity() {
                     mainRoot.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 }
             }
-            "item/started", "item/completed" -> params.optJSONObject("item")?.let {
-                if (it.string("type") == "reasoning") {
+            "item/started", "item/completed", "item/updated" -> params.optJSONObject("item")?.let {
+                if (it.string("type") == "reasoning" && method != "item/updated") {
                     val id = it.string("id")
                     if (method == "item/started") reasoningStarted.putIfAbsent(id, android.os.SystemClock.elapsedRealtime())
                     else finishReasoning(id, false, it.optLong("durationMs", -1))
                 }
-                upsertItem(params.string("turnId"), it, streaming = method == "item/started")
+                upsertItem(params.string("turnId"), if (method == "item/updated") mergeItem(it) else it, streaming = method == "item/started")
             }
             "item/agentMessage/delta" -> appendDelta(params, "agentMessage", "text")
             "item/plan/delta" -> appendDelta(params, "plan", "text")
@@ -3694,6 +3695,14 @@ internal class MainActivity : ComponentActivity() {
             dirtyMessageIds.add(id)
             scheduleRender()
         }
+    }
+
+    /** A sparse item/updated event carries only changed fields; the stored item keeps the rest. */
+    private fun mergeItem(incoming: JSONObject): JSONObject {
+        val existing = items[incoming.string("id")] ?: return incoming
+        val merged = JSONObject(existing.toString())
+        for (key in incoming.keys()) merged.put(key, incoming.opt(key))
+        return merged
     }
 
     private fun finalizeReplyButtons(turn: TurnProgress) {
@@ -3899,19 +3908,21 @@ internal class MainActivity : ComponentActivity() {
             }, matchWidth())
         }
         val permissions = visible.filter(::isPermission)
-        val permissionKeys = permissions.map { requestKey(it.opt("id")) }
+        // Computer use confirmations act on the live desktop, so they are answered one by one.
+        val batchable = permissions.filterNot(ProtocolFormatter::isElicitationApproval)
+        val permissionKeys = batchable.map { requestKey(it.opt("id")) }
         val permissionScopes = permissionKeys.map { requestScopes[it] ?: ApprovalScope("", "", "") }
         if (ApprovalFilter.canBatch(permissionScopes)) {
             val batchEnabled = online && loaded && permissionKeys.none { it in responding }
             val batch = Ui.column(this)
-            if (permissions.all { "accept" in ProtocolFormatter.permissionDecisions(it) }) {
-                batch.addView(Ui.button(this, "全部允许 (${permissions.size})", primary = true) {
-                    answerPermissions(permissions, "accept")
+            if (batchable.all { "accept" in ProtocolFormatter.permissionDecisions(it) }) {
+                batch.addView(Ui.button(this, "全部允许 (${batchable.size})", primary = true) {
+                    answerPermissions(batchable, "accept")
                 }.apply { isEnabled = batchEnabled })
             }
-            if (permissions.all { "decline" in ProtocolFormatter.permissionDecisions(it) }) {
+            if (batchable.all { "decline" in ProtocolFormatter.permissionDecisions(it) }) {
                 batch.addView(Ui.button(this, "全部拒绝") {
-                    answerPermissions(permissions, "decline")
+                    answerPermissions(batchable, "decline")
                 }.apply { isEnabled = batchEnabled })
             }
             if (batch.childCount > 0) approvalArea.addView(batch, matchWidth())
@@ -3929,13 +3940,7 @@ internal class MainActivity : ComponentActivity() {
             val actions = Ui.column(this)
             if (permission) {
                 for (decision in ProtocolFormatter.permissionDecisions(message)) {
-                    val label = when (decision) {
-                        "accept" -> "允许一次"
-                        "acceptForSession" -> "本次会话允许"
-                        "decline" -> "拒绝"
-                        "cancel" -> "取消当前任务"
-                        else -> continue
-                    }
+                    val label = ProtocolFormatter.permissionLabel(message, decision) ?: continue
                     actions.addView(Ui.button(this, label, primary = decision == "accept") {
                         answerPermissions(listOf(message), decision)
                     })
@@ -4144,7 +4149,7 @@ internal class MainActivity : ComponentActivity() {
         if (!canRespond(key, message)) return
         if (client?.respondError(id, "User cancelled remote interaction") == true) { responding.add(key); renderApproval() }
     }
-    private fun isPermission(message: JSONObject): Boolean = message.string("method") in setOf("item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval")
+    private fun isPermission(message: JSONObject): Boolean = ApprovalFilter.isPermissionRequest(message)
 
     private fun toggleDevices() {
         devicesExpanded = !devicesExpanded
