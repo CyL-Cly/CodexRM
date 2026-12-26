@@ -3,5 +3,5 @@
 package release
 
 // Increase VersionCode for every published Windows client update.
-const VersionCode int64 = 61
-const VersionName = "1.7.10"
+const VersionCode int64 = 62
+const VersionName = "1.7.11"
