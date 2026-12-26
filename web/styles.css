@@ -422,10 +422,24 @@ svg {
 .workspace-row.expanded .workspace-button {
   color: var(--text);
 }
-.workspace-button > span:last-child {
+.workspace-label {
+  min-width: 0;
+}
+.workspace-label > span {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.workspace-label small {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  text-wrap: balance;
 }
 .workspace-button svg {
   width: 15px;

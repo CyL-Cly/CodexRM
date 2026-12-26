@@ -1538,6 +1538,55 @@ test("discover every cwd, merge Windows aliases, sort folders and chats by updat
   assert.deepEqual(Array.from(groups[0].threads, (t) => t.id), ["new", "old"]);
 });
 
+test("workspace totals include archives and survive filtering, folding and a background turn", async () => {
+  const { app, context, elements } = loadApp();
+  app.state.selected = "device";
+  app.state.online = true;
+  app.state.info = { os: "windows", workspaceTokenUsage: true };
+  app.state.workspaces = [{ name: "Empty", path: "C:/empty" }];
+  let total = 3000000070;
+  const batches = [];
+  context.rpc = async (method, params) => {
+    if (method === "thread/list") return { data: [
+      { id: "a", name: "visible", cwd: "C:/app", updatedAt: 20 },
+      { id: "b", name: "hidden", cwd: "c:/APP/", updatedAt: 2 },
+    ] };
+    batches.push([method, ...params.paths]);
+    return { "C:/app": { totalTokens: total, archivedTokens: 50 }, "C:/empty": { totalTokens: 0, archivedTokens: 0 } };
+  };
+  await app.loadThreads();
+  await flush();
+  assert.deepEqual(batches, [["codexrm/workspace/tokenUsage", "C:/app", "C:/empty"]]);
+  const heading = (index = 0) => elements.get("workspaces").children[index].children[0].children[0];
+  assert.match(heading(1).innerHTML, /累计 0 Token/);
+  heading().onclick();
+  assert.match(heading().innerHTML, /累计 3,000,000,070 Token · 含归档 50/);
+  elements.get("search").value = "visible";
+  app.renderThreads();
+  assert.match(heading().innerHTML, /累计 3,000,000,070 Token/);
+  total++;
+  app.onEvent({ method: "turn/completed", params: { threadId: "a", turn: { id: "turn", status: "completed" } } });
+  await flush();
+  assert.match(heading().innerHTML, /累计 3,000,000,071 Token/);
+});
+
+test("late or unavailable workspace usage never becomes another device's total or zero", async () => {
+  const { app, context } = loadApp();
+  app.state.online = true;
+  app.state.info = { workspaceTokenUsage: true };
+  app.state.workspaces = [{ name: "A", path: "/app" }];
+  const late = deferred();
+  context.rpc = () => late.promise;
+  const first = context.refreshWorkspaceUsage();
+  app.state.generation++;
+  late.resolve({ "/app": { totalTokens: 123 } });
+  await first;
+  assert.equal(app.state.workspaceUsage.size, 0);
+  context.rpc = async () => { throw new Error("unavailable"); };
+  await context.refreshWorkspaceUsage();
+  assert.equal(app.state.workspaceUsage.size, 0);
+});
+
 test("folders over 15 show their 10 most recently active chats and reveal older chats independently", () => {
   const { app, elements } = loadApp();
   app.state.selected = "device-a";

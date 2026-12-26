@@ -1,4 +1,4 @@
-import { renderChatMarkdown } from "./chat-markdown.js?v=20261226-1";
+import { renderChatMarkdown } from "./chat-markdown.js?v=20261226-2";
 
 const $ = (id) => document.getElementById(id);
 const paths = {
@@ -117,6 +117,8 @@ const state = {
   attachmentDrafts: readStorage("codexrm.attachments.v1", {}),
   attachmentCache: new Map(),
   workspaces: [],
+  workspaceUsage: new Map(),
+  workspaceUsageVersion: 0,
   threadListVersion: 0,
   threadListLoading: false,
   archivingThreads: new Set(),
@@ -1348,7 +1350,7 @@ function clientSocketURL() {
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   return url;
 }
-const secureRelayModule = () => import("./secure-relay.js?v=20261226-1");
+const secureRelayModule = () => import("./secure-relay.js?v=20261226-2");
 function connect({ reconnect = false } = {}) {
   if (state.backgroundSuspended && document.visibilityState === "hidden") return;
   state.backgroundSuspended = false;
@@ -1729,12 +1731,34 @@ async function loadThreads(more = false) {
       if (cursor && seen.has(cursor)) throw new Error("会话分页游标重复，请刷新重试");
       if (cursor) seen.add(cursor);
     } while (cursor);
+    refreshWorkspaceUsage();
   } finally {
     if (active()) {
       state.threadListLoading = false;
       renderThreads();
     }
   }
+}
+async function refreshWorkspaceUsage() {
+  if (!state.info?.workspaceTokenUsage || !state.online) return;
+  const generation = state.generation;
+  const version = ++state.workspaceUsageVersion;
+  const paths = workspaceGroups().map((w) => w.path).filter(Boolean);
+  if (!paths.length) return;
+  const result = await rpc("codexrm/workspace/tokenUsage", { paths }, 8000).catch(() => null);
+  if (generation !== state.generation || version !== state.workspaceUsageVersion) return;
+  const usage = new Map();
+  for (const path of paths) {
+    const row = result?.[path];
+    if (!Number.isSafeInteger(row?.totalTokens) || row.totalTokens < 0) continue;
+    let label = `累计 ${row.totalTokens.toLocaleString("zh-CN")} Token`;
+    if (Number.isSafeInteger(row.archivedTokens) && row.archivedTokens > 0)
+      label += ` · 含归档 ${row.archivedTokens.toLocaleString("zh-CN")}`;
+    usage.set(pathKey(path), label);
+  }
+  if (usage.size === state.workspaceUsage.size && [...usage].every(([key, value]) => state.workspaceUsage.get(key) === value)) return;
+  state.workspaceUsage = usage;
+  renderThreads();
 }
 function title(thread) {
   return thread?.name || thread?.preview?.split("\n")[0] || "新会话";
@@ -1833,6 +1857,7 @@ function removeArchivedThread(id, deleted = false) {
   for (const [key, request] of state.requests)
     if (request.params?.threadId === id) state.requests.delete(key);
   if (state.current?.id === id) newChat(false, true);
+  refreshWorkspaceUsage();
   renderThreads();
   renderApprovals();
 }
@@ -1910,7 +1935,9 @@ function renderThreads() {
     toggle.dataset.focusId = `workspace:${key}`;
     toggle.title = w.path || w.name;
     toggle.setAttribute("aria-expanded", String(expanded));
-    toggle.innerHTML = `<span class="workspace-caret">${icon("chevron")}</span>${icon("folder")}<span>${escapeHTML(w.name)} (${w.threads.length})</span>`;
+    const usage = state.workspaceUsage.get(key);
+    toggle.innerHTML = `<span class="workspace-caret">${icon("chevron")}</span>${icon("folder")}
+      <span class="workspace-label"><span>${escapeHTML(w.name)} (${w.threads.length})</span>${usage ? `<small>${escapeHTML(usage)}</small>` : ""}</span>`;
     toggle.onclick = () => {
       workspaceView().collapsed[key] = expanded;
       saveWorkspaceView();
@@ -2124,6 +2151,8 @@ function resetView() {
   state.requests.clear();
   state.info = null;
   state.workspaces = [];
+  state.workspaceUsage.clear();
+  state.workspaceUsageVersion++;
   state.cursor = null;
   state.threadListVersion++;
   state.threadListLoading = false;
@@ -2803,6 +2832,7 @@ function onEvent(msg) {
   }
   if (method === "error" && !p.willRetry) reportResult(threadID, p.turnId, "failed");
   if (method === "turn/completed") {
+    refreshWorkspaceUsage();
     reportResult(threadID, p.turn.id, p.turn.status);
     for (const [id, req] of state.requests)
       if (req.params?.threadId === threadID && req.params?.turnId === p.turn.id &&

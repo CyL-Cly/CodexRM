@@ -75,7 +75,7 @@ func visualizationPathKey(path string) string {
 	return key
 }
 
-func visualizationCodexHome() string {
+func localCodexHome() string {
 	home := os.Getenv("CODEX_HOME")
 	if home == "" {
 		user, err := os.UserHomeDir()
@@ -120,7 +120,7 @@ func (a *Agent) readVisualization(ctx context.Context, app *appserver.Client, pa
 		return nil, errVisualizationFile
 	}
 
-	home := visualizationCodexHome()
+	home := localCodexHome()
 	realHome, _ := filepath.EvalSymlinks(home)
 	if home == "" {
 		realHome = ""

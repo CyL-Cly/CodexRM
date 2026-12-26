@@ -280,6 +280,8 @@ internal class MainActivity : ComponentActivity() {
     private var threadListVersion = 0
     private val deletingThreads = HashSet<String>()
     private var workspaces = listOf<Workspace>()
+    private var workspaceUsage = emptyMap<String, String>()
+    private var workspaceUsageVersion = 0
     private var modelCatalog = ModelCatalog()
     private var modelLoadSequence = 0
     private var modelCatalogLoaded = false
@@ -1418,6 +1420,7 @@ internal class MainActivity : ComponentActivity() {
         setOnClickListener {
             if (showSidebarWorkspaces == workspaces) return@setOnClickListener
             showSidebarWorkspaces = workspaces
+            refreshWorkspaceUsage()
             sidebarThreadLimit = 30
             sidebarScroll.scrollTo(0, 0)
             renderWorkspaces()
@@ -1429,6 +1432,7 @@ internal class MainActivity : ComponentActivity() {
     private fun openSidebar() {
         mainRoot.stopSidebarSwipe()
         sidebarOpen = true
+        refreshWorkspaceUsage()
         sidebar.requestFocus()
         WindowCompat.getInsetsController(window, sidebar).hide(WindowInsetsCompat.Type.ime())
         renderWorkspaces()
@@ -1683,6 +1687,25 @@ internal class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun refreshWorkspaceUsage() {
+        if (!showSidebarWorkspaces || !sidebarOpen || !online || !info.optBoolean("workspaceTokenUsage")) return
+        val owner = generation
+        val version = ++workspaceUsageVersion
+        val paths = (workspaces.asSequence().map { it.path } + threads.asSequence().map { it.cwd })
+            .filter { it.isNotEmpty() }.distinctBy(::pathKey).toList()
+        if (paths.isEmpty()) return
+        rpc("codexrm/workspace/tokenUsage", JSONObject().put("paths", JSONArray(paths))) { result, _ ->
+            if (!active(owner) || version != workspaceUsageVersion) return@rpc
+            val usage = paths.mapNotNull { path ->
+                workspaceUsageLabel(result?.optJSONObject(path))?.let { pathKey(path) to it }
+            }.toMap()
+            if (workspaceUsage != usage) {
+                workspaceUsage = usage
+                if (showSidebarWorkspaces) renderWorkspaces()
+            }
+        }
+    }
+
     private fun loadThreads(
         currentGeneration: Int = generation,
         cursor: String? = null,
@@ -1743,6 +1766,7 @@ internal class MainActivity : ComponentActivity() {
                 return@rpc
             }
             threadList.commit(staged)
+            refreshWorkspaceUsage()
             saveConversationIndex()
             threadListError = ""
             threadCursor = null
@@ -2092,6 +2116,8 @@ internal class MainActivity : ComponentActivity() {
         val cachedIndex = conversationCache.readIndex(currentAgent())
         if (cachedIndex != null) threadList.commit(cachedIndex.threads)
         workspaces = cachedIndex?.workspaces.orEmpty()
+        workspaceUsage = emptyMap()
+        workspaceUsageVersion++
         models = emptyList(); messageQueues.clear(); requests.clear(); requestScopes.clear()
         outboxOwnerAgentId = currentAgent()
         outbox = OutboxState(store.pendingSends(outboxOwnerAgentId)); activePendingSendId = ""
@@ -3481,6 +3507,7 @@ internal class MainActivity : ComponentActivity() {
             val updatedAt = System.currentTimeMillis() / 1000
             threadList.updateActivity(threadId, active = method == "turn/started", updatedAt = updatedAt, turnId = turn?.string("id").orEmpty())
             if (method == "turn/completed") {
+                refreshWorkspaceUsage()
                 saveConversationIndex()
                 outboxWaitUntil.remove(OutboxTarget(threadId, ""))
                 if (threadId.isNotEmpty() && threadId != currentThreadId) scheduleOutboxDrain()
@@ -4294,9 +4321,17 @@ internal class MainActivity : ComponentActivity() {
                 setOnLongClickListener { openWorkspaceFiles(group.path, group.threads.firstOrNull()?.id.orEmpty()) }
                 addView(IconView(context, if (expanded) "chevron" else "right", Ui.MUTED), LinearLayout.LayoutParams(Ui.dp(context, 16), Ui.dp(context, 16)))
                 addView(IconView(context, "folder", Ui.MUTED), LinearLayout.LayoutParams(Ui.dp(context, 17), Ui.dp(context, 17)))
-                addView(Ui.text(context, "${group.name} (${group.threads.size})", 12f, if (expanded) Ui.TEXT else Ui.MUTED).apply { maxLines = 1; setPadding(Ui.dp(context, 6), 0, 0, 0) }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                minimumHeight = Ui.dp(context, 48)
+                addView(Ui.column(context).apply {
+                    setPaddingRelative(Ui.dp(context, 6), Ui.dp(context, 5), 0, Ui.dp(context, 5))
+                    addView(Ui.text(context, "${group.name} (${group.threads.size})", 12f, if (expanded) Ui.TEXT else Ui.MUTED).apply {
+                        isSingleLine = true
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                    })
+                    if (group.path.isNotEmpty()) workspaceUsage[key]?.let { addView(Ui.text(context, it, 11f, Ui.MUTED)) }
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             }
-            heading.addView(toggle, LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1f))
+            heading.addView(toggle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             if (group.path.isNotEmpty()) {
                 heading.addView(Ui.iconButton(this, "plus", "在此工作区新建会话", 36) { selectWorkspace(group.path, showKeyboard = true) })
                 if (group.pinned) heading.addView(Ui.iconButton(this, "close", "取消固定工作区", 36) { removeWorkspace(group.path) })
@@ -4467,7 +4502,7 @@ internal class MainActivity : ComponentActivity() {
                 adding = false
                 if (result != null) {
                     if (dialog.isShowing && pathKey(path) != pathKey(currentCwd)) selectWorkspace(path)
-                    loadWorkspaces(pickerGeneration)
+                    loadWorkspaces(pickerGeneration) { refreshWorkspaceUsage() }
                     dialog.dismiss()
                     toast("工作区已添加")
                 } else {
