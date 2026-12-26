@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -16,6 +18,8 @@ internal class TaskMonitor : Service() {
     private class ActiveTurn(val id: String = "")
 
     private var client: CodexClient? = null
+    private var sharedListener: CodexClient.Listener? = null
+    private lateinit var owner: Device
     private val activeTurns = mutableMapOf<String, ActiveTurn>()
     private val handler = Handler(Looper.getMainLooper())
     private val verifyTasks = Runnable { verifyActiveTasks() }
@@ -26,25 +30,41 @@ internal class TaskMonitor : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val id = intent?.getStringExtra(DEVICE).orEmpty()
-        val device = DeviceStore(this).load().firstOrNull { it.agentId == id && enabled(this, id) }
-        val threads = intent?.getStringArrayExtra(ACTIVE_THREADS).orEmpty().filter { it.isNotEmpty() }
-        if (device == null || threads.isEmpty()) {
+        val device = DeviceStore(this).load().firstOrNull { it.agentId == id }
+        val threads = intent?.getStringArrayExtra(ACTIVE_THREADS).orEmpty().filter { it.isNotEmpty() && enabled(this, id) }
+        if (device == null || (threads.isEmpty() && shared == null)) {
             stopMonitoring()
             return START_NOT_STICKY
         }
         if (client != null) return START_NOT_STICKY
+        owner = device
         threads.forEach { activeTurns[it] = ActiveTurn() }
         runningMonitor = this
         notifications.createNotificationChannel(NotificationChannel(STATUS, "后台任务监听", NotificationManager.IMPORTANCE_LOW))
         notifications.createNotificationChannel(NotificationChannel(EVENTS, "任务提醒", NotificationManager.IMPORTANCE_DEFAULT))
-        startForeground(1, Notification.Builder(this, STATUS)
+        startMonitoring()
+        return START_NOT_STICKY
+    }
+
+    private fun startMonitoring() {
+        val device = owner
+        val title = when {
+            shared?.syncingClipboard == true -> "正在通过局域网同步剪贴板"
+            shared != null -> "正在保持 P2P 直连"
+            else -> "正在监听 Codex 任务"
+        }
+        val notification = Notification.Builder(this, STATUS)
             .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
-            .setContentTitle("正在监听 Codex 任务")
+            .setContentTitle(title)
             .setContentText(device.displayName)
             .setContentIntent(open(device, ""))
             .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setOngoing(true).build())
-        client = CodexClient(this, device, object : CodexClient.Listener {
+            .setOngoing(true).build()
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(1, notification, if (shared != null) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                else ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else startForeground(1, notification)
+        val listener = object : CodexClient.Listener {
             override fun onState(state: ConnectionState, agent: JSONObject?) {
                 handler.removeCallbacks(verifyTasks)
                 if (state == ConnectionState.ONLINE) {
@@ -76,8 +96,16 @@ internal class TaskMonitor : Service() {
                     "thread/archived", "thread/deleted" -> finishTask(thread)
                 }
             }
-        }, relayOnly = true).also { it.start() }
-        return START_NOT_STICKY
+        }
+        val existing = shared
+        if (existing != null) {
+            // A second RM login for this phone would evict the existing P2P session.
+            client = existing
+            sharedListener = listener
+            if (activeTurns.isNotEmpty()) verifyActiveTasks()
+        } else {
+            client = CodexClient(this, device, listener, relayOnly = true).also { it.start() }
+        }
     }
 
     private fun notifyTaskEvent(device: Device, method: String, thread: String, id: String, turn: JSONObject) {
@@ -112,12 +140,12 @@ internal class TaskMonitor : Service() {
                 }
             }
         }
-        if (client === connection) handler.postDelayed(verifyTasks, 15_000L)
+        if (client === connection && activeTurns.isNotEmpty()) handler.postDelayed(verifyTasks, 15_000L)
     }
 
     private fun finishTask(thread: String) {
         activeTurns.remove(thread)
-        if (activeTurns.isEmpty()) stopMonitoring()
+        if (activeTurns.isEmpty() && sharedListener == null) stopMonitoring()
     }
 
     private fun stopMonitoring() {
@@ -145,7 +173,8 @@ internal class TaskMonitor : Service() {
         activeTurns.clear()
         val connection = client
         client = null
-        connection?.stop()
+        if (sharedListener == null) connection?.stop()
+        sharedListener = null
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
@@ -157,8 +186,36 @@ internal class TaskMonitor : Service() {
         private const val STATUS = "task-monitor"
         private const val EVENTS = "task-events"
         private var runningMonitor: TaskMonitor? = null
+        private var shared: CodexClient? = null
+
+        fun holding(connection: CodexClient?) = connection != null && shared === connection
+
+        fun start(context: Context, device: String, threads: Set<String>, clipboard: CodexClient?) {
+            if (threads.isEmpty() && clipboard == null) return
+            shared = clipboard
+            val intent = Intent(context, TaskMonitor::class.java)
+                .putExtra(DEVICE, device).putExtra(ACTIVE_THREADS, threads.toTypedArray())
+            runCatching { context.startForegroundService(intent) }.onFailure { shared = null }
+        }
+
+        fun forward(connection: CodexClient?, message: JSONObject) {
+            val monitor = runningMonitor ?: return
+            if (holding(connection) && monitor.activeTurns.isNotEmpty()) monitor.sharedListener?.onRpcEvent(message)
+        }
+
+        fun release(connection: CodexClient?) {
+            if (!holding(connection)) return
+            shared = null
+            val monitor = runningMonitor ?: return
+            if (monitor.sharedListener == null) return
+            monitor.handler.removeCallbacks(monitor.verifyTasks)
+            monitor.client = null
+            monitor.sharedListener = null
+            if (monitor.activeTurns.isEmpty()) monitor.stopMonitoring() else monitor.startMonitoring()
+        }
 
         fun stop(context: Context) {
+            shared = null
             runningMonitor?.closeClient()
             context.stopService(Intent(context, TaskMonitor::class.java))
         }

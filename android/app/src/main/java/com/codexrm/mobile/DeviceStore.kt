@@ -49,6 +49,12 @@ internal class DeviceStore(context: Context) {
         get() = uiPrefs.getBoolean("share_to_new_draft", false)
         set(value) = uiPrefs.edit().putBoolean("share_to_new_draft", value).apply()
 
+    fun syncClipboard(clientId: String) = uiPrefs.getBoolean("sync_clipboard.$clientId", false)
+
+    fun setSyncClipboard(clientId: String, enabled: Boolean) {
+        uiPrefs.edit().putBoolean("sync_clipboard.$clientId", enabled).apply()
+    }
+
     var darkThemeMode: DarkThemeMode
         get() = DarkThemeMode.fromPreference(
             uiPrefs.getString("dark_theme_mode", null),
@@ -108,6 +114,7 @@ internal class DeviceStore(context: Context) {
 
     // Like the device list, the revocation queue is accessed only on the main thread.
     fun saveRemoval(devices: List<Device>, removed: Device) {
+        uiPrefs.edit().remove("sync_clipboard.${removed.clientId}").apply()
         val pending = PendingDeviceRevocation(removed.serverUrl, removed.token)
         // Remove the pairing and retain only its relay URL and old token in the same transaction.
         securePrefs.edit().putString("devices", encodeDevices(devices))

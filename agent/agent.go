@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/CyL-Cly/CodexRM/internal/appserver"
+	"github.com/CyL-Cly/CodexRM/internal/clipboard"
 	"github.com/CyL-Cly/CodexRM/internal/desktop"
 	"github.com/CyL-Cly/CodexRM/internal/release"
 	"github.com/CyL-Cly/CodexRM/protocol"
@@ -869,7 +870,7 @@ func (a *Agent) handle(ctx context.Context, app *appserver.Client, send sendEnve
 			}
 		}
 		canCloseDesktop := env.ClientKind != protocol.ClientKindRobot && a.supportsCodexDesktopClose()
-		a.respond(send, env, mustJSON(map[string]any{"name": a.cfg.Name, "cwd": a.cfg.Cwd, "mock": a.cfg.Mock, "version": release.VersionName, "os": runtime.GOOS, "workspaces": true, "threadSnapshots": true, "inlineVisualizations": a.supportsDirectFiles(), "conversationTools": true, "threadDelete": a.cfg.ThreadDelete, "threadFork": a.cfg.ThreadFork, "providerModels": true, "providerManagement": a.supportsProviderManagement(), "sameModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "", "threadModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "" && a.cfg.DataDir != "", "messageQueue": true, "images": true, "directFiles": a.allowsFileManagement(), "computerFiles": a.allowsFileManagement(), "mentionedFileDownloads": a.supportsDirectFiles(), "attachments": map[string]any{"maxSize": attachmentMaxSize, "chunkSize": attachmentChunkSize, "relayImages": true, "relayHistoryImages": a.supportsDirectFiles()}, "phoneTransfer": true, "phoneTransferBatches": desktop.ReceivesFiles, "desktopShare": a.cfg.AllowFileManagement && desktop.ReceivesFiles, "remoteUpdate": a.cfg.CheckForUpdate != nil, "closeCodexDesktop": canCloseDesktop, "forceCloseCodexDesktop": canCloseDesktop, "transport": map[bool]string{true: "websocket", false: "stdio"}[a.cfg.AppServerURL != ""]}), nil)
+		a.respond(send, env, mustJSON(map[string]any{"name": a.cfg.Name, "cwd": a.cfg.Cwd, "mock": a.cfg.Mock, "version": release.VersionName, "os": runtime.GOOS, "workspaces": true, "threadSnapshots": true, "inlineVisualizations": a.supportsDirectFiles(), "conversationTools": true, "threadDelete": a.cfg.ThreadDelete, "threadFork": a.cfg.ThreadFork, "providerModels": true, "providerManagement": a.supportsProviderManagement(), "sameModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "", "threadModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "" && a.cfg.DataDir != "", "messageQueue": true, "images": true, "directFiles": a.allowsFileManagement(), "computerFiles": a.allowsFileManagement(), "mentionedFileDownloads": a.supportsDirectFiles(), "attachments": map[string]any{"maxSize": attachmentMaxSize, "chunkSize": attachmentChunkSize, "relayImages": true, "relayHistoryImages": a.supportsDirectFiles()}, "lanClipboard": clipboard.Available(), "phoneTransfer": true, "phoneTransferBatches": desktop.ReceivesFiles, "desktopShare": a.cfg.AllowFileManagement && desktop.ReceivesFiles, "remoteUpdate": a.cfg.CheckForUpdate != nil, "closeCodexDesktop": canCloseDesktop, "forceCloseCodexDesktop": canCloseDesktop, "transport": map[bool]string{true: "websocket", false: "stdio"}[a.cfg.AppServerURL != ""]}), nil)
 		a.mu.Lock()
 		pending := []approval{}
 		for _, p := range a.approvals {
