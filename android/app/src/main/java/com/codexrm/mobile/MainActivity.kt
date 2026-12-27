@@ -664,7 +664,7 @@ internal class MainActivity : ComponentActivity() {
             startActivityForResult(Intent(this, ScannerActivity::class.java), 42)
         }, matchWidth())
         card.addView(Ui.text(this, "设备配对码 / 完整配对链接", 12f, Ui.MUTED).apply { setPadding(0, Ui.dp(context, 22), 0, Ui.dp(context, 7)) })
-        val code = Ui.boxInput(this, "rm2.?").apply {
+        val code = Ui.boxInput(this, "rm2.…").apply {
             typeface = android.graphics.Typeface.MONOSPACE
             gravity = Gravity.CENTER
         }
