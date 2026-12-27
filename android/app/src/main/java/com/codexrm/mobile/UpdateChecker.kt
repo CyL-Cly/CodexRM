@@ -15,6 +15,7 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody
@@ -23,16 +24,35 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.time.OffsetDateTime
 import java.time.ZoneId
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 internal object UpdateChecker {
     const val MAX_PACKAGE_SIZE = 512L * 1024L * 1024L
     internal const val INSTALL_WAIT_NOTICE_MS = 20_000L
+    internal const val MAX_MANIFEST_RETRIES = 2
     private const val MAX_MANIFEST_SIZE = 1024 * 1024
+    private const val STALE_STAGING_MS = 24L * 60L * 60L * 1000L
     private val main by lazy { Handler(Looper.getMainLooper()) }
-    private val updateClient by lazy { Network.client.newBuilder().followSslRedirects(false).build() }
+    private val updateClient by lazy {
+        Network.client.newBuilder()
+            .followSslRedirects(false)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+    private val manifestClient by lazy {
+        updateClient.newBuilder()
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(45, TimeUnit.SECONDS)
+            .addInterceptor(object : Interceptor {
+                override fun intercept(chain: Interceptor.Chain): Response = interceptManifestFetch(chain)
+            })
+            .build()
+    }
     private val manifestUrl = updateEndpoint(BuildConfig.DEFAULT_UPDATE_SERVER, "android-update.json")
     private val historyUrl = updateEndpoint(BuildConfig.DEFAULT_UPDATE_SERVER, "release-history.json")
     val isAvailable: Boolean get() = manifestUrl != null
@@ -44,7 +64,9 @@ internal object UpdateChecker {
         val downloadUrl: String,
         val fileSize: Long,
         val sha256: String,
-    )
+    ) {
+        fun isNewerThan(currentVersionCode: Long): Boolean = versionCode > currentVersionCode
+    }
 
     @Suppress("DEPRECATION")
     fun currentVersionCode(context: Context): Long =
@@ -98,12 +120,18 @@ internal object UpdateChecker {
         if (!value.startsWith("https://", ignoreCase = true) || value.any { it == '\\' || it.isWhitespace() }) return null
         val url = value.toHttpUrlOrNull() ?: return null
         if (url.encodedQuery != null || url.encodedFragment != null ||
+            url.username.isNotEmpty() || url.password.isNotEmpty() ||
             '@' in value.substringAfter("://").substringBefore('/')) return null
         return url.toString().trimEnd('/')
     }
 
-    internal fun updateEndpoint(server: String, file: String): String? =
-        normalizeUpdateServer(server)?.takeIf(String::isNotEmpty)?.let { "$it/$file" }
+    internal fun updateEndpoint(server: String, file: String): String? {
+        val name = file.trim().removePrefix("/")
+        if (name.isEmpty()) return null
+        return normalizeUpdateServer(server)?.takeIf(String::isNotEmpty)?.let { base ->
+            if (base.endsWith("/$name")) base else "$base/$name"
+        }
+    }
 
     fun fetchLatest(callback: (VersionInfo?, ApiException?) -> Unit): Call {
         val url = checkNotNull(manifestUrl)
@@ -113,8 +141,44 @@ internal object UpdateChecker {
     fun fetchHistory(callback: (List<ReleaseNote>?, ApiException?) -> Unit): Call =
         fetchJson(checkNotNull(historyUrl), ::parseHistory, callback)
 
+    internal fun isTransientUpdateStatus(status: Int): Boolean =
+        status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+
+    internal fun isRetryableUpdateError(error: Throwable): Boolean =
+        error is IOException && error !is SSLException
+
+    private fun interceptManifestFetch(chain: Interceptor.Chain): Response {
+        var attempt = 0
+        while (true) {
+            if (chain.call().isCanceled()) throw IOException("已取消检查更新")
+            try {
+                val response = chain.proceed(chain.request())
+                if (attempt >= MAX_MANIFEST_RETRIES || !isTransientUpdateStatus(response.code)) {
+                    return response
+                }
+                response.close()
+            } catch (error: IOException) {
+                if (chain.call().isCanceled() || Thread.currentThread().isInterrupted ||
+                    attempt >= MAX_MANIFEST_RETRIES || !isRetryableUpdateError(error)
+                ) throw error
+            }
+            attempt++
+            if (!sleepBeforeManifestRetry(chain, attempt)) throw IOException("已取消检查更新")
+        }
+    }
+
+    private fun sleepBeforeManifestRetry(chain: Interceptor.Chain, attempt: Int): Boolean {
+        try {
+            Thread.sleep(250L * attempt)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return false
+        }
+        return !chain.call().isCanceled()
+    }
+
     internal fun parseHistory(text: String): List<ReleaseNote> {
-        val history = JSONObject(text)
+        val history = JSONObject(text.removePrefix("\uFEFF"))
         require(history.optInt("schemaVersion") == 1) { "无法识别更新日志格式" }
         val releases = history.getJSONArray("releases")
         return (0 until releases.length()).mapNotNull { index ->
@@ -129,7 +193,7 @@ internal object UpdateChecker {
     }
 
     private fun <T> fetchJson(url: String, parse: (String) -> T, callback: (T?, ApiException?) -> Unit): Call {
-        val call = updateClient.newCall(
+        val call = manifestClient.newCall(
             Request.Builder()
                 .url(url)
                 .header("Accept", "application/json")
@@ -138,7 +202,13 @@ internal object UpdateChecker {
         )
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                main.post { callback(null, ApiException(e.message ?: "网络连接失败")) }
+                if (call.isCanceled()) return
+                val message = when (e) {
+                    is SocketTimeoutException -> "连接更新服务器超时，请检查网络后重试"
+                    is SSLException -> "与更新服务器的 HTTPS 安全连接失败"
+                    else -> "无法连接更新服务器：${e.message ?: "网络连接失败"}"
+                }
+                main.post { if (!call.isCanceled()) callback(null, ApiException(message)) }
             }
 
             override fun onResponse(call: Call, response: Response) {
@@ -148,15 +218,18 @@ internal object UpdateChecker {
                         parse(readManifest(it.body))
                     }
                 }
+                if (call.isCanceled()) return
                 main.post {
-                    result.fold(
-                        onSuccess = { callback(it, null) },
-                        onFailure = {
-                            val error = it as? ApiException
-                                ?: ApiException("更新数据无效：${it.message ?: "无法解析"}")
-                            callback(null, error)
-                        },
-                    )
+                    if (!call.isCanceled()) {
+                        result.fold(
+                            onSuccess = { callback(it, null) },
+                            onFailure = {
+                                val error = it as? ApiException
+                                    ?: ApiException("更新数据无效：${it.message ?: "无法解析"}")
+                                callback(null, error)
+                            },
+                        )
+                    }
                 }
             }
         })
@@ -167,8 +240,9 @@ internal object UpdateChecker {
         text: String,
         manifestUrl: String,
     ): VersionInfo {
-        require(text.length <= MAX_MANIFEST_SIZE) { "更新清单超过 1 MiB" }
-        val json = JSONObject(text)
+        val cleanText = text.removePrefix("\uFEFF")
+        require(cleanText.toByteArray(Charsets.UTF_8).size <= MAX_MANIFEST_SIZE) { "更新清单超过 1 MiB" }
+        val json = JSONObject(cleanText)
         val versionCode = json.optLong("versionCode", 0L)
         val versionName = json.optString("versionName", "").trim()
         val rawDownloadUrl = json.optString("downloadUrl", "").trim()
@@ -209,7 +283,8 @@ internal object UpdateChecker {
         )
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                main.post { onComplete(null, ApiException(e.message ?: "下载连接失败")) }
+                if (call.isCanceled()) return
+                main.post { if (!call.isCanceled()) onComplete(null, ApiException(e.message ?: "下载连接失败")) }
             }
 
             override fun onResponse(call: Call, response: Response) {
@@ -219,6 +294,7 @@ internal object UpdateChecker {
                     response.use {
                         if (!it.isSuccessful) throw ApiException("下载服务器返回 HTTP ${it.code}", it.code)
                         if (!directory.exists() && !directory.mkdirs()) throw IOException("无法创建更新缓存目录")
+                        cleanStaleStagingFiles(directory)
                         if (!it.request.url.isHttps) throw IOException("安装包下载重定向到了非 HTTPS 地址")
                         val staged = File.createTempFile("staging-${info.versionCode}-", ".apk", directory)
                         partial = staged
@@ -234,23 +310,41 @@ internal object UpdateChecker {
                         }
                         validateArchive(context, staged, info)
                         if (call.isCanceled()) throw IOException("已取消下载")
-                        if (!staged.renameTo(target)) throw IOException("无法保存已校验的安装包")
+                        if (!staged.renameTo(target)) {
+                            if (target.exists()) target.delete()
+                            if (!staged.renameTo(target)) throw IOException("无法保存已校验的安装包")
+                        }
+                        partial = null
                         target
                     }
                 }
                 partial?.delete()
+                if (call.isCanceled()) return
                 main.post {
-                    result.fold(
-                        onSuccess = { onComplete(it, null) },
-                        onFailure = {
-                            val error = it as? ApiException ?: ApiException(it.message ?: "安装包下载失败")
-                            onComplete(null, error)
-                        },
-                    )
+                    if (!call.isCanceled()) {
+                        result.fold(
+                            onSuccess = { onComplete(it, null) },
+                            onFailure = {
+                                val error = it as? ApiException ?: ApiException(it.message ?: "安装包下载失败")
+                                onComplete(null, error)
+                            },
+                        )
+                    }
                 }
             }
         })
         return call
+    }
+
+    private fun cleanStaleStagingFiles(directory: File) {
+        val now = System.currentTimeMillis()
+        directory.listFiles()?.forEach { candidate ->
+            if (candidate.isFile && candidate.name.startsWith("staging-") && candidate.name.endsWith(".apk") &&
+                now - candidate.lastModified() > STALE_STAGING_MS
+            ) {
+                runCatching { candidate.delete() }
+            }
+        }
     }
 
     private fun readManifest(body: ResponseBody?): String {
@@ -342,6 +436,8 @@ internal object UpdateChecker {
     }
 
     fun install(context: Context, apk: File, info: VersionInfo, requestId: String, silent: Boolean) {
+        if (apk.length() != info.fileSize) throw IOException("安装包大小与清单不一致")
+        if (!sha256Hex(apk).equals(info.sha256, ignoreCase = true)) throw IOException("安装包 SHA-256 校验失败")
         validateArchive(context, apk, info)
         val targetPackage = context.packageName
         val installer = context.packageManager.packageInstaller

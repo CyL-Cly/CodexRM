@@ -45,6 +45,8 @@ internal class SettingsPage(
     private val appearance: ChatAppearance? = null,
     private val pickBackground: (AppearanceArea) -> Unit = {},
     private val reportBackground: (Boolean) -> Unit = {},
+    private val agentVersion: () -> String = { "" },
+    private val transportMode: () -> String = { "" },
 ) {
     data class Action(val title: String, val open: () -> Unit, val summary: (() -> String)? = null)
     data class Toggle(val title: String, val checked: () -> Boolean, val change: (Boolean) -> Unit, val summary: String? = null)
@@ -165,7 +167,27 @@ internal class SettingsPage(
     private val agentTitle get() = "电脑 Agent 设置"
 
     private fun showHome() = composePage(Page.HOME, "设置", ::dismiss) {
-        sections(Action(agentTitle, ::showAgentSettings) { deviceName })
+        sections(Action(agentTitle, ::showAgentSettings) { "$deviceName · ${routeLabel()}" })
+    }
+
+    private fun routeLabel(): String {
+        if (!direct()) return "RM 中继"
+        val label = transportModeLabel(transportMode().ifBlank { "p2p" })
+        return if (label == "RM 中继") "P2P 直连" else label
+    }
+
+    private fun polishAgentSections(groups: List<Section>): List<Section> = groups.map { section ->
+        val actions = section.actions.map { action ->
+            if (action.title != "检查并更新电脑 Agent") action
+            else action.copy(summary = {
+                agentUpdateSummary(
+                    version = agentVersion(),
+                    capabilityHint = outdatedAgentCapabilityHint(supported()),
+                    fallback = action.summary?.invoke(),
+                )
+            })
+        }
+        if (actions == section.actions) section else section.copy(actions = actions)
     }
 
     fun showOpenSourceLicenses() = composePage(Page.LICENSES, "开放源代码许可", ::showHome) {
@@ -202,7 +224,7 @@ internal class SettingsPage(
     }
 
     private fun showAgentSettings() = composePage(Page.AGENT, agentTitle, ::showHome) {
-        agentSections(Action("模型供应商", { loadCatalog() }) { deviceName })
+        polishAgentSections(agentSections(Action("模型供应商", { loadCatalog() }) { "$deviceName · ${routeLabel()}" }))
     }
 
     private fun composePage(
@@ -449,7 +471,7 @@ internal class SettingsPage(
             if (!dialog.isShowing || version != pageVersion) return@request
             if (result == null || error != null) {
                 content.removeAllViews()
-                note(error?.message ?: "无法加载模型供应商")
+                note(compactThreadError(error, "无法加载模型供应商"))
                 button("重试") { loadCatalog(open) }
                 return@request
             }
@@ -670,7 +692,7 @@ internal class SettingsPage(
                 showNativeProviderSettings(result)
             } else {
                 content.removeAllViews()
-                note(error?.message ?: "无法读取 Codex 配置")
+                note(compactThreadError(error, "无法读取 Codex 配置"))
                 button("重试") { loadNativeProviderSettings() }
             }
         }
@@ -732,7 +754,7 @@ internal class SettingsPage(
                         )
                         MiuixActionIcon("help", "$title：说明") {
                             MiuixDialog.Builder(activity).setTitle(title)
-                                .setMessage("如果选项开启会打开wss和远程压缩（Compact），这有助于加快响应和减少压缩上下文的Token消耗\n\n仅在接入地址支持这两项能力时开启。远程压缩配置需要 Codex CLI 0.162.0 或更高版本。")
+                                .setMessage("开启后启用 Responses WebSocket（WSS）和远程压缩（Compact），有助于加快响应并减少压缩上下文的 Token 消耗。此开关不会切换供应商或登录方式。\n\n仅在供应商接入地址支持这两项能力时开启；远程压缩需要 Codex CLI 0.162.0 或更高版本。")
                                 .setPositiveButton("确定", null).show()
                         }
                     }
@@ -776,7 +798,7 @@ internal class SettingsPage(
         ).also { content.addView(it, match(12)) }
         if (official) note("官方账号登录由电脑端 Codex 管理。")
         else {
-            note("修改现有接入地址或密钥需要 P2P 直连。保存后，选择该供应商即可使用更新后的接入配置。")
+            note(providerDirectEditNote(direct()))
             if (id.isNotEmpty() && initialBase.isEmpty()) note("现有地址未显示，留空可保留。")
         }
         val defaultModel = field("默认模型 ID（可选）", initialModel)
@@ -814,8 +836,8 @@ internal class SettingsPage(
             val apiKey = key?.text?.trim().orEmpty()
             val requiresDirect = apiKey.isNotEmpty() || id.isNotEmpty() && params.has("baseUrl")
             if (requiresDirect && !direct()) {
-                if (apiKey.isNotEmpty()) key?.error = "请等电脑 P2P 直连后再修改密钥"
-                else endpoint?.error = "请等电脑 P2P 直连后再修改接入地址"
+                if (apiKey.isNotEmpty()) key?.error = providerDirectRequiredError(isApiKey = true)
+                else endpoint?.error = providerDirectRequiredError(isApiKey = false)
                 (if (apiKey.isNotEmpty()) key else endpoint)?.focusInput()
                 return@button
             }
@@ -864,7 +886,7 @@ internal class SettingsPage(
         MiuixFieldView(activity, label, value, keyboardType).also { content.addView(it, match(12)) }
 
     private fun showError(error: Exception?) {
-        MiuixDialog.Builder(activity).setTitle("操作未完成").setMessage(error?.message ?: "操作失败，请重试")
+        MiuixDialog.Builder(activity).setTitle("操作未完成").setMessage(compactThreadError(error))
             .setPositiveButton("确定", null).show()
     }
 

@@ -12,7 +12,9 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 
@@ -51,12 +53,14 @@ internal class ChatHeaderSurface(
     }
 
     fun addHeader(header: LinearLayout) {
+        if (::header.isInitialized && this.header !== header) removeView(this.header)
+        (header.parent as? ViewGroup)?.removeView(header)
         this.header = header
-        addView(header, LayoutParams(-1, Ui.dp(context, HEIGHT_DP)))
+        addView(header, LayoutParams(-1, Ui.dp(context, HEIGHT_DP), Gravity.TOP))
     }
 
     override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
-        if (child === header && canvas.isHardwareAccelerated && blur != null && width > 0 && child.height > 0) {
+        if (::header.isInitialized && child === header && canvas.isHardwareAccelerated && blur != null && width > 0 && child.height > 0) {
             drawBlurredPills(canvas, drawingTime)
         }
         return super.drawChild(canvas, child, drawingTime)
@@ -78,11 +82,13 @@ internal class ChatHeaderSurface(
         pillPath.rewind()
         for (i in 0 until header.childCount) {
             val pill = header.getChildAt(i)
-            if (pill.visibility != View.VISIBLE) continue
+            if (pill.visibility != View.VISIBLE || pill.alpha <= 0f) continue
             val radius = pill.height / 2f
+            val tx = header.translationX + pill.translationX
+            val ty = header.translationY + pill.translationY
             pillPath.addRoundRect(
-                (header.left + pill.left).toFloat(), (header.top + pill.top).toFloat(),
-                (header.left + pill.right).toFloat(), (header.top + pill.bottom).toFloat(),
+                header.left + pill.left + tx, header.top + pill.top + ty,
+                header.left + pill.right + tx, header.top + pill.bottom + ty,
                 radius, radius, Path.Direction.CW,
             )
         }

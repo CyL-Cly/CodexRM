@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit
 
 internal class DeviceRevokeJob : JobService() {
     private val store by lazy { DeviceStore(this) }
-    private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
+    private val connectivity: ConnectivityManager? by lazy { getSystemService(ConnectivityManager::class.java) }
     private val handler = Handler(Looper.getMainLooper())
     private var active: JobParameters? = null
     private var call: Call? = null
@@ -28,29 +28,28 @@ internal class DeviceRevokeJob : JobService() {
         if (store.pendingRevocations().isEmpty()) return false
         active = params
         draining = true
+        val base = Network.client.newBuilder().callTimeout(15, TimeUnit.SECONDS)
         val client = params.network?.let { network ->
-            Network.client.newBuilder()
-                .socketFactory(network.socketFactory)
+            base.socketFactory(network.socketFactory)
                 .dns(object : Dns {
                     override fun lookup(hostname: String) = network.getAllByName(hostname).toList()
                 })
-                .callTimeout(15, TimeUnit.SECONDS)
                 .build()
-        }
+        } ?: base.build()
         handler.post { if (active === params) reportNext(params, client) }
         return true
     }
 
-    private fun reportNext(params: JobParameters, client: OkHttpClient?) {
+    private fun reportNext(params: JobParameters, client: OkHttpClient) {
         val pending = store.pendingRevocations().firstOrNull()
-        if (pending == null || client == null || !stillConnected(params)) {
+        if (pending == null || !stillConnected(params)) {
             finish(params, reschedule = pending != null)
             return
         }
         val done: (ApiException?) -> Unit = done@{ error ->
             if (active !== params) return@done
             call = null
-            when (revocationOutcome(error?.status, stillConnected = { stillConnected(params) })) {
+            when (val outcome = revocationOutcome(error?.status, stillConnected = { stillConnected(params) })) {
                 RevocationOutcome.WAIT_FOR_NETWORK -> {
                     finish(params, reschedule = true)
                     return@done
@@ -58,7 +57,7 @@ internal class DeviceRevokeJob : JobService() {
                 RevocationOutcome.DONE -> store.finishRevocation(pending, failed = false)
                 RevocationOutcome.FAILED -> {
                     store.finishRevocation(pending, failed = true)
-                    onFailure?.invoke()
+                    if (shouldReportRevocationFailure(outcome)) onFailure?.invoke()
                 }
             }
             handler.post { if (active === params) reportNext(params, client) }
@@ -66,13 +65,14 @@ internal class DeviceRevokeJob : JobService() {
         try {
             call = Network.request(pending.serverUrl, "/api/v1/client/revoke", pending.token, JSONObject(), client) { _, error -> done(error) }
         } catch (_: IllegalArgumentException) {
-            done(ApiException("解除授权请求无效"))
+            // A malformed endpoint is terminal, not an offline condition to retry forever.
+            done(ApiException("解除授权请求无效", 400))
         }
     }
 
     private fun stillConnected(params: JobParameters): Boolean =
-        params.network?.let { connectivity.getNetworkCapabilities(it) }
-            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        params.network?.let { connectivity?.getNetworkCapabilities(it) }
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
 
     private fun finish(params: JobParameters, reschedule: Boolean) {
         active = null
@@ -107,7 +107,9 @@ internal class DeviceRevokeJob : JobService() {
                     if (expedited == JobScheduler.RESULT_SUCCESS) return true
                     job.setExpedited(false)
                 }
-                scheduler.schedule(job.build()) == JobScheduler.RESULT_SUCCESS
+                scheduler.schedule(
+                    job.setBackoffCriteria(30_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL).build(),
+                ) == JobScheduler.RESULT_SUCCESS
             }.getOrDefault(false)
         }
     }

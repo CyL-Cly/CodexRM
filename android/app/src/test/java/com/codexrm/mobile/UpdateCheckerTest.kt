@@ -2,9 +2,14 @@ package com.codexrm.mobile
 
 import android.content.pm.PackageInstaller
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.IOException
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
+import javax.net.ssl.SSLException
 
 class UpdateCheckerTest {
     private val validManifest = """
@@ -193,6 +198,95 @@ class UpdateCheckerTest {
                 interactiveAlreadyStarted = false,
             ),
         )
+    }
+
+    @Test fun manifest90IsDetectedAsNewerThanInstalled87() {
+        val sha = "30e3f40cbecbedfdd39765940ea940d76b70a7470686f80c5558d16897826d55"
+        val manifest = """
+            {
+              "versionCode": 90,
+              "versionName": "1.7.12",
+              "downloadUrl": "https://cdn.example.com/f/public/CodexRM.apk",
+              "releaseNotes": "可靠性修复",
+              "fileSize": 12562409,
+              "sha256": "${sha.uppercase()}"
+            }
+        """.trimIndent()
+        val info = UpdateChecker.parseManifest(manifest, "https://updates.example/android-update.json")
+        assertEquals(90L, info.versionCode)
+        assertEquals("1.7.12", info.versionName)
+        assertEquals(12562409L, info.fileSize)
+        assertEquals(sha, info.sha256)
+        assertTrue(info.isNewerThan(87L))
+        assertFalse(info.isNewerThan(90L))
+        assertFalse(info.isNewerThan(91L))
+
+        val older = UpdateChecker.parseManifest(
+            manifest.replace("\"versionCode\": 90", "\"versionCode\": 87"),
+            manifestUrl,
+        )
+        assertEquals(87L, older.versionCode)
+        assertFalse(older.isNewerThan(87L))
+        assertEquals("https://updates.example/base/updates/CodexRM.apk",
+            UpdateChecker.parseManifest(validManifest, manifestUrl).downloadUrl)
+    }
+
+    @Test fun manifestsWithUtf8BomParseLikeServerUpdater() {
+        val info = UpdateChecker.parseManifest("\uFEFF$validManifest", manifestUrl)
+        assertEquals(4L, info.versionCode)
+        val history = UpdateChecker.parseHistory(
+            "\uFEFF{\"schemaVersion\":1,\"releases\":[{\"platform\":\"android\",\"versionName\":\"1.7.12\",\"publishedAt\":\"2026-12-26T10:00:00Z\",\"releaseNotes\":\"修复\"}]}",
+        )
+        assertEquals(listOf("1.7.12"), history.map { it.versionName })
+    }
+
+    @Test fun malformedOrInvalidManifestsFailWithClearReasons() {
+        val zeroVersion = assertIllegalArg {
+            UpdateChecker.parseManifest(validManifest.replace("\"versionCode\": 4", "\"versionCode\": 0"), manifestUrl)
+        }
+        assertEquals("缺少有效的版本号", zeroVersion.message)
+        val badSize = assertIllegalArg { UpdateChecker.parseManifest(validManifest.replace("123456", "0"), manifestUrl) }
+        assertTrue(badSize.message!!.contains("大小"))
+        val httpDownload = assertIllegalArg {
+            UpdateChecker.parseManifest(validManifest.replace("updates/CodexRM.apk", "http://updates.example/a.apk"), manifestUrl)
+        }
+        assertEquals("安装包下载必须使用 HTTPS", httpDownload.message)
+        val oversized = assertIllegalArg { UpdateChecker.parseManifest(" ".repeat(1024 * 1024 + 1), manifestUrl) }
+        assertEquals("更新清单超过 1 MiB", oversized.message)
+    }
+
+    @Test fun updateEndpointIsIdempotentAndHandlesTrimmedFileNames() {
+        assertEquals("https://updates.example/android-update.json",
+            UpdateChecker.updateEndpoint("https://updates.example/android-update.json", "android-update.json"))
+        assertEquals("https://updates.example/base/android-update.json",
+            UpdateChecker.updateEndpoint("https://updates.example/base/", " /android-update.json "))
+        assertEquals(null, UpdateChecker.updateEndpoint("https://updates.example/base", " "))
+        assertEquals("https://updates.example/base",
+            UpdateChecker.normalizeUpdateServer("HTTPS://updates.example/base/"))
+        assertEquals(null, UpdateChecker.normalizeUpdateServer("https://user%40name@updates.example/base"))
+    }
+
+    @Test fun transientRetryRulesNeverRetryPermanentClientOrTlsErrors() {
+        for (status in listOf(408, 429, 500, 502, 503, 504)) {
+            assertTrue("Expected transient status $status", UpdateChecker.isTransientUpdateStatus(status))
+        }
+        for (status in listOf(200, 304, 400, 401, 403, 404, 409, 410)) {
+            assertFalse("Must not retry status $status", UpdateChecker.isTransientUpdateStatus(status))
+        }
+        assertTrue(UpdateChecker.isRetryableUpdateError(IOException("connection reset")))
+        assertTrue(UpdateChecker.isRetryableUpdateError(SocketTimeoutException("timeout")))
+        assertFalse(UpdateChecker.isRetryableUpdateError(SSLException("untrusted certificate")))
+        assertFalse(UpdateChecker.isRetryableUpdateError(IllegalArgumentException("invalid url")))
+        assertTrue(UpdateChecker.MAX_MANIFEST_RETRIES in 1..3)
+    }
+
+    private fun assertIllegalArg(block: () -> Unit): IllegalArgumentException {
+        try {
+            block()
+        } catch (error: IllegalArgumentException) {
+            return error
+        }
+        throw AssertionError("Expected IllegalArgumentException")
     }
 
 }

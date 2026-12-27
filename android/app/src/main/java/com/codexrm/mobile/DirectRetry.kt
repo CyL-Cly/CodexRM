@@ -6,6 +6,8 @@ internal class DirectRetry {
     private var failures = 0
     private var suspendedForMapping = false
 
+    val consecutiveFailures: Int get() = failures
+
     fun delay(now: Long): Long? {
         if (suspendedForMapping) return null
         return (maxOf(relayReadyAt, retryAt) - now).coerceAtLeast(0)
@@ -20,6 +22,13 @@ internal class DirectRetry {
     }
 
     fun onNetworkChanged() {
+        suspendedForMapping = false
+        failures = 0
+        retryAt = 0
+    }
+
+    // Explicit user retry: clear failure cooldowns but keep RM's per-socket begin window.
+    fun onManualRetry() {
         suspendedForMapping = false
         failures = 0
         retryAt = 0
@@ -43,8 +52,10 @@ internal class DirectRetry {
         val delay = if (wasConnected) {
             1_000L
         } else {
-            val backoff = (4_000L shl failures).coerceAtMost(30_000L)
-            failures = (failures + 1).coerceAtMost(3)
+            // UDP-blocked networks fail every negotiation; grow cooldown well past RM's 20 s window.
+            val backoff = (INITIAL_BACKOFF_MS shl failures.coerceAtMost(MAX_BACKOFF_SHIFT))
+                .coerceAtMost(MAX_BACKOFF_MS)
+            failures = (failures + 1).coerceAtMost(MAX_TRACKED_FAILURES)
             backoff
         }
         retryAt = now + delay
@@ -59,5 +70,9 @@ internal class DirectRetry {
 
     private companion object {
         const val RELAY_WINDOW_MS = 20_000L
+        const val INITIAL_BACKOFF_MS = 4_000L
+        const val MAX_BACKOFF_MS = 300_000L
+        const val MAX_BACKOFF_SHIFT = 8
+        const val MAX_TRACKED_FAILURES = 30
     }
 }

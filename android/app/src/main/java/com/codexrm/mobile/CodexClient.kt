@@ -12,6 +12,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -27,6 +29,13 @@ private const val DIRECT_START_TIMEOUT_MS = 8_000L
 // Allow the start signal and a full native P2P negotiation (P2PAttempt in Go).
 private const val DESKTOP_SHARE_CONNECT_TIMEOUT_MS = 30_000L
 private const val DUAL_UNPREDICTABLE_NAT = "dual_unpredictable_nat"
+private const val WS_PROTOCOL_BASE = "codexrm"
+private const val WS_PROTOCOL_TOKEN_PREFIX = "codexrm.token."
+private const val WS_AUTH_BODY_PEEK_BYTES = 4_096L
+private const val WS_AUTH_CODE_SECURE_REPAIR = "secure_repair_required"
+private const val WS_AUTH_CODE_UNAUTHORIZED = "unauthorized"
+internal const val WS_BLANK_TOKEN_MESSAGE = "连接凭据为空，请重新扫码配对。"
+internal const val WS_INVALID_URL_MESSAGE = "服务器地址无效，无法建立连接，请检查配对地址。"
 
 internal enum class ConnectionState { CONNECTING, RECONNECTING, ONLINE, OFFLINE }
 internal class RpcOutcomeUnknown(message: String) : IOException(message)
@@ -39,6 +48,93 @@ internal fun decodeCodexRpcError(error: JSONObject): IOException {
     val message = error.string("message").ifEmpty { "Codex 请求失败" }
     val code = error.optInt("code")
     return if (code == RPC_OUTCOME_UNKNOWN) RpcOutcomeUnknown(message) else CodexRpcError(message, code)
+}
+
+private fun isRfc6455Token(value: String): Boolean {
+    if (value.isEmpty()) return false
+    for (c in value) {
+        val ok = c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c in "!#$%&'*+-.^_`|~"
+        if (!ok) return false
+    }
+    return true
+}
+
+private fun isBearerHeaderSafe(value: String): Boolean {
+    if (value.isEmpty()) return false
+    for (c in value) {
+        if (c.code < 0x21 || c.code > 0x7e) return false
+    }
+    return true
+}
+
+internal fun clientWebSocketRequest(serverUrl: String, token: String): Request? {
+    if (token.isBlank()) return null
+    val base = serverUrl.trimEnd('/').toHttpUrlOrNull() ?: return null
+    val url = base.newBuilder()
+        .addPathSegments("api/v1/client/ws")
+        .query(null)
+        .fragment(null)
+        .build()
+    val builder = Request.Builder().url(url)
+    if (isRfc6455Token(token)) {
+        // Server selects only "codexrm" in Sec-WebSocket-Protocol response; OkHttp does not reject it.
+        builder.header("Sec-WebSocket-Protocol", "$WS_PROTOCOL_BASE, $WS_PROTOCOL_TOKEN_PREFIX$token")
+    } else {
+        builder.header("Sec-WebSocket-Protocol", WS_PROTOCOL_BASE)
+        // Server bearerWithSource prefers Authorization header > subprotocol > query (never use query).
+        if (isBearerHeaderSafe(token)) builder.header("Authorization", "Bearer $token")
+    }
+    return builder.build()
+}
+
+internal data class RelaySocketFailure(
+    val stopRetrying: Boolean,
+    val code: String?,
+    val message: String?,
+)
+
+internal fun parseWsAuthErrorCode(body: String?): String {
+    if (!body.isNullOrBlank()) {
+        val json = runCatching { JSONObject(body) }.getOrNull()
+        when (json?.string("code")) {
+            WS_AUTH_CODE_SECURE_REPAIR -> return WS_AUTH_CODE_SECURE_REPAIR
+            WS_AUTH_CODE_UNAUTHORIZED -> return WS_AUTH_CODE_UNAUTHORIZED
+        }
+    }
+    return WS_AUTH_CODE_UNAUTHORIZED
+}
+
+internal fun wsAuthFailureMessage(code: String): String = when (code) {
+    WS_AUTH_CODE_SECURE_REPAIR -> "安全配对已升级，请重新扫码配对（请在电脑上重新生成 rm2 加密配对码）。"
+    else -> "连接凭据已失效或被移除，请重新扫码配对。"
+}
+
+internal fun resolveRelaySocketFailure(statusCode: Int?, body: String?): RelaySocketFailure {
+    if (statusCode != 401) return RelaySocketFailure(stopRetrying = false, code = null, message = null)
+    val code = parseWsAuthErrorCode(body)
+    return RelaySocketFailure(stopRetrying = true, code = code, message = wsAuthFailureMessage(code))
+}
+
+internal fun resolveRelaySocketFailure(response: Response?): RelaySocketFailure {
+    val statusCode = response?.code ?: return resolveRelaySocketFailure(null, null)
+    // Must peek synchronously in onFailure: OkHttp closes response.body as soon as onFailure returns.
+    val body = if (statusCode == 401) {
+        runCatching { response.peekBody(WS_AUTH_BODY_PEEK_BYTES).string() }.getOrNull()
+    } else null
+    return resolveRelaySocketFailure(statusCode, body)
+}
+
+internal fun sanitizeP2PReason(reason: String?): String? {
+    if (reason.isNullOrEmpty()) return null
+    val truncated = reason.take(40)
+    return if (truncated.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '_' }) truncated else null
+}
+
+internal fun buildP2PSignal(kind: String, id: String = "", reason: String? = null): JSONObject {
+    val signal = JSONObject().put("version", 1).put("kind", kind)
+    if (id.isNotEmpty()) signal.put("id", id)
+    sanitizeP2PReason(reason)?.let { signal.put("reason", it) }
+    return signal
 }
 
 internal fun interface RpcCallback { fun onComplete(result: JSONObject?, error: Exception?) }
@@ -216,8 +312,8 @@ internal class CodexClient(
     private val renewLegacyDirectLease = object : Runnable {
         override fun run() {
             if (!active || !relayOnline || !directActive || directSurvivesRelayLoss) return
-            if (SystemClock.elapsedRealtime() >= legacyDirectLease) dropDirect("旧版直连授权续期超时。")
-            else if (!sendSignal("renew", directId)) dropDirect("无法通过 RM 续期旧版直连授权。")
+            if (SystemClock.elapsedRealtime() >= legacyDirectLease) dropDirect("旧版直连授权续期超时。", stopReason = "lease_timeout")
+            else if (!sendSignal("renew", directId)) dropDirect("无法通过 RM 续期旧版直连授权。", stopReason = "lease_renew_failed")
             else main.postDelayed(this, 4_000)
         }
     }
@@ -240,9 +336,18 @@ internal class CodexClient(
     private fun open() {
         reconnect = null
         if (!active || socket != null || (directSurvivesRelayLoss && queuedNAT == null)) return
+        if (device.token.isBlank()) {
+            haltRelayAuth(WS_BLANK_TOKEN_MESSAGE)
+            return
+        }
         if (device.secureKey.isEmpty() && device.serverUrl.startsWith("http://", ignoreCase = true)) {
             stop()
             listener.onAuthorizationExpired()
+            return
+        }
+        val request = clientWebSocketRequest(device.serverUrl, device.token)
+        if (request == null) {
+            haltRelayAuth(WS_INVALID_URL_MESSAGE, notifyExpired = false)
             return
         }
         directAvailable = false
@@ -257,7 +362,6 @@ internal class CodexClient(
                 onMessage = { handle(it.toString(), authenticated = true) },
                 onFailure = { if (active && currentGeneration == generation) scheduleReconnect() })
         }
-        val request = relaySocketRequest(device)
         socket = Network.webSocketClient.newWebSocket(request, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 main.post {
@@ -266,12 +370,11 @@ internal class CodexClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val failure = resolveRelaySocketFailure(response)
                 main.post {
                     if (!active || currentGeneration != generation) return@post
-                    if (response?.code == 401 && !directSurvivesRelayLoss) {
-                        stop()
-                        listener.onState(ConnectionState.OFFLINE, null)
-                        listener.onAuthorizationExpired()
+                    if (failure.stopRetrying) {
+                        haltRelayAuth(failure.message ?: wsAuthFailureMessage(""))
                     } else {
                         Log.d("CodexRM", "Relay WebSocket failed", t)
                         scheduleReconnect()
@@ -360,9 +463,8 @@ internal class CodexClient(
         }
     }
 
-    private fun sendSignal(kind: String, id: String = ""): Boolean {
-        val signal = JSONObject().put("version", 1).put("kind", kind)
-        if (id.isNotEmpty()) signal.put("id", id)
+    private fun sendSignal(kind: String, id: String = "", reason: String? = null): Boolean {
+        val signal = buildP2PSignal(kind, id, reason)
         if (kind == "begin") {
             signal.put("dualNatPunch", true)
             signal.put("clientInitiated", true)
@@ -581,6 +683,7 @@ internal class CodexClient(
 
     internal fun retryDirectForShare() {
         if (!active || relayOnly || directActive) return
+        directRetry.onManualRetry()
         // Wake the scheduled reconnect without replacing a live socket.
         if (socket == null) reconnect?.let { main.removeCallbacks(it); open() }
         // Respect an in-progress handshake and the relay's per-client retry window.
@@ -648,14 +751,17 @@ internal class CodexClient(
     private fun suspendDirectForMapping(signalPeer: Boolean) {
         directRetry.suspendForMapping()
         cancelDirectTimers()
-        dropDirect(signalPeer = signalPeer)
+        dropDirect(signalPeer = signalPeer, stopReason = DUAL_UNPREDICTABLE_NAT)
         reportDirectStatus(DirectStatus.Relay("双方的公网 UDP 映射难以预测，本轮未能建立直连。当前使用 RM 中继，网络或 Agent 连接变化后将重新检测。"))
     }
 
     private fun nativeFailure(reason: String): String = when (reason) {
         "prepare" -> "手机无法准备 UDP 直连候选地址。"
         "force_relay" -> "已跳过直连打洞，改用 RM 中继。"
-        "peer_offer_timeout" -> "等待 Agent 的直连候选地址超时。"
+        "peer_offer_timeout", "offer_timeout" -> "等待 Agent 的直连候选地址超时。"
+        "offer_send_timeout" -> "发送手机直连候选地址超时。"
+        "passive_timeout" -> "等待对端 UDP 打洞响应超时。"
+        "start_timeout" -> "等待 RM 开始直连协商超时。"
         "no_peer_candidate" -> "没有可用的 Agent UDP 直连候选地址。"
         "punch_timeout" -> "UDP 打洞超时，双方未能建立直连路径。"
         "punch_no_udp" -> "手机未收到 UDP 打洞回包。"
@@ -668,6 +774,8 @@ internal class CodexClient(
         "activation_timeout" -> "等待 Agent 确认启用直连超时。"
         "auto_loss" -> "直连丢包过高，已切换到 RM 中继。"
         "manual_switch" -> "已按要求切换网络，当前使用 RM 中继。"
+        "punch_canceled" -> "UDP 打洞已取消。"
+        "negotiate_canceled" -> "直连协商已取消。"
         else -> "QUIC 连接已断开。"
     }
 
@@ -688,7 +796,7 @@ internal class CodexClient(
             "start" -> {
                 if (!relayOnline || !directAvailable || id.length != 36 || !NativeP2P.available) return
                 if (lanAttempt != null || independentLAN) {
-                    sendSignal("stop", id)
+                    sendSignal("stop", id, "lan_active")
                     return
                 }
                 if (direct != null) return
@@ -702,7 +810,7 @@ internal class CodexClient(
                     JSONObject().put("network", it.handle.toString()).put("prefix", it.prefix).put("lan", it.lan)
                 }))
                 val transport = DirectTransport.open(signal) ?: run {
-                    sendSignal("stop", id)
+                    sendSignal("stop", id, "prepare")
                     retryAfterDirectFailure("手机无法启动 P2P 直连。")
                     return
                 }
@@ -718,7 +826,7 @@ internal class CodexClient(
                             message?.string("type") == "native_direct_failure" -> {
                                 val reason = message.string("reason")
                                 if (reason == DUAL_UNPREDICTABLE_NAT) suspendDirectForMapping(signalPeer = true)
-                                else dropDirect(nativeFailure(reason))
+                                else dropDirect(nativeFailure(reason), stopReason = reason)
                             }
                             !directActive && message?.string("type") == "native_direct_path" -> {
                                 directPath = DirectStatus.Connected(message.optBoolean("lan"), message.optInt("ipVersion"))
@@ -728,16 +836,23 @@ internal class CodexClient(
                                 if (device.secureKey.isNotEmpty() && outgoing.string("kind") == "offer") {
                                     outgoing.put("pinMac", signedDirectPin(device, id, "client", outgoing.string("pin")))
                                 }
-                                if (socket?.send(message.toString()) != true) dropDirect("无法通过 RM 交换直连信令。")
+                                if (socket?.send(message.toString()) != true) dropDirect("无法通过 RM 交换直连信令。", stopReason = "signal_send_failed")
                             }
                             directActive -> handle(text, onDirect = true)
                         }
                     }
-                }, { if (direct === transport) dropDirect(if (directActive) "QUIC 连接已断开。" else "手机端直连协商已结束。") })
+                }, {
+                    if (direct === transport) {
+                        dropDirect(
+                            if (directActive) "QUIC 连接已断开。" else "手机端直连协商已结束。",
+                            stopReason = if (directActive) "transport_closed" else "handshake",
+                        )
+                    }
+                })
             }
             "offer" -> if (id == directId) {
                 if (device.secureKey.isNotEmpty() && !verifyDirectPin(device, id, signal)) {
-                    dropDirect("直连身份验证失败。")
+                    dropDirect("直连身份验证失败。", stopReason = "pin_verify_failed")
                 } else direct?.signal(signal) ?: Unit
             }
             "ready" -> if (id == directId) direct?.signal(signal) ?: Unit
@@ -785,13 +900,13 @@ internal class CodexClient(
         }.onFailure { Log.w("CodexRM-P2P", "Wi-Fi low latency mode unavailable", it) }
     }
 
-    private fun dropDirect(failure: String? = null, signalPeer: Boolean = true) {
+    private fun dropDirect(failure: String? = null, signalPeer: Boolean = true, stopReason: String? = null) {
         val previous = direct ?: return
         clipboard.stop(notify = false)
         val wasActive = directActive
         val wasIndependent = independentLAN
         val survivedRelayLoss = directSurvivesRelayLoss
-        if (signalPeer && !wasIndependent) sendSignal("stop", directId)
+        if (signalPeer && !wasIndependent) sendSignal("stop", directId, stopReason)
         independentLAN = false
         persistentDirect = false
         directLifetime = null
@@ -830,7 +945,7 @@ internal class CodexClient(
         if (!onDirect) return secureRelay?.send(text) ?: (device.secureKey.isEmpty() && socket?.send(text) == true)
         val transport = direct
         if (transport?.send(text) == true) return true
-        main.post { if (directActive && direct === transport) dropDirect("QUIC 无法发送数据。") }
+        main.post { if (directActive && direct === transport) dropDirect("QUIC 无法发送数据。", stopReason = "quic_send_failed") }
         return false
     }
 
@@ -947,6 +1062,13 @@ internal class CodexClient(
         if (graceful) previous?.close(1000, reason) else previous?.cancel()
         rejectPending("服务器连接中断", onDirect = false)
         finishNAT("服务器连接中断。")
+    }
+
+    private fun haltRelayAuth(message: String, notifyExpired: Boolean = true) {
+        stop()
+        listener.onFailure(message)
+        listener.onState(ConnectionState.OFFLINE, null)
+        if (notifyExpired) listener.onAuthorizationExpired()
     }
 
     private fun scheduleReconnect(networkRestored: Boolean = false) {

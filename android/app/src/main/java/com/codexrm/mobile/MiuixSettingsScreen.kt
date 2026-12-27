@@ -32,7 +32,9 @@ internal fun MiuixSettingsScreen(
     hasWallpaper: () -> Boolean = { false },
 ) {
     val dark = darkTheme()
-    val groups = sections()
+    val groups = sections().filter { section ->
+        section.toggles.isNotEmpty() || section.actions.isNotEmpty() || section.choice != null
+    }
     MiuixTheme(colors = if (dark) darkColorScheme() else lightColorScheme()) {
         val background = if (hasWallpaper()) androidx.compose.ui.graphics.Color.Transparent else MiuixTheme.colorScheme.surface
         Column(Modifier.fillMaxSize().background(background)) {
@@ -46,12 +48,14 @@ internal fun MiuixSettingsScreen(
             )
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
                 groups.forEach { section ->
-                    SmallTitle(section.title, modifier = Modifier.semantics { heading() })
+                    if (section.title.isNotBlank()) {
+                        SmallTitle(section.title, modifier = Modifier.semantics { heading() })
+                    }
                     Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(0.dp)) {
                         section.toggles.forEach { toggle ->
                             SwitchPreference(
                                 title = toggle.title,
-                                summary = toggle.summary,
+                                summary = toggle.summary?.takeIf { it.isNotBlank() },
                                 checked = toggle.checked(),
                                 onCheckedChange = {
                                     toggle.change(it)
@@ -60,7 +64,8 @@ internal fun MiuixSettingsScreen(
                             )
                         }
                         section.actions.forEach { action ->
-                            ArrowPreference(title = action.title, summary = action.summary?.invoke(), onClick = action.open)
+                            val summary = action.summary?.invoke()?.takeIf { it.isNotBlank() }
+                            ArrowPreference(title = action.title, summary = summary, onClick = action.open)
                         }
                         section.choice?.let { choice ->
                             MiuixDropdownPreference(
