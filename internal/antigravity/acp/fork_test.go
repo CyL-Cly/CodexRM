@@ -48,6 +48,8 @@ func TestNativeForkACP(t *testing.T) {
 			}
 			defer ln.Close()
 			done := make(chan error, 1)
+			release := make(chan struct{})
+			defer close(release)
 			go func() {
 				conn, err := ln.Accept()
 				if err != nil {
@@ -108,6 +110,7 @@ func TestNativeForkACP(t *testing.T) {
 					}
 				}
 				done <- nil
+				<-release
 			}()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()

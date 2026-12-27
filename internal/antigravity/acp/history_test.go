@@ -17,6 +17,8 @@ func TestACPResumeUsesOriginalSessionWithoutLoad(t *testing.T) {
 	}
 	defer ln.Close()
 	fail := make(chan string, 1)
+	release := make(chan struct{})
+	defer close(release)
 	go func() {
 		c, err := ln.Accept()
 		if err != nil {
@@ -51,6 +53,7 @@ func TestACPResumeUsesOriginalSessionWithoutLoad(t *testing.T) {
 			}
 		}
 		fail <- ""
+		<-release
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
