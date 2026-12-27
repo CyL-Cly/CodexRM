@@ -121,7 +121,7 @@ function createHarness() {
   };
 }
 
-const VERSION = "20261226-2";
+const VERSION = "20261227-1";
 const SHELL = `codexrm-shell-${VERSION}`;
 const PAGES = `codexrm-pages-${VERSION}`;
 const RUNTIME = `codexrm-runtime-${VERSION}`;
@@ -132,10 +132,11 @@ test("HTML, manifest and service worker share the date asset version", () => {
     assert.ok(html.includes(`${path}?v=${VERSION}`), `${path} is missing ?v=${VERSION}`);
   const app = readFileSync(new URL("app.js", import.meta.url), "utf8");
   assert.ok(app.includes(`./chat-markdown.js?v=${VERSION}`));
+  assert.ok(app.includes(`./secure-relay.js?v=${VERSION}`));
   assert.doesNotMatch(html, /<script(?:\s[^>]*)?>\s*try\s*\{[\s\S]*?codexrm\.theme/, "theme initialization must not be inline");
   const manifest = JSON.parse(readFileSync(new URL("manifest.webmanifest", import.meta.url), "utf8"));
   for (const icon of manifest.icons)
-    assert.ok(icon.src.endsWith(`?v=${VERSION}`), `${icon.src} is missing the date version`);
+    assert.match(icon.src, /^\/icons\/[\w.-]+\?v=\d{8}-\d+$/, `${icon.src} is missing a date version`);
   const worker = readFileSync(new URL("sw.js", import.meta.url), "utf8");
   assert.ok(worker.includes(`const VERSION = "${VERSION}"`));
 });

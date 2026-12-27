@@ -3,12 +3,13 @@ import vm from "node:vm";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { renderChatMarkdown } from "./chat-markdown.js";
+import { secureSocketTarget, verifyPairing } from "./secure-relay.js";
 
 // Run the shipped script with a small DOM double; browser QA covers layout.
 const fixtureRoute = "route_01234567-89ab-cdef-0123-456789abcdef";
 const fixtureCode = `rm2.${fixtureRoute}.${"A".repeat(43)}`;
 
-function loadApp(storage = new Map(), hash = "", { hidden = false, webgl = null, navigator = {}, serverName = "Computer", session = new Map() } = {}) {
+function loadApp(storage = new Map(), hash = "", { hidden = false, webgl = null, navigator = {}, serverName = "Computer", session = new Map(), webSocket = null, fetchImpl = null } = {}) {
   class Element {
     constructor(tagName = "div") {
       this.tagName = tagName.toUpperCase();
@@ -125,15 +126,15 @@ function loadApp(storage = new Map(), hash = "", { hidden = false, webgl = null,
     location: { origin: "http://localhost", href: `http://localhost/?keep=1${hash}`, protocol: "http:", pathname: "/", search: "?keep=1", hash },
     history, URL, URLSearchParams, console, navigator, Blob, Uint8Array, TextEncoder, btoa, atob,
     matchMedia: () => ({ matches: false }),
-    fetch: async (path, options) => {
+    fetch: fetchImpl || (async (path, options) => {
       if (path === "/api/v2/client/route") claims.push(JSON.parse(options.body));
       if (path === "/api/v1/client/profile") profiles.push({ ...JSON.parse(options.body), authorization: options.headers.Authorization });
       return { ok: true, status: 200, json: async () => ({ token: "token", agent: { agentId: "device", serverName } }) };
-    },
+    }),
     Option: class extends Element { constructor(label, value) { super("option"); this.textContent = label; this.value = value; } },
     setTimeout: (callback, delay = 0) => { const id = ++nextTimer; timers.set(id, { callback, delay, deadline: timerNow + delay }); return id; },
     clearTimeout: (id) => timers.delete(id), setInterval() {}, clearInterval() {},
-    requestAnimationFrame() {}, WebSocket: class { static OPEN = 1; close() {} },
+    requestAnimationFrame() {}, WebSocket: webSocket || class { static OPEN = 1; close() {} },
   });
   context.testSecureRelay = {
     parsePairingCode(code) {
@@ -163,7 +164,7 @@ function loadApp(storage = new Map(), hash = "", { hidden = false, webgl = null,
   return { context, elements, claims, profiles, contextRequests, history, document, documentListeners, windowListeners, timers,
     advance,
     profile: vm.runInContext("({browserClientProfile, syncClientProfile})", context),
-    app: vm.runInContext("({state, workspaceGroups, renderThreads, renderWorkspacePath, setHome, displayedTurnStatus, loadThreads, onEvent, renderApprovals, sandboxPolicy, answerRequest, newChat, selectWorkspace, restoreDraft, resizePrompt, submit, stopTurn, acceptMessageQueue, loadMessageQueue, connect, disconnectSocket, toast, loadModels, selectThreadModel, selectedModel, threadProviderId, modelKey, turnParams, makeOutboxEntry, stageOutbox, bindOutbox, clearOutbox, syncOutbox, keepOutboxDraft, renderPersistentNotice, addAttachments, currentAttachments, userContent, messageInput, readAttachment, itemHTML, groupOperationItems, operationGroupHTML, rememberDisclosure, disclosureOpen, renderMessages, requestThreadDeletion, removeThread, openThread, olderTurns, scheduleSnapshot, bootstrap, resetView, selectDevice, settings, updateAgent, closeCodexDesktop, createDeviceButton})", context) };
+    app: vm.runInContext("({state, workspaceGroups, renderThreads, renderWorkspacePath, setHome, displayedTurnStatus, loadThreads, onEvent, renderApprovals, sandboxPolicy, answerRequest, newChat, selectWorkspace, restoreDraft, resizePrompt, submit, stopTurn, acceptMessageQueue, loadMessageQueue, connect, disconnectSocket, toast, showError, renderConnection, openPair, pairingErrorMessage, isThreadConflictError, compactErrorMessage, clientSocketTarget, clientSocketURL, isLegacyAgentVersion, transportModeLabel, handleClientUnauthorized, loadModels, selectThreadModel, selectedModel, threadProviderId, modelKey, turnParams, makeOutboxEntry, stageOutbox, bindOutbox, clearOutbox, syncOutbox, keepOutboxDraft, renderPersistentNotice, addAttachments, currentAttachments, userContent, messageInput, readAttachment, itemHTML, groupOperationItems, operationGroupHTML, rememberDisclosure, disclosureOpen, renderMessages, requestThreadDeletion, removeThread, openThread, olderTurns, scheduleSnapshot, bootstrap, resetView, selectDevice, settings, updateAgent, closeCodexDesktop, createDeviceButton})", context) };
 }
 
 const deferred = () => {
@@ -3205,3 +3206,448 @@ test("item/updated notifications merge into the existing item", () => {
   assert.equal(item.status, "completed");
 });
 
+function mockWebSocketClass() {
+  const sockets = [];
+  class MockWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(url, protocols) {
+      this.url = String(url);
+      this.protocols = protocols;
+      this.readyState = 0;
+      this.sent = [];
+      sockets.push(this);
+    }
+    open() { if (this.readyState !== 0) return; this.readyState = 1; return this.onopen?.(); }
+    send(data) { this.sent.push(JSON.parse(data)); }
+    receive(envelope) { this.onmessage?.({ data: JSON.stringify(envelope) }); }
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      return this.onclose?.();
+    }
+    fail() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onerror?.();
+      return this.onclose?.();
+    }
+  }
+  return { MockWebSocket, sockets };
+}
+
+const storedDevice = (token = "0123456789abcdef0123456789abcdef", appVersion = "1.7.11") => ({
+  token, clientId: "cli_01234567-89ab-cdef-0123-456789abcdef",
+  agent: { agentId: "device", serverName: "测试电脑", os: "windows", arch: "amd64", appVersion },
+});
+const deviceStorage = (devices) => new Map([["codexrm.devices.v2", JSON.stringify(devices)]]);
+
+test("client WebSocket authenticates via subprotocols with zero ?token= in the URL", () => {
+  const appSource = readFileSync(new URL("app.js", import.meta.url), "utf8");
+  const relaySource = readFileSync(new URL("secure-relay.js", import.meta.url), "utf8");
+  assert.ok(!appSource.includes("?token="), "app.js must never build a ?token= WebSocket URL");
+  assert.ok(!relaySource.includes("?token="), "secure-relay.js must never build a ?token= WebSocket URL");
+
+  const { MockWebSocket, sockets } = mockWebSocketClass();
+  const token = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+  const { app } = loadApp(deviceStorage([storedDevice(token)]), "", { webSocket: MockWebSocket });
+  assert.equal(sockets.length, 1, "startup with a stored token opens the client WebSocket");
+  assert.equal(sockets[0].url, "ws://localhost/api/v1/client/ws");
+  assert.ok(!sockets[0].url.includes("token"), "token never appears in the WebSocket URL");
+  assert.deepEqual(Array.from(sockets[0].protocols), ["codexrm", `codexrm.token.${token}`]);
+
+  const specialTokenChars = "Tok!#$%&'*+-.^_`|~019AZaz";
+  const valid = app.clientSocketTarget(specialTokenChars);
+  assert.equal(new URL(valid.url.href).search, "");
+  assert.deepEqual(Array.from(valid.protocols), ["codexrm", `codexrm.token.${specialTokenChars}`]);
+
+  for (const nonToken of ["has space", "comma,separated", "quote\"char", "中文token"]) {
+    const fallback = app.clientSocketTarget(nonToken);
+    assert.deepEqual(Array.from(fallback.protocols), ["codexrm"], `no invalid subprotocol sent for ${nonToken}`);
+    assert.equal(new URL(fallback.url.href).searchParams.get("token"), nonToken);
+    assert.equal(new URL(fallback.url.href).pathname, "/api/v1/client/ws");
+  }
+});
+
+test("secure-relay pairing WebSocket also uses token subprotocols with RFC 6455 guard", async () => {
+  const token = "a1b2c3d4e5f6";
+  const target = secureSocketTarget("wss://relay.example.test/api/v1/client/ws", token);
+  assert.equal(target.url, "wss://relay.example.test/api/v1/client/ws");
+  assert.deepEqual(target.protocols, ["codexrm", `codexrm.token.${token}`]);
+
+  const fallback = secureSocketTarget("wss://relay.example.test/api/v1/client/ws", "bad token");
+  assert.deepEqual(fallback.protocols, ["codexrm"]);
+  assert.equal(new URL(fallback.url).searchParams.get("token"), "bad token");
+
+  const seen = [];
+  const OriginalWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    constructor(url, protocols) {
+      seen.push({ url: String(url), protocols });
+      this.readyState = 0;
+      queueMicrotask(() => this.onclose?.());
+    }
+    close() { this.readyState = 3; }
+  };
+  try {
+    await assert.rejects(
+      verifyPairing("wss://relay.example.test/api/v1/client/ws", { token, clientId: "cli_01234567-89ab-cdef-0123-456789abcdef" }, { route: fixtureRoute, secret: "c2VjcmV0" }),
+      /配对连接已断开/,
+    );
+  } finally {
+    globalThis.WebSocket = OriginalWebSocket;
+  }
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url, "wss://relay.example.test/api/v1/client/ws");
+  assert.deepEqual(seen[0].protocols, ["codexrm", `codexrm.token.${token}`]);
+});
+
+test("zero-401 startup: no client token opens zero sockets and fires zero /api/v1/agents", () => {
+  for (const storage of [
+    new Map(),
+    deviceStorage([]),
+    deviceStorage([{ agent: { agentId: "device", serverName: "No token" } }]),
+    deviceStorage([{ token: "", agent: { agentId: "device", serverName: "Empty token" } }]),
+  ]) {
+    const { MockWebSocket, sockets } = mockWebSocketClass();
+    const fetched = [];
+    const { app, documentListeners, windowListeners, document, advance } = loadApp(storage, "", {
+      webSocket: MockWebSocket,
+      fetchImpl: async (path) => { fetched.push(String(path)); return { ok: true, status: 200, json: async () => ({ data: [] }) }; },
+    });
+    app.state.devices.push({ token: "", agent: { agentId: "manual-empty" } });
+    app.state.selected = "manual-empty";
+    app.connect();
+    app.connect({ reconnect: true });
+    windowListeners.get("pageshow")();
+    windowListeners.get("online")();
+    document.hidden = true;
+    documentListeners.get("visibilitychange")();
+    advance(10000);
+    document.hidden = false;
+    documentListeners.get("visibilitychange")();
+    advance(60000);
+    assert.equal(sockets.length, 0, "no WebSocket may open without a client token");
+    assert.deepEqual(fetched, [], "no HTTP API (especially /api/v1/agents) fires without a token");
+  }
+});
+
+test("confirmed 401 clears stored token, cancels reconnect timers and prevents all further 401s", async () => {
+  const { MockWebSocket, sockets } = mockWebSocketClass();
+  const fetched = [];
+  const storage = deviceStorage([storedDevice("stale-token-value-123")]);
+  const { app, elements, timers, windowListeners, documentListeners, document, advance } = loadApp(storage, "", {
+    webSocket: MockWebSocket,
+    fetchImpl: async (path, options = {}) => {
+      fetched.push({ path: String(path), auth: options.headers?.Authorization });
+      return { ok: false, status: 401, json: async () => ({ error: "unauthorized", code: "unauthorized" }) };
+    },
+  });
+  assert.equal(sockets.length, 1);
+  const staleOnclose = sockets[0].onclose;
+  const closing = sockets[0].fail();
+  const retryTimer = app.state.reconnectTimer;
+  assert.ok(retryTimer, "reconnect timer scheduled while auth probe is in flight");
+  await closing;
+  await flush();
+  assert.equal(timers.has(retryTimer), false, "401 cancels the scheduled reconnect timer");
+  assert.equal(app.state.reconnectTimer, null);
+  assert.equal(app.state.devices.length, 0, "invalid pairing removed from active devices");
+  assert.equal(storage.get("codexrm.devices.v2"), "[]", "invalid token cleared from localStorage");
+  assert.ok(!storage.get("codexrm.devices.v2").includes("stale-token-value-123"));
+  assert.equal(app.state.selected, null);
+  assert.equal(app.state.pairingExpired, true);
+  assert.equal(app.state.socket, null);
+  assert.equal(app.state.online, false);
+  const agentsCalls = fetched.filter((entry) => entry.path === "/api/v1/agents");
+  assert.equal(agentsCalls.length, 1);
+  assert.equal(agentsCalls[0].auth, "Bearer stale-token-value-123");
+
+  const notice = elements.get("connection-notice");
+  assert.equal(notice.hidden, false);
+  assert.equal(notice.dataset.status, "pairing-expired");
+  assert.match(elements.get("connection-notice-text").textContent, /连接凭据已失效或被移除，请重新扫码配对/);
+  assert.match(elements.get("connection-notice-text").textContent, /草稿会保留/);
+  assert.equal(elements.get("connection-label").textContent, "配对已过期");
+  assert.match(elements.get("toast").textContent, /连接凭据已失效或被移除，请重新扫码配对/);
+  assert.ok(notice.querySelectorAll("button").some((button) => button.textContent === "重新配对"));
+
+  const callsAfter401 = fetched.length;
+  advance(120000);
+  await staleOnclose();
+  windowListeners.get("online")();
+  windowListeners.get("pageshow")();
+  document.hidden = true;
+  documentListeners.get("visibilitychange")();
+  advance(10000);
+  document.hidden = false;
+  documentListeners.get("visibilitychange")();
+  app.connect({ reconnect: true });
+  advance(120000);
+  assert.equal(sockets.length, 1, "no client/ws reconnect attempts after confirmed 401");
+  assert.equal(fetched.length, callsAfter401, "no further /api/v1/agents (or other) requests after confirmed 401");
+});
+
+test("secure_repair_required 401 clears token and shows secure re-pair guidance without retry storm", async () => {
+  for (const viaProfile of [false, true]) {
+    const { MockWebSocket, sockets } = mockWebSocketClass();
+    const fetched = [];
+    const token = `secure-repair-token-${viaProfile}`;
+    const storage = deviceStorage([storedDevice(token)]);
+    const { app, elements, advance } = loadApp(storage, "", {
+      webSocket: MockWebSocket,
+      fetchImpl: async (path) => {
+        fetched.push(String(path));
+        if (viaProfile && String(path) === "/api/v1/client/profile") {
+          return { ok: false, status: 401, json: async () => ({ error: "unauthorized", code: "secure_repair_required" }) };
+        }
+        if (viaProfile) return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        return { ok: false, status: 401, json: async () => ({ error: "re-pair with a secure code", code: "secure_repair_required" }) };
+      },
+    });
+    if (viaProfile) {
+      sockets[0].open();
+      await flush();
+      await flush();
+    } else {
+      await sockets[0].fail();
+      await flush();
+    }
+    assert.equal(app.state.pairingExpired, true, `viaProfile=${viaProfile}`);
+    assert.equal(app.state.reconnectTimer, null);
+    assert.equal(storage.get("codexrm.devices.v2"), "[]");
+    assert.match(elements.get("toast").textContent, /安全配对已升级，请重新扫码配对/);
+    assert.match(elements.get("connection-notice-text").textContent, /安全配对已升级，请重新扫码配对/);
+    const socketCount = sockets.length;
+    const fetchCount = fetched.length;
+    advance(120000);
+    app.connect({ reconnect: true });
+    advance(120000);
+    assert.equal(sockets.length, socketCount, "no reconnect sockets after secure_repair_required");
+    assert.equal(fetched.length, fetchCount, "no retry HTTP storm after secure_repair_required");
+  }
+});
+
+test("repeated pre-open WS rejection with healthy HTTP /agents stops retrying instead of looping 401s", async () => {
+  const { MockWebSocket, sockets } = mockWebSocketClass();
+  let agentsCalls = 0;
+  const { app, elements, advance } = loadApp(deviceStorage([storedDevice()]), "", {
+    webSocket: MockWebSocket,
+    fetchImpl: async (path) => {
+      if (String(path) === "/api/v1/agents") agentsCalls++;
+      return { ok: true, status: 200, json: async () => ({ data: [] }) };
+    },
+  });
+  await sockets[0].fail();
+  await flush();
+  assert.equal(app.state.pairingExpired, false, "one transient pre-open failure is retried");
+  advance(3000);
+  assert.equal(sockets.length, 2, "one automatic retry is allowed");
+
+  await sockets[1].fail();
+  await flush();
+  assert.equal(app.state.pairingExpired, true, "repeated policy rejection stops auto-retry");
+  assert.equal(app.state.reconnectTimer, null);
+  assert.equal(elements.get("connection-notice").hidden, false);
+  assert.match(elements.get("connection-notice-text").textContent, /重新扫码配对/);
+  advance(120000);
+  assert.equal(sockets.length, 2, "no further WebSocket attempts");
+  assert.equal(agentsCalls, 2, "no further /api/v1/agents probes");
+});
+
+test("revoke 401 is treated as already revoked and cleanly clears local state", async () => {
+  const { MockWebSocket, sockets } = mockWebSocketClass();
+  const calls = [];
+  const storage = deviceStorage([storedDevice("revoked-already-token")]);
+  const { app, elements } = loadApp(storage, "", {
+    webSocket: MockWebSocket,
+    fetchImpl: async (path, options = {}) => {
+      calls.push({ path: String(path), method: options.method, auth: options.headers?.Authorization });
+      if (String(path) === "/api/v1/client/revoke") {
+        return { ok: false, status: 401, json: async () => ({ error: "unauthorized", code: "unauthorized" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  app.settings();
+  assert.equal(elements.get("disconnect").hidden, false);
+  elements.get("settings-dialog").showModal();
+  await elements.get("disconnect").onclick();
+
+  assert.ok(calls.some((entry) => entry.path === "/api/v1/client/revoke" && entry.method === "POST" && entry.auth === "Bearer revoked-already-token"));
+  assert.equal(app.state.devices.length, 0);
+  assert.equal(storage.get("codexrm.devices.v2"), "[]");
+  assert.equal(app.state.selected, null);
+  assert.equal(app.state.socket, null);
+  assert.equal(app.state.online, false);
+  assert.equal(elements.get("settings-dialog").open, false);
+  assert.equal(elements.get("disconnect").disabled, false);
+  assert.equal(elements.get("toast").textContent, "已解除配对", "401 on revoke is silent success, not a scary alert");
+  assert.doesNotMatch(elements.get("toast").textContent, /401|unauthorized|HTTP/i);
+
+  const socketCount = sockets.length;
+  app.connect();
+  assert.equal(sockets.length, socketCount, "revoked device cannot reconnect");
+});
+
+test("revoke non-401 server failure keeps local pairing and re-enables button", async () => {
+  const { MockWebSocket } = mockWebSocketClass();
+  const storage = deviceStorage([storedDevice()]);
+  const { app, elements } = loadApp(storage, "", {
+    webSocket: MockWebSocket,
+    fetchImpl: async (path) => String(path) === "/api/v1/client/revoke"
+      ? { ok: false, status: 500, json: async () => ({ error: "database busy" }) }
+      : { ok: true, status: 200, json: async () => ({}) },
+  });
+  app.settings();
+  await elements.get("disconnect").onclick();
+  assert.equal(app.state.devices.length, 1, "non-401 failure does not silently drop pairing");
+  assert.equal(elements.get("disconnect").disabled, false);
+  assert.equal(elements.get("toast").textContent, "database busy");
+});
+
+test("R6 pairing error codes map to actionable Chinese messages with old-server fallback", async () => {
+  const expected = [
+    { status: 404, code: "pairing_not_found", pattern: /找不到这个配对码.*重新生成/ },
+    { status: 410, code: "pairing_expired", pattern: /配对码已过期.*重新生成配对码/ },
+    { status: 409, code: "pairing_claimed", pattern: /已被使用.*重新生成/ },
+    { status: 429, code: "capacity_exceeded", pattern: /上限.*(稍后再试|移除)/ },
+    { status: 401, code: "secure_repair_required", pattern: /安全配对已升级，请重新扫码配对.*加密配对码/ },
+  ];
+  const { app } = loadApp();
+  for (const { code, pattern } of expected) {
+    assert.match(app.pairingErrorMessage({ code, message: "english server detail", status: 400 }), pattern, `code ${code} message`);
+  }
+  assert.equal(app.pairingErrorMessage({ status: 404, message: "pairing code not found" }), "找不到这个配对码，请确认输入正确。");
+  assert.equal(app.pairingErrorMessage({ status: 410, message: "expired" }), "配对码已过期，请在电脑上重新生成。");
+  assert.equal(app.pairingErrorMessage({ status: 409, message: "claimed" }), "配对码已使用，请重新生成。");
+  assert.equal(app.pairingErrorMessage({ status: 400, message: "legacy server custom detail" }), "legacy server custom detail");
+
+  for (const item of [...expected, { status: 404, code: null, pattern: /找不到这个配对码，请确认输入正确。/ }]) {
+    const { elements: el, app: formApp, document } = loadApp(new Map(), "", {
+      fetchImpl: async (path) => {
+        assert.equal(String(path), "/api/v2/client/route");
+        return {
+          ok: false,
+          status: item.status,
+          json: async () => item.code ? { error: "english server error", code: item.code } : { error: "pairing code not found" },
+        };
+      },
+    });
+    document.getElementById("pair-code").value = fixtureCode;
+    await el.get("pair-form").requestSubmit();
+    assert.match(el.get("pair-error").textContent, item.pattern, `submit error for ${item.code || item.status}`);
+    assert.doesNotMatch(el.get("pair-error").textContent, /english server error/);
+    assert.equal(el.get("pair-submit").disabled, false, "submit button re-enabled after failure");
+    assert.equal(formApp.state.devices.length, 0, "failed claim never leaves a half-paired device");
+  }
+});
+
+test("outdated 0.x agent shows subtle update hint and transport badges show Chinese mode labels", () => {
+  const html = readFileSync(new URL("index.html", import.meta.url), "utf8");
+  assert.match(html, /id="transport-badge"[^>]*role="status"/);
+  assert.match(html, /id="agent-version-badge"[^>]*role="status"/);
+  assert.match(html, /id="agent-version-hint"/);
+
+  const legacyDevice = storedDevice("legacy-token", "0.6.44");
+  const { app, elements } = loadApp(deviceStorage([legacyDevice]), "", { webSocket: mockWebSocketClass().MockWebSocket });
+  app.state.online = true;
+  app.state.browserOnline = true;
+  app.state.info = { version: "0.6.44", transport: "stdio", remoteUpdate: true };
+  app.renderConnection();
+
+  assert.equal(elements.get("agent-version-badge").hidden, false);
+  assert.equal(elements.get("agent-version-badge").textContent, "电脑端版本较旧，建议更新");
+  assert.match(app.createDeviceButton(legacyDevice).innerHTML, /电脑端版本较旧，建议更新/);
+  assert.match(app.createDeviceButton(legacyDevice).innerHTML, /v0\.6\.44/);
+
+  app.settings();
+  assert.equal(elements.get("agent-version-hint").hidden, false);
+  assert.match(elements.get("agent-version-hint").textContent, /电脑端版本较旧，建议更新/);
+  assert.match(elements.get("device-detail").textContent, /电脑 Agent v0\.6\.44/);
+  assert.match(elements.get("device-detail").textContent, /连接方式：服务器中继/);
+  assert.doesNotMatch(elements.get("device-detail").textContent, /stdio|websocket/);
+
+  assert.equal(elements.get("transport-badge").hidden, false);
+  assert.equal(elements.get("transport-badge").textContent, "服务器中继");
+  assert.match(elements.get("sidebar-status").textContent, /服务器中继/);
+  for (const [mode, label] of [["lan", "局域网直连"], ["p2p", "P2P 直连"], ["relay", "服务器中继"]]) {
+    app.state.transportMode = mode;
+    app.renderConnection();
+    assert.equal(elements.get("transport-badge").textContent, label);
+  }
+  assert.equal(app.transportModeLabel("lan-direct"), "局域网直连");
+  assert.equal(app.transportModeLabel("quic"), "P2P 直连");
+  assert.equal(app.transportModeLabel("websocket"), "服务器中继");
+
+  const modern = storedDevice("modern-token", "1.7.11");
+  const modernApp = loadApp(deviceStorage([modern]), "", { webSocket: mockWebSocketClass().MockWebSocket });
+  modernApp.app.state.online = true;
+  modernApp.app.state.info = { version: "1.7.11", remoteUpdate: true };
+  modernApp.app.renderConnection();
+  modernApp.app.settings();
+  assert.equal(modernApp.elements.get("agent-version-badge").hidden, true);
+  assert.equal(modernApp.elements.get("agent-version-hint").hidden, true);
+  assert.doesNotMatch(modernApp.app.createDeviceButton(modern).innerHTML, /电脑端版本较旧/);
+  assert.match(modernApp.app.createDeviceButton(modern).innerHTML, /v1\.7\.11/);
+});
+
+test("thread-store conflicts auto-open read-only views and format compact toasts without raw causes", async () => {
+  const r9 = "该会话正被电脑端 Codex 桌面应用占用（存在活跃写入者）。请先在桌面端关闭或切换该会话后重试，或新建会话继续。（原始错误：failed to initialize thread persistence: thread-store conflict: thread 01a2b03d-7c2e-4f1a-9b8d-0123456789ab already has an active writer）";
+  const cleanR9 = "该会话正被电脑端 Codex 桌面应用占用（存在活跃写入者）。请先在桌面端关闭或切换该会话后重试，或新建会话继续。";
+
+  const first = newThreadApp();
+  assert.equal(first.app.isThreadConflictError("Error: ACTIVE WRITER still present"), true);
+  assert.equal(first.app.isThreadConflictError("thread-store conflict on open"), true);
+  assert.equal(first.app.isThreadConflictError("该会话正被电脑端 Codex 桌面应用占用（存在活跃写入者），请稍后重试"), true);
+  assert.equal(first.app.isThreadConflictError(r9), true);
+  assert.equal(first.app.isThreadConflictError("网络连接超时，请检查网络"), false);
+
+  first.app.showError(new Error(r9));
+  assert.equal(first.elements.get("toast").textContent, cleanR9);
+  assert.doesNotMatch(first.elements.get("toast").textContent, /原始错误|thread-store|active writer/i);
+
+  first.app.toast("thread-store conflict: thread 123 already has an active writer");
+  assert.match(first.elements.get("toast").textContent, /该会话正被电脑端 Codex 桌面应用占用/);
+  assert.doesNotMatch(first.elements.get("toast").textContent, /active writer|thread-store|原始错误/i);
+
+  first.app.toast("普通提示保持不变");
+  assert.equal(first.elements.get("toast").textContent, "普通提示保持不变");
+
+  const snapshotApp = loadApp();
+  snapshotApp.app.state.online = true;
+  snapshotApp.app.state.info = { threadSnapshots: true, cwd: "/project" };
+  const calls = [];
+  snapshotApp.context.rpc = async (method) => {
+    calls.push(method);
+    if (method === "thread/resume") throw new Error(r9);
+    if (method === "codexrm/thread/snapshot") return { active: true, thread: { id: "occupied", cwd: "/project", turns: [{ id: "t1", status: "completed", items: [] }] } };
+    throw new Error(`unexpected RPC ${method}`);
+  };
+  await snapshotApp.app.openThread("occupied");
+  assert.deepEqual(calls, ["thread/resume", "codexrm/thread/snapshot"]);
+  assert.equal(snapshotApp.app.state.readOnly, true, "R9 Chinese prefix triggers read-only fallback");
+  assert.equal(snapshotApp.app.state.current.id, "occupied");
+  assert.equal(snapshotApp.app.state.turns.length, 1);
+
+  const zhOnly = "该会话正被电脑端 Codex 桌面应用占用，请先关闭桌面端会话";
+  const fallback = loadApp();
+  fallback.app.state.online = true;
+  fallback.app.state.info = { threadSnapshots: false, cwd: "/project" };
+  fallback.context.rpc = async (method) => {
+    if (method === "thread/resume") throw new Error(zhOnly);
+    if (method === "thread/read") return { thread: { id: "occupied", cwd: "/project", turns: [] } };
+    throw new Error(`unexpected ${method}`);
+  };
+  await fallback.app.openThread("occupied");
+  assert.equal(fallback.app.state.readOnly, true, "Chinese-only conflict falls back to thread/read read-only");
+
+  fallback.app.state.current = { id: "occupied" };
+  fallback.app.state.turns = [{ id: "turn-err", status: "failed", items: [], error: { message: r9 } }];
+  fallback.app.renderMessages();
+  const html = fallback.elements.get("messages").innerHTML;
+  assert.ok(html.includes(cleanR9));
+  assert.doesNotMatch(html, /原始错误|active writer/);
+});

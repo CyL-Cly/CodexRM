@@ -193,9 +193,21 @@ export function connectSecure(socket, client, secret, { route = '', onReady, onM
   };
 }
 
+const subprotocolTokenPattern = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+export function secureSocketTarget(url, token) {
+  const base = new URL(String(url));
+  if (typeof token === 'string' && subprotocolTokenPattern.test(token)) {
+    return { url: base.href, protocols: ['codexrm', `codexrm.token.${token}`] };
+  }
+  base.searchParams.set('token', token ?? '');
+  return { url: base.href, protocols: ['codexrm'] };
+}
+
 export function verifyPairing(url, result, invitation) {
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket(url, ['codexrm', `codexrm.token.${result.token}`]);
+    const target = secureSocketTarget(url, result?.token);
+    const socket = new WebSocket(target.url, target.protocols);
     const timer = setTimeout(() => finish(new Error('无法验证电脑 Agent，请确认它在线并重新生成配对码。')), 15000);
     const finish = (error, key) => {
       clearTimeout(timer);

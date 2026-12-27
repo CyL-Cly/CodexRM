@@ -13,16 +13,16 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="CodexRM" />
     <title>CodexRM · 远程工作区</title>
-    <link rel="icon" href="/icons/icon.svg?v=20261226-2" type="image/svg+xml" />
-    <link rel="apple-touch-icon" href="/icons/icon-192.png?v=20261226-2" />
-    <link rel="manifest" href="/manifest.webmanifest?v=20261226-2" />
-    <link rel="modulepreload" href="/app.js?v=20261226-2" />
-    <link rel="modulepreload" href="/chat-markdown.js?v=20261226-2" />
-    <script src="/theme.js?v=20261226-2"></script>
-    <link rel="stylesheet" href="/dsh-theme.css?v=20261226-2" />
-    <link rel="stylesheet" href="/styles.css?v=20261226-2" />
-    <script src="/pwa.js?v=20261226-2" defer></script>
-    <script src="/app.js?v=20261226-2" type="module"></script>
+    <link rel="icon" href="/icons/icon.svg?v=20261227-1" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icons/icon-192.png?v=20261227-1" />
+    <link rel="manifest" href="/manifest.webmanifest?v=20261227-1" />
+    <link rel="modulepreload" href="/app.js?v=20261227-1" />
+    <link rel="modulepreload" href="/chat-markdown.js?v=20261227-1" />
+    <script src="/theme.js?v=20261227-1"></script>
+    <link rel="stylesheet" href="/dsh-theme.css?v=20261227-1" />
+    <link rel="stylesheet" href="/styles.css?v=20261227-1" />
+    <script src="/pwa.js?v=20261227-1" defer></script>
+    <script src="/app.js?v=20261227-1" type="module"></script>
   </head>
   <body>
     <div id="app">
@@ -148,6 +148,8 @@
               <span id="header-status">尚未连接设备</span>
             </div>
             <span id="demo-badge" class="demo-badge" hidden>演示模式</span>
+            <span id="transport-badge" class="transport-badge" role="status" hidden>服务器中继</span>
+            <span id="agent-version-badge" class="version-badge" role="status" title="电脑端版本较旧，建议更新" hidden>电脑端版本较旧，建议更新</span>
           </div>
           <div class="header-actions">
             <button id="connection-button" class="connection-badge topbar-pill" type="button" title="选择设备"
@@ -376,6 +378,7 @@
           默认完整访问、从不请求审批。设置应用于新会话和下一次发送。
         </p>
         <div id="device-detail" class="device-detail"></div>
+        <p class="field-help version-hint" id="agent-version-hint" role="status" hidden></p>
         <button class="secondary-button agent-update-button" id="close-codex-desktop" type="button" hidden>
           关闭桌面 Codex
         </button>

@@ -44,6 +44,78 @@ function optionalStatus(id, label, value, time = false) {
   element.hidden = !value;
   element.textContent = value ? `${label}${time ? new Date(value).toLocaleString() : value}` : "";
 }
+let retryCountdownTimer = null;
+let retryCountdownAt = null;
+function formatRetryCountdown(value, now = Date.now()) {
+  const at = typeof value === "number" ? value : new Date(value).getTime();
+  if (!Number.isFinite(at)) return "";
+  const seconds = Math.ceil((at - now) / 1000);
+  if (seconds <= 0) return "即将重试";
+  if (seconds < 60) return `约 ${seconds} 秒后重试`;
+  const minutes = Math.floor(seconds / 60);
+  const restSeconds = seconds % 60;
+  if (minutes < 60) return restSeconds ? `约 ${minutes} 分 ${restSeconds} 秒后重试` : `约 ${minutes} 分钟后重试`;
+  const hours = Math.floor(minutes / 60);
+  const restMinutes = minutes % 60;
+  return restMinutes ? `约 ${hours} 小时 ${restMinutes} 分钟后重试` : `约 ${hours} 小时后重试`;
+}
+function updateRetryCountdownText() {
+  retryCountdownTimer = null;
+  if (retryCountdownAt === null) return;
+  const countdown = formatRetryCountdown(retryCountdownAt);
+  const element = $("next-retry");
+  if (!countdown) {
+    element.hidden = true;
+    element.textContent = "";
+    retryCountdownAt = null;
+    return;
+  }
+  element.hidden = false;
+  element.textContent = countdown === "即将重试" ? countdown : `${countdown}（预计 ${new Date(retryCountdownAt).toLocaleTimeString()}）`;
+  if (retryCountdownAt > Date.now()) retryCountdownTimer = setTimeout(updateRetryCountdownText, 1000);
+}
+function renderNextRetry(data) {
+  if (retryCountdownTimer != null) clearTimeout(retryCountdownTimer);
+  retryCountdownTimer = null;
+  retryCountdownAt = null;
+  const retrying = data.state === "retrying" || data.state === "degraded";
+  const at = data.nextRetryAt ? new Date(data.nextRetryAt).getTime() : NaN;
+  if (retrying && Number.isFinite(at)) {
+    retryCountdownAt = at;
+    updateRetryCountdownText();
+  } else {
+    optionalStatus("next-retry", "下次重试：", data.nextRetryAt, true);
+  }
+}
+function describeCodexIssue(errorText) {
+  const error = String(errorText || "").trim();
+  if (!error) return null;
+  if (/未找到\s*Codex\s*CLI|Codex CLI not found/i.test(error)) return { kind: "missing", title: "Codex 未就绪（未找到 CLI）" };
+  if (/Codex 桌面版可能正在更新|Codex 组件暂时被占用|Codex desktop may be updating|temporarily locked/i.test(error)) {
+    return { kind: "updating", title: "Codex 桌面版更新或组件占用中" };
+  }
+  return null;
+}
+function isValidClientId(id) {
+  return typeof id === "string" && id.length > 0 && id.length <= 128 && !/[\s\p{Cc}\/\\,]/u.test(id);
+}
+function friendlyRemoveError(error) {
+  const raw = String((error && error.message) || error || "").trim();
+  if (/^HTTP 401$|^HTTP 403$/.test(raw) || /unauthorized|forbidden/i.test(raw)) {
+    return "移除设备授权失败：服务器拒绝了连接授权，请检查授权密钥";
+  }
+  if (/^HTTP 404$/.test(raw) || /client not found|404 page not found/i.test(raw)) {
+    return "移除设备授权失败：该设备可能已被移除或不存在，请刷新列表确认";
+  }
+  if (/timeout|timed out|deadline exceeded|超时/i.test(raw)) {
+    return "移除设备授权失败：连接服务器超时，请检查网络后重试";
+  }
+  if (/^HTTP \d+$|^\d{3}$|Failed to fetch|NetworkError/i.test(raw)) {
+    return "移除设备授权失败：网络或服务器暂时不可用，请稍后重试";
+  }
+  if (!raw) return "移除设备授权失败，请稍后重试";
+  return /^(移除|设备 ID)/.test(raw) ? raw : `移除设备授权失败：${raw}`;
+}
 function status(data) {
   let update = data.updateStatus || (typeof data.update === "string" ? data.update : data.update?.status || data.update?.message) || "";
   if (data.updatePending) update = "更新已就绪，等待所有进行中的对话和排队消息结束后自动安装。";
@@ -52,11 +124,28 @@ function status(data) {
   $("overview-connection").textContent = data.status || "状态未知";
   $("overview-connection").classList.toggle("metric-online", data.status === "已连接");
   $("status").className = `status ${data.status === "已连接" ? "connected" : data.status === "连接失败" ? "failed" : ""}`;
-  $("connection-error").textContent = data.status === "已连接" ? "" : data.error || "";
+  const connected = data.state === "connected" || data.status === "已连接";
+  const retrying = data.state === "retrying" || data.state === "degraded";
+  const issue = describeCodexIssue(data.error);
+  const codexStatus = $("codex-status");
+  codexStatus.hidden = !issue;
+  codexStatus.textContent = issue ? `${issue.title}：${data.error}` : "";
+  $("connection-error").textContent = connected || issue ? "" : data.error || "";
   const phases = { connecting: "正在连接中继", connected: "中继已连接", retrying: "正在等待重试", degraded: "连接受限，部分功能可能不可用" };
-  optionalStatus("connection-phase", "连接阶段：", phases[data.state] || (data.state ? String(data.state) : ""));
+  const phase = issue?.kind === "missing" ? "等待 Codex CLI 就绪（未找到）" : issue?.kind === "updating" ? "等待 Codex 桌面版更新完成" : (phases[data.state] || (data.state ? String(data.state) : ""));
+  optionalStatus("connection-phase", "连接阶段：", phase);
   optionalStatus("last-connected", "最近连接：", data.lastConnectedAt, true);
-  optionalStatus("next-retry", "下次重试：", data.nextRetryAt, true);
+  renderNextRetry(data);
+  const transportHint = $("transport-hint");
+  transportHint.hidden = !(connected || (retrying && !issue));
+  transportHint.textContent = connected
+    ? "传输提示：同一局域网或 NAT 打洞成功时优先走 LAN / P2P 直连；直连不可用时自动回退中继转发，无需手动切换。"
+    : retrying && !issue
+      ? "传输提示：中继恢复前新的 P2P 信令与打洞会暂缓；同一局域网内已授权设备在授权有效期内仍可尝试 LAN 直连。"
+      : "";
+  const syncHint = $("devices-sync-hint");
+  syncHint.hidden = !connected;
+  syncHint.textContent = connected ? "中继已连接：设备授权变更通过服务端推送实时同步至本机，减少后台轮询。" : "";
 }
 function apply(data) {
   $("server").value = data.server || "";
@@ -134,10 +223,19 @@ async function devices() {
     remove.className = "text-button";
     remove.textContent = "移除授权";
     remove.addEventListener("click", () => {
+      const clientId = typeof row.clientId === "string" ? row.clientId.trim() : "";
+      if (!isValidClientId(clientId)) {
+        notice("无法移除：该设备缺少有效的 clientId，请点击「刷新列表」获取最新设备信息。", true);
+        return;
+      }
       if (!confirm(`移除“${deviceName}”（ID ${shortId}）的访问授权？\n最近 IP：${lastIP}\n最近连接：${lastConnectedAt}\n配对于：${pairedAt}`)) return;
       action(remove, async () => {
         requireSaved();
-        await api(`/api/devices/${encodeURIComponent(row.clientId)}`, { method: "DELETE" });
+        try {
+          await api(`/api/devices/${encodeURIComponent(clientId)}`, { method: "DELETE" });
+        } catch (error) {
+          throw new Error(friendlyRemoveError(error));
+        }
         try { await devices(); notice("设备授权已移除。"); }
         catch (error) { notice(`设备授权已移除，但刷新设备列表失败：${error.message}`, true); }
       });

@@ -264,6 +264,18 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .form-footer .hint { margin: 0; }
 #settings-form .form-footer, #login-form .form-footer { justify-content: space-between; }
 .status-details { display: flex; flex-wrap: wrap; gap: 0 14px; }
+.status-banner {
+  margin-top: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 5px;
+  background: var(--raised);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
 details { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 12px; }
 summary { color: var(--text); font-weight: 600; cursor: pointer; }
 .card > details:only-child { margin: 0; padding: 0; border: 0; }

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -445,5 +446,44 @@ func TestSettingsPairListAndRevokeAgainstRelay(t *testing.T) {
 	code, b = request(t, base, token, "GET", "/api/devices", nil)
 	if code != 200 || strings.TrimSpace(string(b)) != "[]" {
 		t.Fatalf("revoked device remained: %s", b)
+	}
+}
+
+func TestDeviceRemovalValidationAndFriendlyErrors(t *testing.T) {
+	for _, id := range []string{"cli_abc-123", "browser"} {
+		if !validDeviceClientID(id) {
+			t.Errorf("validDeviceClientID(%q) = false, want true", id)
+		}
+	}
+	for _, id := range []string{"", " ", ".", "..", "cli_a cli_b", "cli_a\tb", "cli_a/b", `cli_a\b`, "cli_a,b", "cli_a\nb", "cli_a\u00a0b", strings.Repeat("a", 129)} {
+		if validDeviceClientID(id) {
+			t.Errorf("validDeviceClientID(%q) = true, want false", id)
+		}
+	}
+
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{errors.New("HTTP 401"), "连接授权"},
+		{errors.New("HTTP 403"), "连接授权"},
+		{errors.New("HTTP 404"), "不存在"},
+		{errors.New("HTTP 503"), "暂时不可用"},
+		{context.DeadlineExceeded, "超时"},
+		{errors.New("open key: permission denied"), "permission denied"},
+	} {
+		got := friendlyRemoveDeviceError(tc.err)
+		if !strings.Contains(got, "移除设备授权失败") || !strings.Contains(got, tc.want) {
+			t.Errorf("friendlyRemoveDeviceError(%v) = %q, want Chinese prefix and %q", tc.err, got, tc.want)
+		}
+	}
+
+	_, base, token, _ := startHost(t, clientconfig.Connection{})
+	for _, path := range []string{"/api/devices/", "/api/devices/cli_a%20cli_b", "/api/devices/cli_a%2Fb", "/api/devices/%20"} {
+		code, b := request(t, base, token, http.MethodDelete, path, nil)
+		var payload map[string]string
+		if code != http.StatusBadRequest || json.Unmarshal(b, &payload) != nil || !strings.Contains(payload["error"], "clientId") {
+			t.Errorf("DELETE %s: status %d body %s, want 400 JSON clientId error", path, code, b)
+		}
 	}
 }

@@ -695,7 +695,12 @@ func (s *Server) deleteClient(w http.ResponseWriter, r *http.Request) {
 		return s.store.DeleteClient(a.AgentID, clientID)
 	})
 	if err != nil {
-		fail(w, 404, "client not found")
+		if errors.Is(err, store.ErrNotFound) {
+			failWithCode(w, http.StatusNotFound, "client_not_found", "client not found")
+			return
+		}
+		log.Printf("delete client failed: %v", err)
+		failWithCode(w, http.StatusInternalServerError, "internal_error", "failed to delete client")
 		return
 	}
 	s.notifyClientsChanged(a.AgentID)
@@ -711,6 +716,7 @@ func (s *Server) agentWS(w http.ResponseWriter, r *http.Request) {
 		failWithCode(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
+	log.Printf("auth_ok role=agent endpoint=/api/v1/agent/ws auth_via=%s", authVia)
 	if err := s.store.SetAgentAppVersion(a.AgentID, r.Header.Get(protocol.AppVersionHeader)); err != nil {
 		log.Printf("update agent version: %v", err)
 	}
@@ -731,6 +737,7 @@ func (s *Server) clientWS(w http.ResponseWriter, r *http.Request) {
 		failWithCode(w, http.StatusUnauthorized, "secure_repair_required", "re-pair with a secure code")
 		return
 	}
+	log.Printf("auth_ok role=client endpoint=/api/v1/client/ws auth_via=%s", authVia)
 	if s.beforeClientUpgrade != nil {
 		s.beforeClientUpgrade()
 	}

@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/CyL-Cly/CodexRM/agent"
 	"github.com/CyL-Cly/CodexRM/internal/agentcontrol"
@@ -462,6 +463,14 @@ func (h *Host) devices(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	id := ""
+	if r.Method == http.MethodDelete {
+		id = strings.TrimPrefix(r.URL.Path, "/api/devices/")
+		if !validDeviceClientID(id) {
+			respond(w, http.StatusBadRequest, map[string]string{"error": "设备 ID 无效：应为非空且不含空白或斜杠的单个 clientId，请刷新设备列表后重试"})
+			return
+		}
+	}
 	h.opMu.Lock()
 	defer h.opMu.Unlock()
 	a, ctx, cancel, err := h.current(r.Context())
@@ -471,13 +480,8 @@ func (h *Host) devices(w http.ResponseWriter, r *http.Request) {
 	}
 	defer cancel()
 	if r.Method == http.MethodDelete {
-		id := strings.TrimPrefix(r.URL.Path, "/api/devices/")
-		if id == "" || id == r.URL.Path || strings.Contains(id, "/") {
-			http.NotFound(w, r)
-			return
-		}
 		if err := a.RemoveDevice(ctx, id); err != nil {
-			failure(w, err)
+			respond(w, http.StatusBadRequest, map[string]string{"error": friendlyRemoveDeviceError(err)})
 			return
 		}
 		respond(w, 200, map[string]bool{"ok": true})
@@ -493,4 +497,44 @@ func (h *Host) devices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond(w, 200, devices)
+}
+
+// validDeviceClientID mirrors the relay's single-identifier rules so malformed
+// or multi-segment IDs never reach RemoveDevice.
+func validDeviceClientID(id string) bool {
+	if id == "" || len(id) > 128 || id == "." || id == ".." {
+		return false
+	}
+	for _, r := range id {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '/' || r == '\\' || r == ',' {
+			return false
+		}
+	}
+	return true
+}
+
+func friendlyRemoveDeviceError(err error) string {
+	if err == nil {
+		return "移除设备授权失败，请稍后重试"
+	}
+	msg := strings.TrimSpace(err.Error())
+	switch msg {
+	case "HTTP 401", "HTTP 403":
+		return "移除设备授权失败：服务器拒绝了连接授权，请检查授权密钥或重新保存服务器设置"
+	case "HTTP 404":
+		return "移除设备授权失败：该设备可能已被移除或不存在，请刷新设备列表确认"
+	case "HTTP 400":
+		return "移除设备授权失败：设备标识不被服务器接受，请刷新设备列表后重试"
+	}
+	if strings.HasPrefix(msg, "HTTP 5") {
+		return "移除设备授权失败：远程服务器暂时不可用，请稍后重试"
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return "移除设备授权失败：连接服务器超时，请检查网络连接后重试"
+	}
+	if msg == "" {
+		return "移除设备授权失败，请稍后重试"
+	}
+	return "移除设备授权失败：" + msg
 }

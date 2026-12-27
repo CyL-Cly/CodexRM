@@ -1,4 +1,4 @@
-import { renderChatMarkdown } from "./chat-markdown.js?v=20261226-2";
+import { renderChatMarkdown } from "./chat-markdown.js?v=20261227-1";
 
 const $ = (id) => document.getElementById(id);
 const paths = {
@@ -77,6 +77,9 @@ const state = {
   browserOnline: globalThis.navigator?.onLine !== false,
   connectionStatus: "",
   pairingExpired: false,
+  pairingNoticeMessage: "",
+  preOpenRejects: 0,
+  transportMode: "",
   backgroundSuspended: false,
   visibilityTimer: null,
   pingID: null,
@@ -1012,8 +1015,30 @@ function restoreFocus(root, focusId) {
     .find((node) => node.dataset.focusId === focusId && !node.disabled);
   target?.focus({ preventScroll: true });
 }
+function isThreadConflictError(message) {
+  const text = String(message || "");
+  return /active writer/i.test(text) ||
+    /thread-store conflict/i.test(text) ||
+    text.includes("该会话正被电脑端 Codex 桌面应用占用");
+}
+function compactErrorMessage(message) {
+  const raw = String(message ?? "").trim();
+  if (!raw) return raw;
+  const text = raw
+    .replace(/（原始错误：[\s\S]*?）/g, "")
+    .replace(/（原始错误：[\s\S]*$/g, "")
+    .replace(/[ \t]{2,}/g, " ")
+      .replace(/[ \t]+([。！？；，])/g, "$1")
+      .trim();
+  if (isThreadConflictError(raw)) {
+    return text.includes("该会话正被电脑端 Codex 桌面应用占用")
+      ? text
+      : "该会话正被电脑端 Codex 桌面应用占用，请先结束或切换桌面端会话后重试，或新建会话继续";
+  }
+  return text || raw;
+}
 function toast(message) {
-  $("toast").textContent = message;
+  $("toast").textContent = compactErrorMessage(message);
   $("toast").hidden = false;
   clearTimeout(state.toastTimer);
   state.toastTimer = setTimeout(() => {
@@ -1062,6 +1087,7 @@ function renderPersistentNotice() {
   const unconfirmed = state.outbox.filter((item) => !pendingOutbox.has(item));
   const entry = unconfirmed.find((item) => item.agentId === state.selected) || unconfirmed[0];
   const actions = state.noticeActions ||= document.createElement("span");
+  actions.className = "connection-notice-actions";
   if (!notice.contains(actions)) notice.append(actions);
   actions.replaceChildren();
   if (entry) {
@@ -1086,7 +1112,7 @@ function renderPersistentNotice() {
   if (state.pairingExpired) {
     notice.dataset.status = "pairing-expired";
     notice.hidden = false;
-    text.textContent = "配对已失效，请重新配对；草稿会保留";
+    text.textContent = state.pairingNoticeMessage || "配对已失效，请重新配对；草稿会保留";
     const pair = document.createElement("button");
     pair.type = "button";
     pair.textContent = "重新配对";
@@ -1191,6 +1217,7 @@ async function api(path, body, token) {
   if (!response.ok) {
     const error = new Error(data.error || `HTTP ${response.status}`);
     error.status = response.status;
+    if (typeof data.code === "string") error.code = data.code;
     throw error;
   }
   return data;
@@ -1229,6 +1256,7 @@ function browserClientProfile() {
 }
 const syncedClientProfiles = new Map();
 async function syncClientProfile(device) {
+  if (!device?.token) return;
   const profile = browserClientProfile();
   const signature = JSON.stringify(profile);
   if (syncedClientProfiles.get(device.token) === signature) return;
@@ -1250,8 +1278,14 @@ function disconnectSocket({ preservePairingExpired = false } = {}) {
   clearTimeout(state.connectionTimer);
   clearTimeout(state.pongTimer);
   clearInterval(state.pingTimer);
+  state.reconnectTimer = null;
+  state.connectionTimer = null;
+  state.pongTimer = null;
   state.pingID = null;
-  if (!preservePairingExpired) state.pairingExpired = false;
+  if (!preservePairingExpired) {
+    state.pairingExpired = false;
+    state.pairingNoticeMessage = "";
+  }
   connectionNotice();
   state.secureRelay = null;
   if (state.socket) {
@@ -1318,7 +1352,7 @@ function pingSocket() {
   socket.send(JSON.stringify({ type: "ping", pingId: state.pingID }));
 }
 function resumeConnection() {
-  if (!state.browserOnline || document.hidden || !currentDevice() || state.pairingExpired) return;
+  if (!state.browserOnline || document.hidden || !currentDevice()?.token || state.pairingExpired) return;
   if (state.connectionStatus === "success") connectionNotice("success");
   if (state.socket?.readyState === WebSocket.OPEN) {
     pingSocket();
@@ -1350,29 +1384,75 @@ function clientSocketURL() {
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   return url;
 }
-const secureRelayModule = () => import("./secure-relay.js?v=20261226-2");
+const subprotocolTokenPattern = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+function clientSocketTarget(token) {
+  const url = clientSocketURL();
+  if (typeof token === "string" && subprotocolTokenPattern.test(token)) {
+    return { url, protocols: ["codexrm", `codexrm.token.${token}`] };
+  }
+  url.searchParams.set("token", token);
+  return { url, protocols: ["codexrm"] };
+}
+const authProbes = new Map();
+function handleClientUnauthorized(device, code) {
+  disconnectSocket({ preservePairingExpired: true });
+  clearTimeout(state.reconnectTimer);
+  state.reconnectTimer = null;
+  if (device?.token) {
+    syncedClientProfiles.delete(device.token);
+    state.devices = state.devices.filter(
+      (item) => !(item.token === device.token && item.agent?.agentId === device.agent?.agentId),
+    );
+    if (device.agent) clearImageScope(device);
+  }
+  if (!state.devices.some((item) => item.agent?.agentId === state.selected))
+    state.selected = state.devices[0]?.agent?.agentId || null;
+  persist();
+  state.pairingExpired = true;
+  state.pairingNoticeMessage = code === "secure_repair_required"
+    ? "安全配对已升级，请重新扫码配对；草稿会保留"
+    : "连接凭据已失效或被移除，请重新扫码配对；草稿会保留";
+  resetView();
+  connectionNotice();
+  renderDevices();
+  renderConnection();
+  toast(state.pairingNoticeMessage);
+}
+const secureRelayModule = () => import("./secure-relay.js?v=20261227-1");
 function connect({ reconnect = false } = {}) {
   if (state.backgroundSuspended && document.visibilityState === "hidden") return;
+  if (reconnect && state.pairingExpired) return;
   state.backgroundSuspended = false;
   disconnectSocket();
   const device = currentDevice();
+  if (!reconnect) state.preOpenRejects = 0;
   if (device && reconnect) connectionNotice("reconnecting");
   renderDevices();
   renderConnection();
-  if (!device) return;
+  if (!device?.token) return;
   const generation = state.generation;
-  const socket = new WebSocket(clientSocketURL(), [
-    "codexrm",
-    `codexrm.token.${device.token}`,
-  ]);
+  const target = clientSocketTarget(device.token);
+  let socket;
+  try {
+    socket = new WebSocket(target.url.href, target.protocols);
+  } catch {
+    state.reconnectTimer = setTimeout(() => connect({ reconnect: true }), 3000);
+    return;
+  }
+  let opened = false;
   state.socket = socket;
   state.connectionTimer = setTimeout(() => {
     if (generation === state.generation) connect({ reconnect: true });
   }, 10000);
   socket.onopen = () => {
     if (generation !== state.generation) return;
+    opened = true;
+    state.preOpenRejects = 0;
     state.pingTimer = setInterval(pingSocket, 25000);
-    void syncClientProfile(device).catch(() => {});
+    void syncClientProfile(device).catch((error) => {
+      if (error?.status === 401 && generation === state.generation && socket === state.socket)
+        handleClientUnauthorized(device, error.code);
+    });
   };
   const isCurrent = () => generation === state.generation && socket === state.socket && socket.readyState === WebSocket.OPEN;
   const onEnvelope = envelope => {
@@ -1453,11 +1533,12 @@ function connect({ reconnect = false } = {}) {
     else void secure.then(channel => { if (isCurrent()) channel.consume(envelope); }).catch(() => {});
   };
   socket.onclose = async () => {
-    if (generation !== state.generation) return;
+    if (generation !== state.generation || state.pairingExpired || !device?.token) return;
     clearInterval(state.pingTimer);
     clearTimeout(state.connectionTimer);
     clearTimeout(state.pongTimer);
     state.pingID = null;
+    state.reconnectTimer = null;
     connectionNotice("reconnecting");
     state.online = false;
     state.loaded = false;
@@ -1468,17 +1549,32 @@ function connect({ reconnect = false } = {}) {
     renderDevices();
     state.reconnectTimer = setTimeout(() => connect({ reconnect: true }), 3000);
     try {
-      await api("/api/v1/agents", null, device.token);
-    } catch (error) {
-      if (generation !== state.generation) return;
-      if (error.status === 401) {
-        clearTimeout(state.reconnectTimer);
+      let probe = authProbes.get(device.token);
+      if (!probe) {
+        probe = api("/api/v1/agents", null, device.token);
+        authProbes.set(device.token, probe);
+        try {
+          await probe;
+        } finally {
+          if (authProbes.get(device.token) === probe) authProbes.delete(device.token);
+        }
+      } else {
+        await probe;
+      }
+      if (generation !== state.generation || opened || state.pairingExpired) return;
+      // A reachable server accepting this token over HTTP but repeatedly rejecting the WS
+      // upgrade hides the HTTP 401 code from the WebSocket API (e.g. secure_repair_required).
+      if (++state.preOpenRejects >= 2) {
+        disconnectSocket({ preservePairingExpired: true });
         state.pairingExpired = true;
+        state.pairingNoticeMessage = "安全配对已升级或服务器拒绝当前连接，请重新扫码配对；草稿会保留";
         connectionNotice();
         renderConnection();
-        toast("此浏览器的配对已失效，请重新配对；草稿会保留");
-        return;
+        toast(state.pairingNoticeMessage);
       }
+    } catch (error) {
+      if (generation !== state.generation) return;
+      if (error.status === 401) handleClientUnauthorized(device, error.code);
     }
   };
   socket.onerror = () => {};
@@ -1569,7 +1665,9 @@ async function bootstrap(generation) {
 function renderConnection() {
   const device = currentDevice();
   const connected = state.online && state.browserOnline;
+  const transportLabel = connected ? transportModeLabel(state.transportMode || "relay") : "";
   $("connection-button").classList.toggle("online", connected);
+  $("connection-button").title = transportLabel ? `当前连接方式：${transportLabel} · 选择设备` : "选择设备";
   $("connection-label").textContent = !state.browserOnline
     ? "浏览器离线"
     : connected
@@ -1584,14 +1682,37 @@ function renderConnection() {
   $("sidebar-status").textContent = !state.browserOnline
     ? "网络已离线，草稿会保留"
     : connected
-      ? "设备已连接 · 任务在本地运行"
+      ? `设备已连接 · ${transportLabel}`
       : device
         ? "等待本地连接器上线"
         : "尚未连接设备";
+  const transportBadge = $("transport-badge");
+  if (transportBadge) {
+    transportBadge.hidden = !transportLabel;
+    transportBadge.textContent = transportLabel;
+  }
+  const agentVersion = device?.agent?.appVersion || (connected ? state.info?.version : "");
+  const legacyVersion = Boolean(device && isLegacyAgentVersion(agentVersion));
+  const versionBadge = $("agent-version-badge");
+  if (versionBadge) {
+    versionBadge.hidden = !legacyVersion;
+    versionBadge.textContent = legacyVersion ? "电脑端版本较旧，建议更新" : "";
+  }
   renderComposerControls();
   renderWorkspacePath();
   renderMessageQueue();
   renderPersistentNotice();
+}
+function isLegacyAgentVersion(version) {
+  return /^\s*(?:v)?0\./.test(String(version ?? ""));
+}
+function transportModeLabel(mode) {
+  const value = String(mode ?? "").trim().toLowerCase();
+  if (["lan", "lan-direct", "local", "local-direct"].includes(value) || mode === "局域网直连")
+    return "局域网直连";
+  if (["p2p", "p2p-direct", "direct", "direct-p2p", "quic", "p2p 直连"].includes(value))
+    return "P2P 直连";
+  return "服务器中继";
 }
 const providerSwitchHint = "请切换到可用的供应商后继续对话";
 
@@ -1657,11 +1778,14 @@ function createDeviceButton(device) {
   const selected = device.agent.agentId === state.selected;
   const version = selected && state.info?.version ? state.info.version : device.agent.appVersion;
   const versionLabel = version ? ` · v${version}` : "";
+  const legacy = isLegacyAgentVersion(device.agent.appVersion || version);
+  const legacyHint = legacy ? '<small class="version-hint-inline">电脑端版本较旧，建议更新</small>' : "";
   const button = document.createElement("button");
   button.type = "button";
   button.className = `device ${selected ? "selected" : ""} ${selected && state.online ? "online" : ""}`;
   button.setAttribute("aria-pressed", selected);
-  button.innerHTML = `<span class="device-icon">${icon("monitor")}</span><span><strong>${escapeHTML(device.agent.serverName)}</strong><small>${escapeHTML(device.agent.os || "computer")}${escapeHTML(versionLabel)} · ${selected ? (state.online ? "在线" : "离线") : "已配对"}</small></span><i class="status-dot"></i>`;
+  if (legacy) button.title = "电脑端版本较旧，建议更新";
+  button.innerHTML = `<span class="device-icon">${icon("monitor")}</span><span><strong>${escapeHTML(device.agent.serverName)}</strong><small>${escapeHTML(device.agent.os || "computer")}${escapeHTML(versionLabel)} · ${selected ? (state.online ? "在线" : "离线") : "已配对"}</small>${legacyHint}</span><i class="status-dot"></i>`;
   button.onclick = () => selectDevice(device);
   return button;
 }
@@ -2242,7 +2366,7 @@ async function openThread(id, silent = false) {
     try {
       result = await rpc("thread/resume", { threadId: id });
     } catch (error) {
-      if (/active writer/i.test(error.message)) {
+      if (isThreadConflictError(error?.message)) {
         result = state.info?.threadSnapshots
           ? await rpc("codexrm/thread/snapshot", { threadId: id })
           : await rpc("thread/read", { threadId: id, includeTurns: true });
@@ -2859,7 +2983,7 @@ function onEvent(msg) {
       dirtyMessageItems.add(item.id);
     }
     if (p.turn.error) turn.error = p.turn.error;
-    announceTurn(p.turn.error?.message ? `任务失败：${p.turn.error.message}`
+    announceTurn(p.turn.error?.message ? `任务失败：${compactErrorMessage(p.turn.error.message)}`
       : p.turn.status === "failed" ? "任务失败" : p.turn.status === "interrupted" ? "任务已停止"
         : "任务已完成");
   } else if (method === "item/started" || method === "item/completed" || method === "item/updated") {
@@ -2894,7 +3018,7 @@ function onEvent(msg) {
     const t = turnFor(p.turnId || "error");
     t.error = p.error || { message: "Codex 发生错误" };
     if (!p.willRetry) t.status = "failed";
-    if (!p.willRetry) announceTurn(`任务失败：${t.error.message || "Codex 发生错误"}`);
+    if (!p.willRetry) announceTurn(`任务失败：${compactErrorMessage(t.error.message || "Codex 发生错误")}`);
   }
   scheduleRender();
   if (["turn/started", "turn/completed", "error"].includes(method))
@@ -3362,7 +3486,7 @@ function renderMessages() {
     if (turn.codexrmHistoryOmitted)
       addBlock(`omitted:${turn.id}`, '<div class="turn-status">部分历史记录已被 Codex 省略，无法完整显示</div>');
     if (turn.error)
-      addBlock(`error:${turn.id}`, `<div class="error-message">${escapeHTML(turn.error.message || JSON.stringify(turn.error))}</div>`);
+      addBlock(`error:${turn.id}`, `<div class="error-message">${escapeHTML(compactErrorMessage(turn.error.message || JSON.stringify(turn.error)))}</div>`);
     if (status === "interrupted")
       addBlock(`status:${turn.id}`, '<div class="turn-status">任务已中断</div>');
     else if (state.readOnly && status === "inProgress")
@@ -4267,9 +4391,18 @@ function settings() {
   $("approval-policy").value = state.settings.approvalPolicy || "never";
   const d = currentDevice();
   const version = state.info?.version || d?.agent.appVersion;
+  const transport = d ? ` · 连接方式：${transportModeLabel((state.online && state.transportMode) || "relay")}` : "";
   $("device-detail").textContent = d
-    ? `${d.agent.serverName} · ${d.agent.os} ${d.agent.arch}${version ? ` · 电脑 Agent v${version}` : " · 电脑 Agent 版本未知"}${state.info ? ` · ${state.info.transport}` : ""}`
+    ? `${d.agent.serverName} · ${d.agent.os} ${d.agent.arch}${version ? ` · 电脑 Agent v${version}` : " · 电脑 Agent 版本未知"}${transport}`
     : "尚未选择设备";
+  const versionHint = $("agent-version-hint");
+  if (versionHint) {
+    const legacy = Boolean(d && isLegacyAgentVersion(d.agent.appVersion || version));
+    versionHint.hidden = !legacy;
+    versionHint.textContent = legacy
+      ? "电脑端版本较旧，建议更新。请在电脑上更新 CodexRM Agent 至最新版本（当前最新 1.7.x），以获得完整的连接与协作功能。"
+      : "";
+  }
   $("disconnect").hidden = !d;
   $("close-codex-desktop").hidden = !canCloseCodexDesktop();
   const remoteUpdate = Boolean(d && state.online && state.info?.remoteUpdate);
@@ -4345,7 +4478,7 @@ $("pair-form").onsubmit = async (event) => {
     try {
       result.secureKey = await verifyPairing(clientSocketURL(), result, invitation);
     } catch (error) {
-      void api("/api/v1/client/revoke", {}, result.token).catch(() => {});
+      if (result.token) void api("/api/v1/client/revoke", {}, result.token).catch(() => {});
       throw error;
     }
     $("pair-code").value = "";
@@ -4362,22 +4495,35 @@ $("pair-form").onsubmit = async (event) => {
     connect();
     $("pair-dialog").close();
     toast(`配对成功：${result.agent.serverName}`);
-    if (old) {
+    if (old?.token) {
       clearImageScope(old);
       api("/api/v1/client/revoke", {}, old.token).catch(() => {});
     }
   } catch (error) {
-    $("pair-error").textContent =
-      {
-        404: "找不到这个配对码，请确认输入正确。",
-        410: "配对码已过期，请在电脑上重新生成。",
-        409: "配对码已使用，请重新生成。",
-      }[error.status] || error.message;
+    $("pair-error").textContent = pairingErrorMessage(error);
   } finally {
     $("pair-submit").disabled = false;
     $("pair-submit").innerHTML = "连接设备" + icon("arrow-right");
   }
 };
+const pairingCodeMessages = {
+  pairing_not_found: "找不到这个配对码，请核对配对码是否完整正确；若已失效，请在电脑上重新生成。",
+  pairing_expired: "配对码已过期（有效期 10 分钟），请在电脑上重新生成配对码后再试。",
+  pairing_claimed: "这个配对码已被使用，请在电脑上重新生成新的配对码后再扫码。",
+  capacity_exceeded: "服务器可配对的设备数量已达上限，请稍后再试，或在电脑端移除闲置的已配对设备后重试。",
+  secure_repair_required: "安全配对已升级，请重新扫码配对（请在电脑上重新生成 rm2 加密配对码）。",
+  unauthorized: "连接凭据已失效，请重新扫码配对。",
+};
+function pairingErrorMessage(error) {
+  if (error?.code && pairingCodeMessages[error.code]) return pairingCodeMessages[error.code];
+  const byStatus = {
+    404: "找不到这个配对码，请确认输入正确。",
+    410: "配对码已过期，请在电脑上重新生成。",
+    409: "配对码已使用，请重新生成。",
+    429: pairingCodeMessages.capacity_exceeded,
+  }[error?.status];
+  return byStatus || error?.message || "配对失败，请稍后重试。";
+}
 $("settings-form").onsubmit = (event) => {
   event.preventDefault();
   state.settings = {
@@ -4396,14 +4542,17 @@ $("disconnect").onclick = async () => {
   const d = currentDevice();
   if (!d) return;
   $("disconnect").disabled = true;
-  try {
-    await api("/api/v1/client/revoke", {}, d.token);
-  } catch (e) {
-    if (e.status !== 401) {
-      showError(e);
-      $("disconnect").disabled = false;
-      return;
+  if (d.token) {
+    try {
+      await api("/api/v1/client/revoke", {}, d.token);
+    } catch (e) {
+      if (e.status !== 401) {
+        showError(e);
+        $("disconnect").disabled = false;
+        return;
+      }
     }
+    syncedClientProfiles.delete(d.token);
   }
   disconnectSocket();
   clearImageScope(d);
