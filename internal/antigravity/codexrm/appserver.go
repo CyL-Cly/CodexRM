@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	rmagent "github.com/CyL-Cly/CodexRM/agent"
 	"github.com/CyL-Cly/CodexRM/internal/antigravity/acp"
 	"github.com/CyL-Cly/CodexRM/internal/antigravity/agymodels"
 	"github.com/CyL-Cly/CodexRM/internal/antigravity/agyquota"
@@ -43,6 +45,7 @@ type Backend struct {
 	Start        func(context.Context) (Session, error)
 	List         func(context.Context) ([]acp.SessionInfo, error)
 	Read         func(context.Context, string) ([]acp.HistoryTurn, error)
+	Usage        func(context.Context) (map[string]int64, error)
 	Resume       func(context.Context, string) (Session, error)
 	Quota        agyquota.Reader
 }
@@ -166,6 +169,47 @@ func newAppServer(workspace, attachmentDir string, backend Backend) (*appServer,
 	return s, nil
 }
 func (s *appServer) url() string { return "ws://" + s.listener.Addr().String() + "/rpc" }
+
+func (s *appServer) workspaceTokenUsage(ctx context.Context, paths []string) (map[string]rmagent.WorkspaceUsage, error) {
+	if s.backend.Usage == nil {
+		return nil, errors.New("当前设备不支持工作区 Token 统计")
+	}
+	bySession, err := s.backend.Usage(ctx)
+	if err != nil {
+		return nil, errors.New("暂时无法读取 Antigravity 的 Token 统计")
+	}
+	s.mu.Lock()
+	archived := make(map[string]bool, len(s.annotations))
+	for id, meta := range s.annotations {
+		if meta.Archived {
+			archived[id] = true
+		}
+	}
+	s.mu.Unlock()
+	var totals rmagent.WorkspaceUsage
+	for sessionID, tokens := range bySession {
+		if tokens <= 0 {
+			continue
+		}
+		if tokens > math.MaxInt64-totals.Total {
+			return nil, errors.New("暂时无法读取 Antigravity 的 Token 统计")
+		}
+		totals.Total += tokens
+		if archived[historyID(sessionID)] {
+			totals.Archived += tokens
+		}
+	}
+	workspaceKey := rmagent.UsagePathKey(s.workspace)
+	result := make(map[string]rmagent.WorkspaceUsage, len(paths))
+	for _, cwd := range paths {
+		if rmagent.UsagePathKey(cwd) == workspaceKey {
+			result[cwd] = totals
+		} else {
+			result[cwd] = rmagent.WorkspaceUsage{}
+		}
+	}
+	return result, nil
+}
 func (s *appServer) close() {
 	s.cancel()
 	_ = s.http.Close()

@@ -137,6 +137,9 @@ func TestSecureRelayEndToEnd(t *testing.T) {
 		backend.List = func(context.Context) ([]acp.SessionInfo, error) {
 			return []acp.SessionInfo{{ID: "durable-seed", Title: "Stored ACP session", UpdatedAt: time.Unix(10, 0)}}, nil
 		}
+		backend.Usage = func(context.Context) (map[string]int64, error) {
+			return map[string]int64{"durable-seed": 1200, "session_other": 345}, nil
+		}
 		backend.Resume = func(_ context.Context, id string) (Session, error) { return &fakeSession{id: id}, nil }
 		backend.Fork = func(_ context.Context, id string, point *acp.ForkPoint) (Session, error) {
 			if id == "" || point != nil {

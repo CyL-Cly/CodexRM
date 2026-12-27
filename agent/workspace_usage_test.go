@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -38,16 +40,66 @@ func TestWorkspaceUsageRPC(t *testing.T) {
 	}
 	req := mustJSON(map[string]any{"id": 1, "method": "codexrm/workspace/tokenUsage",
 		"params": map[string]any{"paths": []string{project, other, "/empty"}}})
-	var reply struct{ Result map[string]workspaceUsage }
+	var reply struct{ Result map[string]WorkspaceUsage }
 	a.handle(t.Context(), nil, func(env protocol.Envelope) error {
 		return json.Unmarshal(env.Message, &reply)
 	}, protocol.Envelope{ClientID: "client", Message: req}, nil)
-	if len(reply.Result) != 3 || reply.Result[project] != (workspaceUsage{3_000_000_070, 50}) ||
-		reply.Result[other] != (workspaceUsage{99, 0}) {
+	if len(reply.Result) != 3 || reply.Result[project] != (WorkspaceUsage{3_000_000_070, 50}) ||
+		reply.Result[other] != (WorkspaceUsage{99, 0}) {
 		t.Fatalf("unexpected totals: %+v", reply.Result)
 	}
-	if empty, ok := reply.Result["/empty"]; !ok || empty != (workspaceUsage{}) {
+	if empty, ok := reply.Result["/empty"]; !ok || empty != (WorkspaceUsage{}) {
 		t.Fatalf("missing empty project: %+v", reply.Result)
+	}
+}
+
+func TestWorkspaceUsageCallback(t *testing.T) {
+	a := &Agent{cfg: Config{AppServerURL: "ws://local-adapter"}}
+	if a.supportsWorkspaceTokenUsage() {
+		t.Fatal("app-server agent without callback must not advertise usage")
+	}
+	var called []string
+	var failErr error
+	a.cfg.WorkspaceTokenUsage = func(_ context.Context, paths []string) (map[string]WorkspaceUsage, error) {
+		called = paths
+		if failErr != nil {
+			return nil, failErr
+		}
+		return map[string]WorkspaceUsage{
+			"/ws":    {Total: 1234, Archived: 56},
+			"/extra": {Total: 9999},
+		}, nil
+	}
+	if !a.supportsWorkspaceTokenUsage() {
+		t.Fatal("callback must enable workspaceTokenUsage")
+	}
+	var info struct {
+		Result struct {
+			WorkspaceTokenUsage bool `json:"workspaceTokenUsage"`
+		} `json:"result"`
+	}
+	a.handle(t.Context(), nil, func(env protocol.Envelope) error {
+		return json.Unmarshal(env.Message, &info)
+	}, protocol.Envelope{ClientID: "client", Message: mustJSON(map[string]any{"id": 1, "method": "codexrm/info"})}, nil)
+	if !info.Result.WorkspaceTokenUsage {
+		t.Fatal("codexrm/info did not advertise workspaceTokenUsage")
+	}
+	var reply struct{ Result map[string]WorkspaceUsage }
+	a.handle(t.Context(), nil, func(env protocol.Envelope) error {
+		return json.Unmarshal(env.Message, &reply)
+	}, protocol.Envelope{ClientID: "client", Message: mustJSON(map[string]any{"id": 2, "method": "codexrm/workspace/tokenUsage", "params": map[string]any{"paths": []string{"/ws", "/empty"}}})}, nil)
+	if len(called) != 2 || len(reply.Result) != 2 || reply.Result["/ws"] != (WorkspaceUsage{1234, 56}) {
+		t.Fatalf("unexpected callback result: called=%v result=%+v", called, reply.Result)
+	}
+	if _, leaked := reply.Result["/extra"]; leaked {
+		t.Fatalf("unexpected leaked path: %+v", reply.Result)
+	}
+	if empty, ok := reply.Result["/empty"]; !ok || empty != (WorkspaceUsage{}) {
+		t.Fatalf("missing empty path: %+v", reply.Result)
+	}
+	failErr = errors.New("boom")
+	if _, err := a.workspaceTokenUsage(t.Context(), map[string]any{"paths": []any{"/ws"}}); err == nil {
+		t.Fatal("callback error must propagate")
 	}
 }
 

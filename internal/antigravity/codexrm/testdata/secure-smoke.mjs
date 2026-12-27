@@ -53,6 +53,10 @@ try {
   assert.equal(info.mock, false);
   assert.equal(info.computerFiles, false);
   if (!real) {
+    assert.equal(info.workspaceTokenUsage, true);
+    const usageBefore = await rpc('codexrm/workspace/tokenUsage', { paths: [info.cwd, '/other'] });
+    assert.deepEqual(usageBefore[info.cwd], { totalTokens: 1545, archivedTokens: 0 });
+    assert.deepEqual(usageBefore['/other'], { totalTokens: 0, archivedTokens: 0 });
     const models = (await rpc('codexrm/model/list')).providers[0].models;
     assert.deepEqual(models.map(model => model.id), ['neon', 'carbon']);
     assert(models[1].supportedReasoningEfforts.some(item => item.reasoningEffort === 'max'));
@@ -145,6 +149,11 @@ try {
   await rpc('thread/name/set', { threadId: thread.id, name: 'ACP smoke' });
   await rpc('thread/archive', { threadId: thread.id });
   assert.equal((await rpc('thread/list', { archived: true })).data[0].name, 'ACP smoke');
+  if (!real) {
+    await rpc('thread/archive', { threadId: (await rpc('thread/list')).data.find(t => t.name === 'Stored ACP session').id });
+    const usageAfter = await rpc('codexrm/workspace/tokenUsage', { paths: [info.cwd] });
+    assert.deepEqual(usageAfter[info.cwd], { totalTokens: 1545, archivedTokens: 1200 });
+  }
 } finally {
   clearTimeout(watchdog);
   ws.close();

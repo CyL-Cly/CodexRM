@@ -21,6 +21,7 @@ type Reader interface {
 	Catalog(context.Context) ([]acp.SessionInfo, error)
 	List(context.Context) ([]acp.SessionInfo, error)
 	Read(context.Context, string) ([]acp.HistoryTurn, error)
+	Usage(context.Context) (map[string]int64, error)
 }
 
 type Socket string
@@ -29,6 +30,7 @@ type reply struct {
 	Deleted  bool              `json:"deleted,omitempty"`
 	Sessions []acp.SessionInfo `json:"sessions,omitempty"`
 	Turns    []acp.HistoryTurn `json:"turns,omitempty"`
+	Usage    map[string]int64  `json:"usage,omitempty"`
 	Error    string            `json:"error,omitempty"`
 }
 
@@ -48,6 +50,17 @@ func (s Socket) Read(ctx context.Context, id string) ([]acp.HistoryTurn, error) 
 	}
 	r, err := s.call(ctx, "read "+id)
 	return r.Turns, err
+}
+
+func (s Socket) Usage(ctx context.Context) (map[string]int64, error) {
+	r, err := s.call(ctx, "usage")
+	if err != nil {
+		return nil, err
+	}
+	if r.Usage == nil {
+		return map[string]int64{}, nil
+	}
+	return r.Usage, nil
 }
 
 func (s Socket) call(ctx context.Context, cmd string) (reply, error) {
@@ -92,6 +105,8 @@ func Serve(ctx context.Context, store Reader, r io.Reader, w io.Writer) error {
 		out.Sessions, err = store.Catalog(ctx)
 	case cmd == "list":
 		out.Sessions, err = store.List(ctx)
+	case cmd == "usage":
+		out.Usage, err = store.Usage(ctx)
 	case strings.HasPrefix(cmd, "read ") && sessionID.MatchString(cmd[5:]):
 		out.Turns, err = store.Read(ctx, cmd[5:])
 	default:

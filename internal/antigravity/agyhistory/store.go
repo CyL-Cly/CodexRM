@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,11 +25,13 @@ import (
 )
 
 const (
-	maxFiles        = 2048
-	maxHistoryBytes = 2 << 20
-	maxMessageBytes = 64 << 10
-	maxPayload      = 8 << 20
-	maxSteps        = 16384
+	maxFiles              = 2048
+	maxHistoryBytes       = 2 << 20
+	maxMessageBytes       = 64 << 10
+	maxPayload            = 8 << 20
+	maxSteps              = 16384
+	maxUsageMetadataBytes = 64 << 10
+	maxUsageMetaBlobBytes = 1 << 20
 )
 
 var (
@@ -81,43 +84,25 @@ func (s *Store) list(ctx context.Context, includeEmpty bool) ([]acp.SessionInfo,
 	} else if err != nil {
 		return nil, ErrUnavailable
 	}
-	dir, err := os.Open(s.dir)
+	ids, err := s.conversationIDs()
 	if err != nil {
-		return nil, ErrUnavailable
+		return nil, err
 	}
-	defer dir.Close()
-	candidates, unreadable, recognized := 0, 0, 0
-	for {
-		files, err := dir.ReadDir(128)
-		if len(files) == 0 {
-			if err != nil && err != io.EOF {
-				return nil, ErrUnavailable
-			}
-			break
+	unreadable, recognized := 0, 0
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		for _, f := range files {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+		v, _, err := s.inspect(ctx, id, inspectList)
+		switch {
+		case err == nil:
+			recognized++
+			if !v.Empty || includeEmpty {
+				entries = append(entries, v)
 			}
-			id, ok := strings.CutSuffix(f.Name(), ".db")
-			if !ok || !sessionID.MatchString(id) || f.IsDir() || f.Type()&os.ModeSymlink != 0 {
-				continue
-			}
-			candidates++
-			if candidates > maxFiles {
-				return nil, errors.New("Antigravity history file limit exceeded")
-			}
-			v, _, err := s.inspect(ctx, id, inspectList)
-			switch {
-			case err == nil:
-				recognized++
-				if !v.Empty || includeEmpty {
-					entries = append(entries, v)
-				}
-			case errors.Is(err, ErrNotFound): // Another workspace, unfinished or deleted.
-			default:
-				unreadable++
-			}
+		case errors.Is(err, ErrNotFound): // Another workspace, unfinished or deleted.
+		default:
+			unreadable++
 		}
 	}
 	if ctx.Err() != nil {
@@ -127,6 +112,188 @@ func (s *Store) list(ctx context.Context, includeEmpty bool) ([]acp.SessionInfo,
 		return nil, ErrUnavailable
 	}
 	return entries, nil
+}
+
+func (s *Store) conversationIDs() ([]string, error) {
+	dir, err := os.Open(s.dir)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	defer dir.Close()
+	ids := []string{}
+	for {
+		files, err := dir.ReadDir(128)
+		if len(files) == 0 {
+			if err != nil && err != io.EOF {
+				return nil, ErrUnavailable
+			}
+			break
+		}
+		for _, f := range files {
+			id, ok := strings.CutSuffix(f.Name(), ".db")
+			if !ok || !sessionID.MatchString(id) || f.IsDir() || f.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			if len(ids) >= maxFiles {
+				return nil, errors.New("Antigravity history file limit exceeded")
+			}
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+// Usage returns cumulative token totals (uncached input + cached input + output)
+// per verified root conversation in the configured workspace. Tokens consumed by
+// child trajectories are rolled into their verified root in the same workspace.
+func (s *Store) Usage(ctx context.Context) (map[string]int64, error) {
+	result := map[string]int64{}
+	if err := s.checkDir(); errors.Is(err, os.ErrNotExist) {
+		return result, nil
+	} else if err != nil {
+		return nil, ErrUnavailable
+	}
+	ids, err := s.conversationIDs()
+	if err != nil {
+		return nil, err
+	}
+	var sumTx *sql.Tx
+	var sumStable func() bool
+	var sumClose func()
+	sumTx, sumStable, sumClose, _, err = openRead(ctx, filepath.Join(filepath.Dir(s.dir), "conversation_summaries.db"))
+	if errors.Is(err, ErrNotFound) {
+		sumTx, sumStable, sumClose = nil, nil, nil
+	} else if err != nil {
+		return nil, err
+	} else {
+		defer sumClose()
+	}
+	validRoots := make(map[string]bool, len(ids))
+	pendingChildren := map[string]int64{}
+	unreadable, recognized := 0, 0
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		rootID, tokens, err := s.inspectUsage(ctx, id, sumTx)
+		switch {
+		case err == nil:
+			recognized++
+			if rootID == id {
+				validRoots[id] = true
+				if tokens > 0 {
+					total := result[id]
+					if err := addTokens(&total, uint64(tokens)); err != nil {
+						return nil, err
+					}
+					result[id] = total
+				}
+			} else if tokens > 0 {
+				child := pendingChildren[rootID]
+				if err := addTokens(&child, uint64(tokens)); err != nil {
+					return nil, err
+				}
+				pendingChildren[rootID] = child
+			}
+		case errors.Is(err, ErrNotFound): // Another workspace, unfinished or deleted.
+		default:
+			unreadable++
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if sumStable != nil && !sumStable() {
+		return nil, ErrUnavailable
+	}
+	if unreadable != 0 && recognized == 0 {
+		return nil, ErrUnavailable
+	}
+	for rootID, childTokens := range pendingChildren {
+		if !validRoots[rootID] {
+			continue
+		}
+		total := result[rootID]
+		if err := addTokens(&total, uint64(childTokens)); err != nil {
+			return nil, err
+		}
+		result[rootID] = total
+	}
+	return result, nil
+}
+
+func (s *Store) inspectUsage(ctx context.Context, id string, sumTx *sql.Tx) (rootID string, tokens int64, outErr error) {
+	if !sessionID.MatchString(id) {
+		return "", 0, ErrNotFound
+	}
+	tx, stable, closeDB, _, err := openRead(ctx, filepath.Join(s.dir, id+".db"))
+	if err != nil {
+		return "", 0, err
+	}
+	defer closeDB()
+	defer func() {
+		if outErr == nil && !stable() {
+			outErr = ErrUnavailable
+		}
+	}()
+	var matches int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM trajectory_meta WHERE cascade_id = ? AND trajectory_type = 4`, id).Scan(&matches); err != nil {
+		return "", 0, ErrUnavailable
+	}
+	if matches != 1 {
+		return "", 0, ErrNotFound
+	}
+	var meta []byte
+	err = tx.QueryRowContext(ctx, `SELECT substr(data, 1, ?) FROM trajectory_metadata_blob WHERE id = 'main'`, maxUsageMetaBlobBytes+1).Scan(&meta)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, ErrNotFound
+	}
+	if err != nil || len(meta) > maxUsageMetaBlobBytes {
+		return "", 0, ErrUnavailable
+	}
+	workspace, err := bytesField(meta, 1)
+	if err != nil {
+		return "", 0, ErrUnavailable
+	}
+	uri, err := bytesField(workspace, 1)
+	if err != nil {
+		return "", 0, ErrUnavailable
+	}
+	root, err := bytesField(meta, 6)
+	if err != nil {
+		return "", 0, ErrUnavailable
+	}
+	if len(root) == 0 {
+		return "", 0, ErrNotFound
+	}
+	rootID = string(root)
+	if !sessionID.MatchString(rootID) {
+		return "", 0, ErrNotFound
+	}
+	if rootID == id {
+		if !sameWorkspace(string(uri), s.workspace) {
+			return "", 0, ErrNotFound
+		}
+		if sumTx != nil {
+			if _, err := s.summaryFromTx(ctx, sumTx, id); err != nil {
+				return "", 0, err
+			}
+		}
+	} else {
+		if len(uri) > 0 && !sameWorkspace(string(uri), s.workspace) {
+			return "", 0, ErrNotFound
+		}
+		if sumTx != nil {
+			if err := s.checkChildSummary(ctx, sumTx, id); err != nil {
+				return "", 0, err
+			}
+		}
+	}
+	tokens, err = readStepTokens(ctx, tx)
+	if err != nil {
+		return "", 0, err
+	}
+	return rootID, tokens, nil
 }
 
 func (s *Store) Read(ctx context.Context, id string) ([]acp.HistoryTurn, error) {
@@ -335,12 +502,17 @@ func (s *Store) summary(ctx context.Context, id string) (string, error) {
 		return "", err
 	}
 	defer closeDB()
-	var title, uris, parent string
-	var depth int
-	err = tx.QueryRowContext(ctx, `SELECT substr(title,1,256), substr(workspace_uris,1,16385), parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ?`, id).Scan(&title, &uris, &parent, &depth)
+	title, err := s.summaryFromTx(ctx, tx, id)
 	if !stable() {
 		return "", ErrUnavailable
 	}
+	return title, err
+}
+
+func (s *Store) summaryFromTx(ctx context.Context, tx *sql.Tx, id string) (string, error) {
+	var title, uris, parent string
+	var depth int
+	err := tx.QueryRowContext(ctx, `SELECT substr(title,1,256), substr(workspace_uris,1,16385), parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ?`, id).Scan(&title, &uris, &parent, &depth)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	} // summary can lag the main DB
@@ -355,6 +527,107 @@ func (s *Store) summary(ctx context.Context, id string) (string, error) {
 		return "", ErrUnavailable
 	}
 	return clip(strings.TrimSpace(title), 256), nil
+}
+
+func (s *Store) checkChildSummary(ctx context.Context, tx *sql.Tx, id string) error {
+	var uris, parent string
+	var depth int
+	err := tx.QueryRowContext(ctx, `SELECT substr(workspace_uris,1,16385), parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ?`, id).Scan(&uris, &parent, &depth)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return ErrUnavailable
+	}
+	if parent == "" && depth == 0 {
+		return ErrNotFound
+	}
+	if uris == "" {
+		return nil
+	}
+	var workspaces []string
+	if len(uris) > 16384 || json.Unmarshal([]byte(uris), &workspaces) != nil || len(workspaces) != 1 || !sameWorkspace(workspaces[0], s.workspace) {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func addTokens(sum *int64, delta uint64) error {
+	if delta > math.MaxInt64 || int64(delta) > math.MaxInt64-*sum {
+		return ErrUnavailable
+	}
+	*sum += int64(delta)
+	return nil
+}
+
+// Steps 15 (model response) and 23 (compaction/checkpoint) carry the observed
+// usage message in metadata field 9: f2=uncached input, f3=output (f9+f10),
+// f5=cached input. Do not add f9/f10 on top of f3.
+func parseStepUsageTokens(meta []byte) (int64, error) {
+	var total int64
+	var parseErr error
+	err := scanWire(meta, func(f int, _ uint64, b []byte) {
+		if parseErr != nil || f != 9 || b == nil {
+			return
+		}
+		var in, out, cached uint64
+		if err := scanWire(b, func(sf int, v uint64, sb []byte) {
+			if sb != nil {
+				return
+			}
+			switch sf {
+			case 2:
+				in = v
+			case 3:
+				out = v
+			case 5:
+				cached = v
+			}
+		}); err != nil {
+			parseErr = err
+			return
+		}
+		for _, part := range []uint64{in, out, cached} {
+			if err := addTokens(&total, part); err != nil {
+				parseErr = err
+				return
+			}
+		}
+	})
+	if err != nil || parseErr != nil {
+		return 0, ErrUnavailable
+	}
+	return total, nil
+}
+
+func readStepTokens(ctx context.Context, tx *sql.Tx) (int64, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT CASE WHEN length(metadata) <= ? THEN metadata END, coalesce(length(metadata), 0) FROM steps WHERE step_type IN (15, 23) AND metadata IS NOT NULL`, maxUsageMetadataBytes)
+	if err != nil {
+		return 0, ErrUnavailable
+	}
+	defer rows.Close()
+	var total int64
+	for rows.Next() {
+		var data []byte
+		var size int
+		if err := rows.Scan(&data, &size); err != nil {
+			return 0, ErrUnavailable
+		}
+		if size <= 0 || size > maxUsageMetadataBytes || data == nil {
+			continue
+		}
+		stepTotal, err := parseStepUsageTokens(data)
+		if err != nil {
+			return 0, err
+		}
+		if err := addTokens(&total, uint64(stepTotal)); err != nil {
+			return 0, err
+		}
+	}
+	if rows.Err() != nil {
+		return 0, ErrUnavailable
+	}
+	return total, nil
 }
 func sameWorkspace(uri, workspace string) bool {
 	u, err := url.Parse(uri)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -201,5 +202,191 @@ func TestListSkipsOnlyUntitledConversationsWithoutSteps(t *testing.T) {
 	entries, err = store.List(ctx)
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("conversation did not appear after the first message: %v %v", entries, err)
+	}
+}
+
+func varintField(field, value uint64) []byte {
+	b := binary.AppendUvarint(nil, field<<3)
+	return binary.AppendUvarint(b, value)
+}
+
+func usageFixture(t *testing.T, dir, id, rootID, workspace string) *sql.DB {
+	t.Helper()
+	path := filepath.Join(dir, id+".db")
+	db, err := sql.Open("sqlite", fileURI(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	statement(t, db, `PRAGMA journal_mode=WAL;
+ CREATE TABLE trajectory_meta(trajectory_id text primary key,cascade_id text,trajectory_type integer,source integer);
+ CREATE TABLE steps(idx integer primary key,step_type integer,status integer,has_subtrajectory integer,step_format integer,step_payload blob,metadata blob);
+ CREATE TABLE trajectory_metadata_blob(id text primary key,data blob);
+ `)
+	statement(t, db, `INSERT INTO trajectory_meta VALUES('trajectory',?,4,1)`, id)
+	var meta []byte
+	if workspace != "" {
+		meta = append(meta, packed(1, packed(1, []byte(fileURI(workspace))))...)
+	}
+	meta = append(meta, packed(6, []byte(rootID))...)
+	statement(t, db, `INSERT INTO trajectory_metadata_blob VALUES('main',?)`, meta)
+	return db
+}
+
+func stepUsage(t *testing.T, db *sql.DB, idx, kind, status int, input, output, cached, thinking, response uint64) {
+	t.Helper()
+	var usage []byte
+	for _, pair := range [][2]uint64{{2, input}, {3, output}, {5, cached}, {9, thinking}, {10, response}} {
+		if pair[1] != 0 {
+			usage = append(usage, varintField(pair[0], pair[1])...)
+		}
+	}
+	meta := packed(9, usage)
+	statement(t, db, `INSERT INTO steps VALUES(?,?,?,0,0,NULL,?)`, idx, kind, status, meta)
+}
+
+func TestUsageAndSocket(t *testing.T) {
+	parent := t.TempDir()
+	rootDir := filepath.Join(parent, "conversations")
+	if err := os.Mkdir(rootDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	emptyStore, _ := New(filepath.Join(parent, "missing"), parent)
+	if empty, err := emptyStore.Usage(context.Background()); err != nil || len(empty) != 0 {
+		t.Fatalf("missing history dir must return empty usage: %v %v", empty, err)
+	}
+
+	const (
+		rootWithChild = "0b000000-0000-0000-0000-000000000001"
+		rootZeroChild = "0b000000-0000-0000-0000-000000000002"
+		childSameWS   = "0b000000-0000-0000-0000-000000000003"
+		childNoURI    = "0b000000-0000-0000-0000-000000000004"
+		foreignRoot   = "0b000000-0000-0000-0000-000000000005"
+		foreignChild  = "0b000000-0000-0000-0000-000000000006"
+		orphanChild   = "0b000000-0000-0000-0000-000000000007"
+		missingRoot   = "0b000000-0000-0000-0000-000000000099"
+	)
+	workspace := filepath.Join(parent, "ws")
+	store, _ := New(rootDir, workspace)
+
+	r1 := usageFixture(t, rootDir, rootWithChild, rootWithChild, workspace)
+	// f3 == f9 + f10: verify thinking/response are not double-counted.
+	stepUsage(t, r1, 1, 15, 3, 1000, 300, 2000, 100, 200)
+	// status=7 cancelled/failed step and step_type=23 compaction step both count.
+	stepUsage(t, r1, 2, 15, 7, 10, 0, 20, 0, 0)
+	stepUsage(t, r1, 3, 23, 3, 50, 25, 100, 5, 20)
+	// Unrelated tool step must be ignored.
+	stepUsage(t, r1, 4, 132, 3, 99999, 99999, 99999, 0, 0)
+
+	// Root with zero own tokens still receives its verified child's tokens.
+	usageFixture(t, rootDir, rootZeroChild, rootZeroChild, workspace)
+
+	// Child with matching URI and >64 KiB metadata blob rolls into rootWithChild.
+	c1 := usageFixture(t, rootDir, childSameWS, rootWithChild, workspace)
+	largeMeta := append(packed(1, packed(1, []byte(fileURI(workspace)))), packed(4, make([]byte, 80<<10))...)
+	largeMeta = append(largeMeta, packed(6, []byte(rootWithChild))...)
+	statement(t, c1, `UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'`, largeMeta)
+	stepUsage(t, c1, 1, 15, 3, 7, 3, 10, 1, 2)
+
+	// Child without URI rolls into rootZeroChild (matches newer AGY behavior).
+	c2 := usageFixture(t, rootDir, childNoURI, rootZeroChild, "")
+	stepUsage(t, c2, 1, 15, 3, 40, 5, 55, 0, 5)
+
+	// Foreign root, child claiming foreign URI, and orphan child are excluded.
+	fr := usageFixture(t, rootDir, foreignRoot, foreignRoot, workspace+"-other")
+	stepUsage(t, fr, 1, 15, 3, 500, 500, 500, 0, 0)
+	fc := usageFixture(t, rootDir, foreignChild, rootWithChild, workspace+"-other")
+	stepUsage(t, fc, 1, 15, 3, 600, 600, 600, 0, 0)
+	oc := usageFixture(t, rootDir, orphanChild, missingRoot, workspace)
+	stepUsage(t, oc, 1, 15, 3, 700, 700, 700, 0, 0)
+
+	summary, err := sql.Open("sqlite", fileURI(filepath.Join(parent, "conversation_summaries.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer summary.Close()
+	statement(t, summary, `CREATE TABLE conversation_summaries(conversation_id text primary key,title text,workspace_uris text,parent_conversation_id text,nesting_depth integer)`)
+	uris, _ := json.Marshal([]string{fileURI(workspace)})
+	foreignURIs, _ := json.Marshal([]string{fileURI(workspace + "-other")})
+	statement(t, summary, `INSERT INTO conversation_summaries VALUES(?,'r1',?,'',0),(?,'r2',?,'',0),(?,'c1',?,?,1),(?,'c2','',?,1),(?,'fr',?,'',0)`,
+		rootWithChild, string(uris), rootZeroChild, string(uris),
+		childSameWS, string(uris), rootWithChild,
+		childNoURI, rootZeroChild,
+		foreignRoot, string(foreignURIs))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	got, err := store.Usage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[rootWithChild] != 3525 || got[rootZeroChild] != 100 {
+		t.Fatalf("unexpected usage map: %+v", got)
+	}
+
+	// Verify Unix socket round-trip for usage command.
+	sock := filepath.Join(parent, "history-usage.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Logf("Unix sockets unavailable: %v", err)
+	} else {
+		defer ln.Close()
+		done := make(chan error, 1)
+		go func() {
+			c, err := ln.Accept()
+			if err == nil {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+				err = Serve(ctx, store, c, c)
+			}
+			done <- err
+		}()
+		sockGot, err := Socket(sock).Usage(ctx)
+		if err != nil || len(sockGot) != 2 || sockGot[rootWithChild] != 3525 || sockGot[rootZeroChild] != 100 {
+			t.Fatalf("socket usage mismatch: %+v %v", sockGot, err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Older socket without "usage" returns not_found and must fail closed.
+	oldSock := filepath.Join(parent, "history-old.sock")
+	if ln2, err := net.Listen("unix", oldSock); err == nil {
+		defer ln2.Close()
+		go func() {
+			c, err := ln2.Accept()
+			if err == nil {
+				defer c.Close()
+				_, _ = c.Write([]byte(`{"error":"not_found"}` + "\n"))
+			}
+		}()
+		if _, err := Socket(oldSock).Usage(ctx); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("old history socket must fail with ErrNotFound, got %v", err)
+		}
+	}
+
+	// Overflow and malformed wire payloads must return ErrUnavailable.
+	if _, err := parseStepUsageTokens(packed(9, varintField(2, math.MaxInt64+1))); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("overflow token varint must fail")
+	}
+	if _, err := parseStepUsageTokens(packed(9, append(varintField(2, math.MaxInt64), varintField(3, 1)...))); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("overflow token sum must fail")
+	}
+	if _, err := parseStepUsageTokens([]byte{0xff}); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("corrupt metadata must fail")
+	}
+
+	// Database without metadata column must fail closed instead of reporting zero.
+	oldDir := filepath.Join(parent, "old-schema")
+	if err := os.Mkdir(oldDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	oldDB := fixture(t, oldDir, first, oldDir)
+	step(t, oldDB, 0, 15, 3, "legacy")
+	oldStore, _ := New(oldDir, oldDir)
+	if _, err := oldStore.Usage(ctx); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("schema missing metadata must return ErrUnavailable, got %v", err)
 	}
 }

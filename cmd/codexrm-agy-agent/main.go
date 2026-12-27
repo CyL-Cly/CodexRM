@@ -145,7 +145,7 @@ func run() error {
 		remove = store.Deleter(cfg.Binary)
 	}
 	rm, err := codexrm.New(dataDir, relay, codexrm.Backend{
-		Start: start, Delete: remove, List: history.Catalog, Read: history.Read, Quota: quota, ModelCatalog: modelReader,
+		Start: start, Delete: remove, List: history.Catalog, Read: history.Read, Usage: history.Usage, Quota: quota, ModelCatalog: modelReader,
 		Fork: func(ctx context.Context, id string, point *acp.ForkPoint) (codexrm.Session, error) {
 			// Re-check the source against the worker's current workspace. The
 			// adapter catalog may have been cached before a move or deletion.

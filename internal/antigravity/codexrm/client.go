@@ -59,6 +59,9 @@ func newRuntime(dataDir, relay string, backend Backend) (*Runtime, error) {
 		return nil, err
 	}
 	cfg.ThreadDelete, cfg.ThreadFork = backend.Delete != nil, backend.Fork != nil
+	if backend.Usage != nil {
+		cfg.WorkspaceTokenUsage = app.workspaceTokenUsage
+	}
 	cfg.Cwd, cfg.AppServerURL, cfg.AppServerToken = app.workspace, app.url(), app.token
 	a, err := rmagent.New(cfg)
 	if err != nil {
