@@ -81,6 +81,31 @@ rm -f -- "$archive" "$0"
             throw "Public frontend hash mismatch: $file. Previous files are retained at $backup."
         }
     }
+
+    $prune = @'
+set -euo pipefail
+root='__ROOT__'
+keep_backup='__BACKUP__'
+test -d "$root"
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$root/.install.lock"
+    flock -x -w 20 9
+fi
+find "$root" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended -regex '.*/web\.previous-[0-9a-f]{32}' -printf '%T@ %p\n' |
+    sort -k1,1nr -k2,2 |
+    tail -n +4 |
+    cut -d' ' -f2- |
+    while IFS= read -r dir; do
+        name="${dir##*/}"
+        if [[ "$name" =~ ^web\.previous-[0-9a-f]{32}$ && "$dir" == "$root/$name" && "$dir" != "$keep_backup" && -d "$dir" && ! -L "$dir" ]]; then
+            rm -rf --one-file-system -- "$dir"
+        fi
+    done
+'@
+    $prune = $prune.Replace('__ROOT__', $installDir).Replace('__BACKUP__', $backup).Replace("`r`n", "`n")
+    $pruneCommand = "echo '" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($prune)) + "' | base64 -d | bash"
+    & ssh @sshOptions $sshTarget $pruneCommand
+    if ($LASTEXITCODE) { throw "Frontend deployed and verified at $server, but old web backup pruning failed (exit $LASTEXITCODE). Active frontend is unchanged." }
     Write-Host "RM frontend deployed and verified: $server ($($files.Count) assets)"
 } finally {
     $resolvedWork = [IO.Path]::GetFullPath($workDir)

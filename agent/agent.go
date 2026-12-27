@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -136,6 +137,7 @@ type Agent struct {
 	direct         map[string]*directSession
 	pendingDirect  map[string]*directSession
 	lanAuth        atomic.Pointer[lanAuthorization]
+	wsPushState    atomic.Int32
 	eventClients   map[string]bool  // nil until this RM supplies a routing snapshot
 	relayEvents    *relayEventQueue // protected by eventMu
 	relay          *websocket.Conn
@@ -168,6 +170,11 @@ type Agent struct {
 	wxRecordTurns    map[string]map[*wxRecordTurn]bool
 	connectionMu     sync.RWMutex
 	connection       ConnectionSnapshot
+
+	clientsCacheMu   sync.Mutex
+	clientsCacheKey  string
+	clientsCacheETag string
+	clientsCacheData []protocol.ClientInfo
 }
 
 func New(cfg Config) (*Agent, error) {
@@ -369,13 +376,81 @@ func (a *Agent) ListDevices(ctx context.Context) ([]protocol.ClientInfo, error) 
 	if err := a.ensureEnrolled(ctx); err != nil {
 		return nil, err
 	}
-	var out struct {
-		Data []protocol.ClientInfo `json:"data"`
+	credentials, _ := a.credentials()
+	cacheKey := a.cfg.ServerURL + "\x00" + credentials.AgentID
+
+	a.clientsCacheMu.Lock()
+	if a.clientsCacheKey != cacheKey {
+		a.clientsCacheKey = cacheKey
+		a.clientsCacheETag = ""
+		a.clientsCacheData = nil
 	}
-	if err := a.requestMethod(ctx, "GET", "/api/v1/agent/clients", nil, &out); err != nil {
-		return nil, err
+	etag := a.clientsCacheETag
+	a.clientsCacheMu.Unlock()
+
+	// Retry once without a validator if a concurrent request invalidated the
+	// cached slice after this request's 304 was sent.
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.cfg.ServerURL+"/api/v1/agent/clients", nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+credentials.Token)
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
+			req.Header.Set(protocol.ClientsIfNoneMatchHeader, etag)
+		}
+		resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+		if err != nil {
+			return nil, err
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode == http.StatusNotModified && etag != "" {
+			a.clientsCacheMu.Lock()
+			if a.clientsCacheKey == cacheKey && a.clientsCacheData != nil {
+				out := slices.Clone(a.clientsCacheData)
+				a.clientsCacheMu.Unlock()
+				return out, nil
+			}
+			a.clientsCacheETag = ""
+			etag = ""
+			a.clientsCacheMu.Unlock()
+			continue
+		}
+		if resp.StatusCode >= 300 {
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				a.clientsCacheMu.Lock()
+				if a.clientsCacheKey == cacheKey {
+					a.clientsCacheETag = ""
+					a.clientsCacheData = nil
+				}
+				a.clientsCacheMu.Unlock()
+			}
+			return nil, &httpStatusError{status: resp.StatusCode}
+		}
+		var out struct {
+			Data []protocol.ClientInfo `json:"data"`
+		}
+		if err := json.Unmarshal(data, &out); err != nil {
+			return nil, err
+		}
+		if out.Data == nil {
+			out.Data = []protocol.ClientInfo{}
+		}
+		newETag := resp.Header.Get("ETag")
+		a.clientsCacheMu.Lock()
+		if a.clientsCacheKey == cacheKey {
+			a.clientsCacheETag = newETag
+			a.clientsCacheData = slices.Clone(out.Data)
+		}
+		a.clientsCacheMu.Unlock()
+		return slices.Clone(out.Data), nil
 	}
-	return out.Data, nil
+	return nil, errors.New("unexpected 304 without cached clients")
 }
 
 func (a *Agent) RemoveDevice(ctx context.Context, clientID string) error {
@@ -779,7 +854,13 @@ func (a *Agent) session(appCtx context.Context, app *appserver.Client) error {
 	a.relay = conn
 	a.mu.Unlock()
 	a.eventMu.Unlock()
+	wsMode := lanWSConnected
+	if response != nil && response.Header.Get(protocol.ClientsPushHeader) == "1" {
+		wsMode = lanWSPushCapable
+	}
+	a.wsPushState.Store(wsMode)
 	a.setConnection(Connected, nil, time.Time{})
+	a.refreshLANAuthorization()
 	defer func() {
 		a.eventMu.Lock()
 		defer a.eventMu.Unlock()
@@ -787,10 +868,15 @@ func (a *Agent) session(appCtx context.Context, app *appserver.Client) error {
 			a.relayEvents = nil
 		}
 		a.mu.Lock()
+		current := a.relay == conn
 		if a.relay == conn {
 			a.relay = nil
+			a.wsPushState.Store(lanWSOffline)
 		}
 		a.mu.Unlock()
+		if current {
+			a.refreshLANAuthorization()
+		}
 	}()
 	ctx, cancel := context.WithCancel(appCtx)
 	defer cancel()
@@ -825,6 +911,10 @@ func (a *Agent) session(appCtx context.Context, app *appserver.Client) error {
 			if err := a.write(conn, protocol.Envelope{Type: protocol.TypePong, PingID: env.PingID}); err != nil {
 				return err
 			}
+			continue
+		}
+		if env.Type == protocol.TypeClientsChanged {
+			a.refreshLANAuthorization()
 			continue
 		}
 		if secured != nil {

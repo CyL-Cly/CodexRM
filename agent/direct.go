@@ -4,8 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
+	"net"
+	"os"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/CyL-Cly/CodexRM/internal/appserver"
@@ -42,6 +46,210 @@ type directSession struct {
 	active  bool
 	lease   time.Time
 	lanAuth *lanAuthorization // independent LAN, not dependent on the RM socket
+
+	// stopReason holds the first incoming P2PKindStop reason (sanitized; "" for a bare stop).
+	// failReason holds a local pre-Connect abort cause (e.g. pin_verify_failed or superseded_by_start).
+	stopReason atomic.Pointer[string]
+	failReason atomic.Pointer[string]
+}
+
+const (
+	directReasonMaxLen  = 40
+	passivePunchTimeout = 8 * time.Second
+)
+
+// sanitizeDirectReason mirrors RM's stop-reason policy: ASCII [A-Za-z0-9_] only,
+// at most 40 bytes, and reject the whole token if any byte is outside the allowlist.
+func sanitizeDirectReason(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	if len(reason) > directReasonMaxLen {
+		reason = reason[:directReasonMaxLen]
+	}
+	for i := 0; i < len(reason); i++ {
+		c := reason[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			continue
+		}
+		return ""
+	}
+	return reason
+}
+
+func (d *directSession) noteStop(reason string) {
+	clean := sanitizeDirectReason(reason)
+	d.stopReason.CompareAndSwap(nil, &clean)
+}
+
+func (d *directSession) peerStop() (string, bool) {
+	p := d.stopReason.Load()
+	if p == nil {
+		return "", false
+	}
+	return *p, true
+}
+
+func (d *directSession) setFailReason(reason string) {
+	clean := sanitizeDirectReason(reason)
+	if clean == "" {
+		return
+	}
+	d.failReason.CompareAndSwap(nil, &clean)
+}
+
+func (d *directSession) getFailReason() string {
+	if p := d.failReason.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func safeDirectCause(err error) string {
+	return safeDirectCauseDepth(err, 0)
+}
+
+func safeDirectCauseDepth(err error, depth int) string {
+	if err == nil || depth > 8 {
+		return ""
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "context canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "context deadline exceeded"
+	case errors.Is(err, p2p.ErrForceRelay):
+		return "force relay"
+	case errors.Is(err, p2p.ErrDualUnpredictableNAT):
+		return "dual_unpredictable_nat"
+	case errors.Is(err, p2p.ErrNoPeerCandidate):
+		return "no_peer_candidate"
+	case errors.Is(err, net.ErrClosed):
+		return "net closed"
+	case errors.Is(err, os.ErrPermission):
+		return "permission denied"
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		if s := safeDirectCauseText(errno.Error()); s != "" {
+			return s
+		}
+		return "socket errno"
+	}
+	if u, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range u.Unwrap() {
+			if s := safeDirectCauseDepth(child, depth+1); s != "" {
+				return s
+			}
+		}
+	}
+	if u, ok := err.(interface{ Unwrap() error }); ok {
+		if s := safeDirectCauseDepth(u.Unwrap(), depth+1); s != "" {
+			return s
+		}
+	}
+	if s := safeDirectCauseText(err.Error()); s != "" {
+		return s
+	}
+	return "error"
+}
+
+// safeDirectCauseText rejects anything that could carry digits (ports, IPv4, hex
+// keys), address delimiters, control characters, or a long hex token.
+func safeDirectCauseText(s string) string {
+	if s == "" || len(s) > 64 {
+		return ""
+	}
+	hexOnly := len(s) >= 16
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c > 0x7e || c == '.' || c == ':' || c == '/' || c == '\\' || c == '[' || c == ']' || (c >= '0' && c <= '9') {
+			return ""
+		}
+		if !((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			hexOnly = false
+		}
+	}
+	if hexOnly {
+		return ""
+	}
+	return s
+}
+
+type directFailureStage int
+
+const (
+	directFailurePrepare directFailureStage = iota
+	directFailureOfferSend
+	directFailureOfferWait
+	directFailureConnect
+	directFailureActivate
+)
+
+func directAttemptCanceled(attempt, session context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) ||
+		(attempt != nil && errors.Is(attempt.Err(), context.Canceled)) ||
+		(session != nil && errors.Is(session.Err(), context.Canceled))
+}
+
+// directFailureReason separates peer/RM cancellation, timeouts, passive pin-only
+// stalls, and punch/transport failures. Canceled contexts must never be reported
+// as punch_no_udp just because zero UDP datagrams arrived before cancellation.
+func directFailureReason(stage directFailureStage, err error, report p2p.AttemptReport, canceled bool) string {
+	if canceled || errors.Is(err, context.Canceled) {
+		if stage == directFailureConnect {
+			switch report.Stage {
+			case p2p.ConnPreparing, p2p.ConnOffering, p2p.ConnExchanging:
+				return "negotiate_canceled"
+			default:
+				return "punch_canceled"
+			}
+		}
+		return "negotiate_canceled"
+	}
+	switch stage {
+	case directFailurePrepare:
+		return "prepare_failed"
+	case directFailureOfferSend:
+		return "offer_send_failed"
+	case directFailureOfferWait:
+		return "offer_timeout"
+	case directFailureActivate:
+		if errors.Is(err, context.DeadlineExceeded) || report.Cause == "context deadline exceeded" {
+			return "activation_timeout"
+		}
+		return "activation_failed"
+	}
+	if errors.Is(err, p2p.ErrDualUnpredictableNAT) {
+		return protocol.P2PReasonDualUnpredictableNAT
+	}
+	if errors.Is(err, p2p.ErrNoPeerCandidate) {
+		return "no_peer_candidate"
+	}
+	if report.Passive && (errors.Is(err, context.DeadlineExceeded) || report.Cause == "context deadline exceeded" || report.FailureCode() == "punch_no_udp") {
+		return "passive_timeout"
+	}
+	if code := sanitizeDirectReason(report.FailureCode()); code != "" {
+		return code
+	}
+	return "negotiate_failed"
+}
+
+func formatDirectFailureLog(reason string, report p2p.AttemptReport, elapsedMs int64, stopReceived bool, stopReason string) string {
+	if clean := sanitizeDirectReason(reason); clean != "" {
+		reason = clean
+	} else {
+		reason = "negotiate_failed"
+	}
+	stopReason = sanitizeDirectReason(stopReason)
+	if elapsedMs < 0 {
+		elapsedMs = 0
+	}
+	if report.Stage == "" {
+		report.Stage = p2p.ConnExchanging
+	}
+	return fmt.Sprintf("reason=%s detail=%s stage=%s punch_tx=%d punch_rx=%d punch_rejected=%d elapsed_ms=%d stop_received=%t stop_reason=%s",
+		reason, report.Detail(), report.Stage, report.Punch.Sent, report.Punch.Received, report.Punch.Rejected, elapsedMs, stopReceived, stopReason)
 }
 
 // Caller holds eventMu.
@@ -288,15 +496,18 @@ func (a *Agent) directSignalWithKey(ctx, appCtx context.Context, app *appserver.
 		}
 		if livePersistent {
 			if pending := a.pendingDirect[env.ClientID]; pending != nil {
+				pending.setFailReason("superseded_by_start")
 				pending.cancel()
 				delete(a.pendingDirect, env.ClientID)
 			}
 		} else {
 			if d != nil {
+				d.setFailReason("superseded_by_start")
 				d.cancel()
 				delete(a.direct, env.ClientID)
 			}
 			if pending := a.pendingDirect[env.ClientID]; pending != nil {
+				pending.setFailReason("superseded_by_start")
 				pending.cancel()
 				delete(a.pendingDirect, env.ClientID)
 			}
@@ -336,7 +547,11 @@ func (a *Agent) directSignalWithKey(ctx, appCtx context.Context, app *appserver.
 	switch sig.Kind {
 	case protocol.P2PKindOffer:
 		if d.secureKey != nil && !securechannel.VerifyDirectPin(*d.secureKey, d.client, d.id, "client", sig.Pin, sig.PinMAC) {
+			d.setFailReason("pin_verify_failed")
 			d.cancel()
+			return
+		}
+		if d.ctx.Err() != nil {
 			return
 		}
 		select {
@@ -344,11 +559,17 @@ func (a *Agent) directSignalWithKey(ctx, appCtx context.Context, app *appserver.
 		default:
 		}
 	case protocol.P2PKindReady:
+		if d.ctx.Err() != nil {
+			return
+		}
 		select {
 		case d.ready <- struct{}{}:
 		default:
 		}
 	case protocol.P2PKindActivate:
+		if d.ctx.Err() != nil {
+			return
+		}
 		select {
 		case d.activate <- struct{}{}:
 		default:
@@ -360,6 +581,7 @@ func (a *Agent) directSignalWithKey(ctx, appCtx context.Context, app *appserver.
 	case protocol.P2PKindStop:
 		if isPending {
 			delete(a.pendingDirect, d.client)
+			d.noteStop(sig.Reason)
 			d.cancel()
 			return
 		}
@@ -367,30 +589,77 @@ func (a *Agent) directSignalWithKey(ctx, appCtx context.Context, app *appserver.
 			return
 		}
 		delete(a.direct, d.client)
+		d.noteStop(sig.Reason)
 		d.cancel()
 	}
 }
 
 func (a *Agent) runDirect(relayCtx context.Context, app *appserver.Client, conn *websocket.Conn, slots chan struct{}, d *directSession, start protocol.P2PSignal) {
+	a.runDirectAttempt(relayCtx, app, conn, slots, d, start, protocol.P2PAttempt, passivePunchTimeout)
+}
+
+func (a *Agent) runDirectAttempt(relayCtx context.Context, app *appserver.Client, conn *websocket.Conn, slots chan struct{}, d *directSession, start protocol.P2PSignal, attemptTimeout, passiveTimeout time.Duration) {
 	signal := func(sig *protocol.P2PSignal) error {
 		return a.write(conn, protocol.Envelope{Type: protocol.TypeP2P, ClientID: d.client, P2P: sig})
 	}
 	stop := protocol.P2P(protocol.P2PKindStop, d.id)
+	startedAt := d.created
+	if startedAt.IsZero() {
+		startedAt = time.Now()
+	}
 	defer func() {
 		a.cleanupDirect(d)
 		_ = signal(stop)
 	}()
-	attempt, cancel := context.WithTimeout(d.ctx, protocol.P2PAttempt)
+	attempt, cancel := context.WithTimeout(d.ctx, attemptTimeout)
 	defer cancel()
 	stopRelayWatch := context.AfterFunc(relayCtx, cancel)
 	defer stopRelayWatch()
+
+	fail := func(stage directFailureStage, err error, report p2p.AttemptReport) {
+		reason := d.getFailReason()
+		if reason == "" {
+			reason = directFailureReason(stage, err, report, directAttemptCanceled(attempt, d.ctx, err))
+		}
+		reason = sanitizeDirectReason(reason)
+		if reason == "" {
+			reason = "negotiate_failed"
+		}
+		stop.Reason = reason
+		if report.Cause == "" && err != nil {
+			report.Cause = safeDirectCause(err)
+		}
+		if report.Stage == "" {
+			switch stage {
+			case directFailurePrepare:
+				report.Stage = p2p.ConnPreparing
+			case directFailureOfferSend, directFailureOfferWait:
+				report.Stage = p2p.ConnOffering
+			}
+		}
+		stopReason, stopReceived := d.peerStop()
+		ms := time.Since(startedAt).Milliseconds()
+		if ms < 0 {
+			ms = 0
+		}
+		log.Printf("p2p negotiate failed: %s", formatDirectFailureLog(reason, report, ms, stopReceived, stopReason))
+	}
+
 	prepared, offer, err := p2p.Prepare(attempt, true, start)
 	if err != nil {
 		if errors.Is(err, p2p.ErrForceRelay) {
 			log.Printf("p2p negotiate: staying on RM relay (forceRelay)")
 			return
 		}
-		log.Printf("p2p negotiate: %v", err)
+		causeErr := err
+		if attempt.Err() != nil {
+			causeErr = attempt.Err()
+		}
+		if d.ctx.Err() != nil {
+			causeErr = d.ctx.Err()
+		}
+		report := p2p.AttemptReport{Stage: p2p.ConnPreparing, Cause: safeDirectCause(causeErr)}
+		fail(directFailurePrepare, err, report)
 		return
 	}
 	defer prepared.Close()
@@ -398,37 +667,59 @@ func (a *Agent) runDirect(relayCtx context.Context, app *appserver.Client, conn 
 	if d.secureKey != nil {
 		offer.PinMAC = securechannel.SignDirectPin(*d.secureKey, d.client, d.id, "agent", offer.Pin)
 	}
-	if signal(offer) != nil {
+	if err := signal(offer); err != nil {
+		report := prepared.AttemptReport()
+		fail(directFailureOfferSend, err, report)
 		return
 	}
 	var remote protocol.P2PSignal
 	select {
 	case <-attempt.Done():
+		report := prepared.AttemptReport()
+		err := attempt.Err()
+		report.Cause = safeDirectCause(err)
+		fail(directFailureOfferWait, err, report)
 		return
 	case remote = <-d.offer:
 	}
-	link, err := prepared.Connect(attempt, remote, d.ready, func() error { return signal(protocol.P2P(protocol.P2PKindReady, d.id)) })
+	// Do not enter UDP punching when an offer and a stop/cancel raced in the same turn.
+	if err := attempt.Err(); err != nil {
+		report := prepared.AttemptReport()
+		report.Cause = safeDirectCause(err)
+		fail(directFailureOfferWait, err, report)
+		return
+	}
+	connectCtx := attempt
+	connectCancel := func() {}
+	if start.ClientInitiated && passiveTimeout > 0 && len(remote.Candidates) == 0 && len(remote.Local) == 0 {
+		// Pin-only mode waits for peer probes without sending its own. Once the
+		// peer has already sent its offer it should be probing immediately, so
+		// bound a silent peer stall instead of holding the pair for P2PAttempt.
+		connectCtx, connectCancel = context.WithTimeout(attempt, passiveTimeout)
+	}
+	link, err := prepared.Connect(connectCtx, remote, d.ready, func() error { return signal(protocol.P2P(protocol.P2PKindReady, d.id)) })
+	connectCancel()
 	if err != nil {
 		report := prepared.AttemptReport()
-		reason := report.FailureCode()
-		switch {
-		case errors.Is(err, p2p.ErrDualUnpredictableNAT):
-			reason = protocol.P2PReasonDualUnpredictableNAT
-			stop.Reason = reason
-		case errors.Is(err, p2p.ErrNoPeerCandidate):
-			reason = "no_peer_candidate"
-		}
-		log.Printf("p2p negotiate failed: reason=%s detail=%s %s", reason, report.FailureCode(), report)
+		fail(directFailureConnect, err, report)
 		return
 	}
 	if !p2p.DirectReady(prepared.State()) {
-		log.Printf("p2p negotiate: control stream not ready, state=%s", prepared.State())
+		report := prepared.AttemptReport()
+		if report.Cause == "" {
+			report.Cause = "control stream not ready"
+		}
+		fail(directFailureConnect, errors.New("control stream not ready"), report)
 		return
 	}
 	log.Printf("p2p attempt: %s", prepared.AttemptReport())
 	defer link.Close()
 	select {
 	case <-attempt.Done():
+		report := prepared.AttemptReport()
+		err := attempt.Err()
+		report.Cause = safeDirectCause(err)
+		fail(directFailureActivate, err, report)
 		return
 	case <-d.activate:
 	}
@@ -437,6 +728,15 @@ func (a *Agent) runDirect(relayCtx context.Context, app *appserver.Client, conn 
 		return signal(protocol.P2P(protocol.P2PKindActive, d.id))
 	}) {
 		a.eventMu.Unlock()
+		report := prepared.AttemptReport()
+		err := attempt.Err()
+		if err == nil {
+			err = errors.New("activation rejected")
+		}
+		if report.Cause == "" {
+			report.Cause = safeDirectCause(err)
+		}
+		fail(directFailureActivate, err, report)
 		return
 	}
 	a.eventMu.Unlock()

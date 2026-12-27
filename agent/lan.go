@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"math/rand/v2"
 	"os"
 	"sync/atomic"
 	"time"
@@ -17,6 +18,30 @@ import (
 
 const lanAuthorizationTTL = 75 * time.Second
 const lanAuthorizationRefresh = 15 * time.Second
+
+// When the WebSocket is connected to a push-capable server, clients.changed
+// hints deliver prompt updates and periodic polls only reconcile missed hints.
+const lanAuthorizationTTLConnected = 300 * time.Second
+const lanAuthorizationRefreshConnected = 120 * time.Second
+
+const (
+	lanWSOffline int32 = iota
+	lanWSConnected
+	lanWSPushCapable
+)
+
+func (a *Agent) lanPollPolicy() (interval, ttl time.Duration) {
+	if a.wsPushState.Load() == lanWSPushCapable {
+		return lanAuthorizationRefreshConnected, lanAuthorizationTTLConnected
+	}
+	return lanAuthorizationRefresh, lanAuthorizationTTL
+}
+
+func lanRefreshJitter(base time.Duration) time.Duration {
+	// +/-10% jitter keeps reconnecting agents from polling in lockstep while
+	// staying well below the matching roster TTL.
+	return time.Duration(float64(base) * (0.9 + 0.2*rand.Float64()))
+}
 
 type lanRoster struct {
 	until   time.Time
@@ -87,9 +112,19 @@ func (a *Agent) runLAN(ctx context.Context, app *appserver.Client, auth *lanAuth
 func (a *Agent) pollLANAuthorization(ctx context.Context, auth *lanAuthorization) {
 	defer a.lanAuth.CompareAndSwap(auth, nil)
 	defer auth.roster.Store(nil)
-	ticker := time.NewTicker(lanAuthorizationRefresh)
-	defer ticker.Stop()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-auth.refresh:
+		case <-timer.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		interval, ttl := a.lanPollPolicy()
 		// The cached roster gates new LAN handshakes. Failures cannot revoke
 		// an established direct link; only a confirmed removal (or the loss
 		// of the local pairing key) can do that.
@@ -101,7 +136,7 @@ func (a *Agent) pollLANAuthorization(ctx context.Context, auth *lanAuthorization
 			return
 		}
 		if err == nil {
-			roster := &lanRoster{until: requestedAt.Add(lanAuthorizationTTL), clients: make(map[string]bool, len(clients))}
+			roster := &lanRoster{until: requestedAt.Add(ttl), clients: make(map[string]bool, len(clients))}
 			for _, row := range clients {
 				roster.clients[row.ClientID] = true
 			}
@@ -113,11 +148,10 @@ func (a *Agent) pollLANAuthorization(ctx context.Context, auth *lanAuthorization
 			}
 		}
 		select {
-		case <-ctx.Done():
-			return
-		case <-auth.refresh:
-		case <-ticker.C:
+		case <-timer.C:
+		default:
 		}
+		timer.Reset(lanRefreshJitter(interval))
 	}
 }
 

@@ -1,7 +1,9 @@
 package server
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,10 +14,12 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/CyL-Cly/CodexRM/internal/store"
 	"github.com/CyL-Cly/CodexRM/p2p"
@@ -394,7 +398,7 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request) {
 		req.DeviceType = "browser"
 	}
 	c, a, err := s.store.ClaimPairing(req.Code, req.ClientName, req.DeviceType, clientIP(r))
-	writeClaimResult(w, c, a, err)
+	s.writeClaimResult(w, c, a, err)
 }
 
 func (s *Server) claimSecureRoute(w http.ResponseWriter, r *http.Request) {
@@ -415,10 +419,10 @@ func (s *Server) claimSecureRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c, a, err := s.store.ClaimSecureRoute(req.Route, req.ClientName, req.DeviceType, clientIP(r))
-	writeClaimResult(w, c, a, err)
+	s.writeClaimResult(w, c, a, err)
 }
 
-func writeClaimResult(w http.ResponseWriter, c *store.ClientRecord, a *store.AgentRecord, err error) {
+func (s *Server) writeClaimResult(w http.ResponseWriter, c *store.ClientRecord, a *store.AgentRecord, err error) {
 	if err != nil {
 		status := 400
 		switch {
@@ -434,6 +438,7 @@ func writeClaimResult(w http.ResponseWriter, c *store.ClientRecord, a *store.Age
 		fail(w, status, err.Error())
 		return
 	}
+	s.notifyClientsChanged(a.AgentID)
 	writeJSON(w, 200, protocol.PairClaimResponse{ClientID: c.ClientID, Token: c.Token, EnvironmentID: c.EnvironmentID, Agent: a.AgentInfo, ExpiresAt: 0})
 }
 func (s *Server) list(w http.ResponseWriter, r *http.Request) {
@@ -480,6 +485,7 @@ func (s *Server) clientProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.notifyClientsChanged(current.AgentID)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -532,8 +538,32 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
+	s.notifyClientsChanged(c.AgentID)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
+
+// notifyClientsChanged hints the online Agent that its client roster changed.
+// Hints are advisory and non-blocking: the peer lookup releases s.mu before
+// enqueueing, and agents without push support safely ignore the envelope type.
+func (s *Server) notifyClientsChanged(agentID string) {
+	s.mu.RLock()
+	p := s.agents[agentID]
+	s.mu.RUnlock()
+	if p != nil {
+		s.send(p, protocol.Envelope{Type: protocol.TypeClientsChanged})
+	}
+}
+
+func ifNoneMatchMatches(header, etag string) bool {
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(part)
+		if part == "*" || part == etag || strings.TrimPrefix(part, "W/") == etag {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) listClients(w http.ResponseWriter, r *http.Request) {
 	a, err := s.store.AuthenticateAgent(bearer(r))
 	if err != nil {
@@ -548,7 +578,44 @@ func (s *Server) listClients(w http.ResponseWriter, r *http.Request) {
 		}
 		rows = append(rows, row)
 	}
-	writeJSON(w, 200, map[string]any{"data": rows})
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].CreatedAt != rows[j].CreatedAt {
+			return rows[i].CreatedAt < rows[j].CreatedAt
+		}
+		return rows[i].ClientID < rows[j].ClientID
+	})
+	body, err := json.Marshal(map[string]any{"data": rows})
+	if err != nil {
+		fail(w, 500, "encode clients failed")
+		return
+	}
+	sum := sha256.Sum256(body)
+	etag := `"` + hex.EncodeToString(sum[:]) + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "no-store")
+	ifNoneMatch := r.Header.Get("If-None-Match")
+	if ifNoneMatch == "" {
+		ifNoneMatch = r.Header.Get(protocol.ClientsIfNoneMatchHeader)
+	}
+	if ifNoneMatchMatches(ifNoneMatch, etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+func validClientIDParam(id string) bool {
+	if id == "" || len(id) > 128 {
+		return false
+	}
+	for _, r := range id {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '/' || r == '\\' || r == ',' {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) deleteClient(w http.ResponseWriter, r *http.Request) {
@@ -558,6 +625,10 @@ func (s *Server) deleteClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clientID := r.PathValue("clientID")
+	if !validClientIDParam(clientID) {
+		fail(w, http.StatusBadRequest, "invalid clientID: expected a single identifier without whitespace or control characters")
+		return
+	}
 	err = s.removeClient(clientID, a.AgentID, func() error {
 		return s.store.DeleteClient(a.AgentID, clientID)
 	})
@@ -565,6 +636,7 @@ func (s *Server) deleteClient(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "client not found")
 		return
 	}
+	s.notifyClientsChanged(a.AgentID)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -578,6 +650,7 @@ func (s *Server) agentWS(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.SetAgentAppVersion(a.AgentID, r.Header.Get(protocol.AppVersionHeader)); err != nil {
 		log.Printf("update agent version: %v", err)
 	}
+	w.Header().Set(protocol.ClientsPushHeader, "1")
 	s.upgrade(w, r, protocol.RoleAgent, a.AgentID, "", a.ExpiresAt, token, "", false)
 }
 func (s *Server) clientWS(w http.ResponseWriter, r *http.Request) {
@@ -598,7 +671,7 @@ func (s *Server) clientWS(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) upgrade(w http.ResponseWriter, r *http.Request, role protocol.Role, agentID, clientID string, expires time.Time, token, deviceType string, secure bool) {
 	up := websocket.Upgrader{CheckOrigin: sameOrigin, Subprotocols: []string{"codexrm"}}
-	conn, err := up.Upgrade(w, r, nil)
+	conn, err := up.Upgrade(w, r, w.Header())
 	if err != nil {
 		return
 	}

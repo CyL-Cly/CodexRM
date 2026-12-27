@@ -8,6 +8,15 @@ const Version = "0.6.0"
 // while its token remains valid, so the websocket carries the current version.
 const AppVersionHeader = "X-CodexRM-Version"
 
+// ClientsPushHeader is set on the agent WebSocket upgrade response when the
+// server pushes TypeClientsChanged hints to connected agents.
+const ClientsPushHeader = "X-CodexRM-Clients-Push"
+
+// ClientsIfNoneMatchHeader mirrors If-None-Match for deployments where an
+// intermediary (such as nginx with global proxy_cache) consumes standard
+// conditional headers without forwarding them to the upstream.
+const ClientsIfNoneMatchHeader = "X-CodexRM-If-None-Match"
+
 // Role identifies the peer on a relay websocket.
 type Role string
 
@@ -136,15 +145,16 @@ type Envelope struct {
 }
 
 const (
-	TypeClientMessage = "client_message"
-	TypeServerMessage = "server_message"
-	TypeAgentStatus   = "agent_status"
-	TypePing          = "ping"
-	TypePong          = "pong"
-	TypeError         = "error"
-	TypeHello         = "hello"
-	TypeWelcome       = "welcome"
-	TypeSecure        = "secure"
+	TypeClientMessage  = "client_message"
+	TypeServerMessage  = "server_message"
+	TypeAgentStatus    = "agent_status"
+	TypePing           = "ping"
+	TypePong           = "pong"
+	TypeError          = "error"
+	TypeHello          = "hello"
+	TypeWelcome        = "welcome"
+	TypeSecure         = "secure"
+	TypeClientsChanged = "clients.changed"
 )
 
 // JSONRPCMessage is a loosely typed JSON-RPC 2.0 object.
