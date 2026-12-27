@@ -5,6 +5,10 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Dialog
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
@@ -82,6 +86,16 @@ private const val CAPTURE_ATTACHMENT_PERMISSION = 46
 private const val ALBUM_WRITE_PERMISSION = 47
 private const val CLIPBOARD_FEATURE = "lan_clipboard"
 private const val ATTACHMENT_CAMERA_URI_FLAGS = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+internal const val STARTUP_UPDATE_RETRY_COOLDOWN_MS = 60_000L
+private const val INSTALL_CONFIRM_NOTIFICATION_ID = 9301
+private const val INSTALL_CONFIRM_CHANNEL = "app_update_install"
+
+private data class PendingInstallConfirmation(
+    val info: UpdateChecker.VersionInfo,
+    val confirmation: Intent,
+    val sessionId: Int,
+    val requestId: String,
+)
 
 internal class MainActivity : ComponentActivity() {
     private lateinit var store: DeviceStore
@@ -133,6 +147,10 @@ internal class MainActivity : ComponentActivity() {
     private var updateOperation = 0
     private var pendingUpdate: UpdateChecker.VersionInfo? = null
     private var startupUpdate: UpdateChecker.VersionInfo? = null
+    private var lastUpdateCheckOkAt: Long = 0L
+    private var lastUpdateCheckAttemptAt: Long = 0L
+    private var pendingInstallConfirmation: PendingInstallConfirmation? = null
+    private var installConfirmDialog: MiuixDialog? = null
     private var resumed = false
     private var started = false
     private var mainVisible = false
@@ -427,6 +445,29 @@ internal class MainActivity : ComponentActivity() {
                     .setPositiveButton("我知道了", null),
             )
         }
+        lastUpdateCheckOkAt = savedInstanceState?.getLong("lastUpdateCheckOkAt", 0L) ?: 0L
+        lastUpdateCheckAttemptAt = savedInstanceState?.getLong("lastUpdateCheckAttemptAt", 0L) ?: 0L
+        val currentVersionCode = UpdateChecker.currentVersionCode(this)
+        startupUpdate = versionInfoFromJson(savedInstanceState?.getString("startupUpdate"))
+            ?.takeIf { it.isNewerThan(currentVersionCode) }
+        pendingUpdate = versionInfoFromJson(savedInstanceState?.getString("pendingUpdate"))
+            ?.takeIf { it.isNewerThan(currentVersionCode) }
+        val savedConfirmation: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+            savedInstanceState?.getParcelable("pendingInstallConfirmIntent", Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            savedInstanceState?.getParcelable("pendingInstallConfirmIntent")
+        }
+        val savedConfirmInfo = versionInfoFromJson(savedInstanceState?.getString("pendingInstallConfirmInfo"))
+        if (savedConfirmation != null && savedConfirmInfo != null) {
+            pendingInstallConfirmation = PendingInstallConfirmation(
+                savedConfirmInfo,
+                savedConfirmation,
+                savedInstanceState?.getInt("pendingInstallConfirmSession", -1) ?: -1,
+                savedInstanceState?.getString("pendingInstallConfirmRequestId").orEmpty(),
+            )
+            updateInstallPhase = UpdateInstallPhase.HANDED_OFF
+        }
         checkForUpdatesOnStartup()
     }
 
@@ -459,11 +500,17 @@ internal class MainActivity : ComponentActivity() {
         if (store.pendingRevocations().isNotEmpty()) DeviceRevokeJob.schedule(this)
         handler.postDelayed(modelRefresh, 180_000L)
         val pending = pendingUpdate
-        if (pending != null) {
+        if (pending != null && UpdateChecker.canInstall(this)) {
             pendingUpdate = null
-            if (UpdateChecker.canInstall(this)) startUpdateDownload(pending)
+            startUpdateDownload(pending)
+        } else if (UpdateChecker.isAvailable && updateCall == null && updateDialog == null &&
+            pendingInstallConfirmation == null && updateInstallPhase == UpdateInstallPhase.IDLE &&
+            shouldRetryStartupUpdateCheck(lastUpdateCheckOkAt, lastUpdateCheckAttemptAt, System.currentTimeMillis())
+        ) {
+            checkForUpdatesOnStartup()
         }
         showStartupUpdateIfReady()
+        offerPendingInstallConfirmation()
         reviewSharedDraft()
         if (mainVisible) updateControls()
         refreshClipboard()
@@ -527,7 +574,9 @@ internal class MainActivity : ComponentActivity() {
         }
         cancelUpdateOperation()
         cancelPairRequest()
-        pendingUpdate = null
+        installConfirmDialog?.dismiss()
+        installConfirmDialog = null
+        if (!isChangingConfigurations) pendingUpdate = null
         if (client != null) disconnect()
         handler.removeCallbacksAndMessages(null)
         replySpeech.close()
@@ -548,6 +597,16 @@ internal class MainActivity : ComponentActivity() {
         outState.putString("attachmentPickerKey", attachmentPickerKey)
         outState.putString("attachmentCameraFile", attachmentCameraFile)
         outState.putParcelableArrayList("pendingShares", ArrayList(pendingShares))
+        outState.putLong("lastUpdateCheckOkAt", lastUpdateCheckOkAt)
+        outState.putLong("lastUpdateCheckAttemptAt", lastUpdateCheckAttemptAt)
+        startupUpdate?.let { outState.putString("startupUpdate", versionInfoToJson(it)) }
+        pendingUpdate?.let { outState.putString("pendingUpdate", versionInfoToJson(it)) }
+        pendingInstallConfirmation?.let { pending ->
+            outState.putParcelable("pendingInstallConfirmIntent", pending.confirmation)
+            outState.putInt("pendingInstallConfirmSession", pending.sessionId)
+            outState.putString("pendingInstallConfirmRequestId", pending.requestId)
+            outState.putString("pendingInstallConfirmInfo", versionInfoToJson(pending.info))
+        }
         super.onSaveInstanceState(outState)
     }
 
@@ -679,12 +738,7 @@ internal class MainActivity : ComponentActivity() {
             if (isDestroyed || operation != pairOperation) return@request
             if (error != null || result == null) {
                 finishPairRequest()
-                showPairError(when (error?.status) {
-                    404 -> getString(R.string.pair_not_found)
-                    409 -> getString(R.string.pair_already_used)
-                    410 -> getString(R.string.pair_expired)
-                    else -> error?.message ?: getString(R.string.pair_failed)
-                })
+                showPairError(pairingClaimErrorMessage(error, getString(R.string.pair_failed)))
                 return@request
             }
             val routed = try { Device.fromClaim(serverUrl, result) } catch (exception: Exception) {
@@ -1651,7 +1705,7 @@ internal class MainActivity : ComponentActivity() {
             if (!active(currentGeneration)) return@rpc
             if (error != null || result == null) {
                 bootstrapping = false
-                bootstrapError = error?.message ?: "无法读取设备信息"
+                bootstrapError = compactThreadError(error, "无法读取设备信息")
                 if (requests.isNotEmpty()) approvalRecoveryMessage = "审批尚未重新同步。请重试初始化，旧审批不会静默清除。"
                 renderApproval(); updateControls()
                 toast(bootstrapError)
@@ -1759,11 +1813,11 @@ internal class MainActivity : ComponentActivity() {
             if (error != null || result == null) {
                 threadList.cancelRefresh()
                 threadListLoading = false
-                threadListError = "会话加载失败：${error?.message ?: "响应无效"}"
+                threadListError = "会话加载失败：${compactThreadError(error, "响应无效")}"
                 if (reopenCurrent) {
                     bootstrapListVersion = 0
                     bootstrapping = false
-                    bootstrapError = "无法读取会话：${error?.message ?: "响应无效"}"
+                    bootstrapError = "无法读取会话：${compactThreadError(error, "响应无效")}"
                 }
                 renderWorkspaces(); updateControls(); toast(threadListError); return@rpc
             }
@@ -2409,7 +2463,7 @@ internal class MainActivity : ComponentActivity() {
         pendingBranchDraft = null
         loading = false; openingThreadId = ""
         if (readOnly && archivedThreadId.isEmpty()) scheduleSnapshot()
-        updateControls(); toast(message.ifNullOrEmpty("无法打开会话"))
+        updateControls(); toast(compactThreadMessage(message).ifEmpty { "无法打开会话" })
     }
 
     private fun selectThreadModel(result: JSONObject, thread: JSONObject) {
@@ -3225,7 +3279,7 @@ internal class MainActivity : ComponentActivity() {
                 when {
                     // This prerequisite has not submitted the user's message; keep it cancellable.
                     desktopWriterConflict(error) || error is RpcOutcomeUnknown -> finish(defer = true)
-                    thread == null || thread.string("id") != id -> reject(error?.message.ifNullOrEmpty("无法恢复待发消息的会话"))
+                    thread == null || thread.string("id") != id -> reject(compactThreadError(error, "无法恢复待发消息的会话"))
                     thread.optBoolean("codexrmProviderUnavailable") || result.optBoolean("codexrmArchived") ||
                         thread.objectAt("status").string("type") == "active" || agentQueueBusy(id) -> finish(defer = true)
                     else -> start(value, thread, result)
@@ -3469,7 +3523,7 @@ internal class MainActivity : ComponentActivity() {
             saveDraft()
         }
         updateControls()
-        if (showToast) toast(if (unknown) "发送状态未确认，内容已保留。请先核对会话历史；不会自动重发。" else error?.message ?: fallback)
+        if (showToast) toast(if (unknown) "发送状态未确认，内容已保留。请先核对会话历史；不会自动重发。" else compactThreadError(error, fallback))
     }
 
     private fun turnParams(
@@ -3496,7 +3550,7 @@ internal class MainActivity : ComponentActivity() {
 
     private fun stopTurn() {
         if (readOnly || !running || activeTurnId.isEmpty() || sending) return
-        rpc("turn/interrupt", JSONObject().put("threadId", currentThreadId).put("turnId", activeTurnId)) { _, error -> toast(error?.message ?: "已请求停止任务，排队消息将保留") }
+        rpc("turn/interrupt", JSONObject().put("threadId", currentThreadId).put("turnId", activeTurnId)) { _, error -> toast(compactThreadError(error, "已请求停止任务，排队消息将保留")) }
     }
 
     // Keep a distinct name from Listener.onRpcEvent so forwarding cannot recurse into the listener.
@@ -4757,6 +4811,14 @@ internal class MainActivity : ComponentActivity() {
             pickBackground = ::pickBackgroundImage,
             reportBackground = ::reportBackgroundResult,
             direct = { client?.usingDirect == true },
+            agentVersion = { info.string("version").ifBlank { device?.appVersion.orEmpty() } },
+            transportMode = {
+                when {
+                    client?.lanConnected == true -> "lan"
+                    client?.usingDirect == true -> "p2p"
+                    else -> "relay"
+                }
+            },
             request = { operation, params, requireDirect, callback ->
                 val current = client
                 val blocked = availability()
@@ -5038,14 +5100,15 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun checkForUpdatesOnStartup() {
-        if (!UpdateChecker.isAvailable) return
+        if (!UpdateChecker.isAvailable || updateCall != null || updateDialog != null) return
         val operation = updateOperation
+        lastUpdateCheckAttemptAt = System.currentTimeMillis()
         updateCall = UpdateChecker.fetchLatest { latest, error ->
             if (operation != updateOperation || isFinishing || isDestroyed) return@fetchLatest
             updateCall = null
-            if (error != null || latest == null || latest.versionCode <= UpdateChecker.currentVersionCode(this)) {
-                return@fetchLatest
-            }
+            if (error != null || latest == null) return@fetchLatest
+            lastUpdateCheckOkAt = System.currentTimeMillis()
+            if (!latest.isNewerThan(UpdateChecker.currentVersionCode(this))) return@fetchLatest
             startupUpdate = latest
             showStartupUpdateIfReady()
         }
@@ -5054,7 +5117,8 @@ internal class MainActivity : ComponentActivity() {
     private fun showStartupUpdateIfReady() {
         val latest = startupUpdate ?: return
         // Wait for the main window to regain focus if another dialog or activity is open.
-        if (!resumed || !hasWindowFocus() || isFinishing || isDestroyed) return
+        if (!resumed || !hasWindowFocus() || isFinishing || isDestroyed ||
+            pendingInstallConfirmation != null || installConfirmDialog?.isShowing == true) return
         startupUpdate = null
         showUpdateAvailable(latest)
     }
@@ -5134,7 +5198,7 @@ internal class MainActivity : ComponentActivity() {
                 .setPositiveButton("立即更新") { _, _ ->
                     prepareUpdateDownload(info)
                 }
-                .setNegativeButton("稍后", null),
+                .setNegativeButton("稍后") { _, _ -> pendingUpdate = null },
         )
     }
 
@@ -5151,7 +5215,7 @@ internal class MainActivity : ComponentActivity() {
                         showUpdateFailure("无法打开安装权限设置") { prepareUpdateDownload(info) }
                     }
                 }
-                .setNegativeButton("取消", null),
+                .setNegativeButton("取消") { _, _ -> pendingUpdate = null },
         )
     }
 
@@ -5213,6 +5277,7 @@ internal class MainActivity : ComponentActivity() {
                 when (intent.action) {
                     UpdateInstallReceiver.ACTION_INSTALL_FINISHED -> {
                         handler.removeCallbacks(updateWaitNotice)
+                        clearPendingInstallConfirmation(abandonSession = false)
                         updateInstallPhase = UpdateInstallPhase.FINISHED
                     }
                     UpdateInstallReceiver.ACTION_INSTALL_INTERACTIVE ->
@@ -5264,6 +5329,7 @@ internal class MainActivity : ComponentActivity() {
         intent: Intent,
     ) {
         if (updateInstallPhase == UpdateInstallPhase.FINISHED) return
+        clearPendingInstallConfirmation(abandonSession = false)
         val statusCode = intent.getIntExtra(UpdateInstallReceiver.EXTRA_STATUS, -1)
         handler.removeCallbacks(updateWaitNotice)
         if (updateInstallPhase == UpdateInstallPhase.SILENT &&
@@ -5283,25 +5349,106 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun openInteractiveInstall(info: UpdateChecker.VersionInfo, intent: Intent) {
-        if (updateInstallPhase == UpdateInstallPhase.HANDED_OFF || updateInstallPhase == UpdateInstallPhase.FINISHED) return
+        if (updateInstallPhase == UpdateInstallPhase.FINISHED || pendingInstallConfirmation != null) return
         handler.removeCallbacks(updateWaitNotice)
         val confirmation = UpdateInstallReceiver.interactiveConfirmation(intent)
-        updateInstallPhase = UpdateInstallPhase.HANDED_OFF
-        if (confirmation != null && openInstallConfirmation(confirmation)) {
+        val sessionId = intent.getIntExtra(UpdateInstallReceiver.EXTRA_OWN_SESSION_ID, -1)
+        if (confirmation == null) {
+            UpdateChecker.abandonSession(applicationContext, sessionId)
+            cancelUpdateOperation()
+            showUpdateFailure("Android 未返回安装确认界面") { startUpdateDownload(info) }
+            return
+        }
+        val pending = PendingInstallConfirmation(
+            info,
+            Intent(confirmation),
+            sessionId,
+            intent.getStringExtra(UpdateInstallReceiver.EXTRA_REQUEST_ID).orEmpty().ifEmpty { updateInstallRequest },
+        )
+        pendingInstallConfirmation = pending
+        if (resumed && hasWindowFocus() && openInstallConfirmation(pending.confirmation)) {
+            clearPendingInstallConfirmation(abandonSession = false)
+            updateInstallPhase = UpdateInstallPhase.HANDED_OFF
             updateInstallStatus?.text = "Android 要求确认此次安装，请在系统界面继续"
             return
         }
-        // Only abandon this failed handoff, never another in-flight package session.
-        UpdateChecker.abandonSession(applicationContext, intent.getIntExtra(UpdateInstallReceiver.EXTRA_OWN_SESSION_ID, -1))
-        cancelUpdateOperation()
-        showUpdateFailure("Android 要求确认，但无法打开系统安装界面") { startUpdateDownload(info) }
+        // Background activity launch may be blocked (Android 10+/SDK 36). Keep the verified
+        // PackageInstaller session alive and finish confirmation from notification or next resume.
+        updateInstallPhase = UpdateInstallPhase.INTERACTIVE
+        updateInstallStatus?.text = "Android 要求确认此次安装，返回应用或点击通知继续"
+        showInstallConfirmationNotification(pending)
     }
 
     private fun openInstallConfirmation(confirmation: Intent): Boolean {
-        if (runCatching { startActivity(Intent(confirmation)) }.isSuccess) return true
+        if (runCatching { startActivity(Intent(confirmation)); true }.getOrDefault(false)) return true
         return runCatching {
-            startActivity(Intent(confirmation).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }.isSuccess
+            startActivity(Intent(confirmation).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); true
+        }.getOrDefault(false)
+    }
+
+    private fun offerPendingInstallConfirmation() {
+        val pending = pendingInstallConfirmation ?: return
+        if (!resumed || isFinishing || isDestroyed || installConfirmDialog?.isShowing == true) return
+        val dialog = styledDialog(MiuixDialog.Builder(this)
+            .setTitle("继续安装 CodexRM")
+            .setMessage("更新包 ${pending.info.versionName} 已通过校验，Android 仍在等待你的安装确认。")
+            .setPositiveButton("继续安装") { _, _ ->
+                if (openInstallConfirmation(pending.confirmation)) {
+                    clearPendingInstallConfirmation(abandonSession = false)
+                    updateInstallPhase = UpdateInstallPhase.HANDED_OFF
+                    updateInstallStatus?.text = "Android 要求确认此次安装，请在系统界面继续"
+                } else {
+                    toast("无法打开系统安装界面，可点击通知稍后重试")
+                }
+            }
+            .setNegativeButton("取消安装") { _, _ ->
+                clearPendingInstallConfirmation(abandonSession = true)
+                cancelUpdateOperation()
+            })
+        installConfirmDialog = dialog
+        dialog.setOnDismissListener { if (installConfirmDialog === dialog) installConfirmDialog = null }
+    }
+
+    private fun clearPendingInstallConfirmation(abandonSession: Boolean) {
+        val pending = pendingInstallConfirmation
+        pendingInstallConfirmation = null
+        installConfirmDialog?.dismiss()
+        installConfirmDialog = null
+        runCatching {
+            getSystemService(NotificationManager::class.java)
+                ?.cancel(INSTALL_CONFIRM_NOTIFICATION_ID)
+        }
+        if (abandonSession && pending != null && pending.sessionId >= 0) {
+            UpdateChecker.abandonSession(applicationContext, pending.sessionId)
+        }
+    }
+
+    private fun showInstallConfirmationNotification(pending: PendingInstallConfirmation) {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val confirmPendingIntent = runCatching {
+            PendingIntent.getActivity(
+                applicationContext,
+                INSTALL_CONFIRM_NOTIFICATION_ID,
+                Intent(pending.confirmation).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }.getOrNull() ?: return
+        runCatching {
+            manager.createNotificationChannel(
+                NotificationChannel(INSTALL_CONFIRM_CHANNEL, "应用更新安装", NotificationManager.IMPORTANCE_DEFAULT),
+            )
+            manager.notify(
+                INSTALL_CONFIRM_NOTIFICATION_ID,
+                Notification.Builder(this, INSTALL_CONFIRM_CHANNEL)
+                    .setSmallIcon(android.R.drawable.stat_notify_more)
+                    .setContentTitle("CodexRM ${pending.info.versionName} 等待安装确认")
+                    .setContentText("点击确认安装，完成已校验的更新")
+                    .setContentIntent(confirmPendingIntent)
+                    .setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setAutoCancel(true)
+                    .build(),
+            )
+        }
     }
 
     private fun renameCurrentThread() {
@@ -7268,4 +7415,60 @@ internal class MainActivity : ComponentActivity() {
         }
         backCallbackRegistered = interceptBack
     }
+}
+
+internal fun shouldRetryStartupUpdateCheck(
+    lastCheckOkAt: Long,
+    lastAttemptAt: Long,
+    now: Long,
+    cooldownMs: Long = STARTUP_UPDATE_RETRY_COOLDOWN_MS,
+): Boolean {
+    if (lastCheckOkAt > 0L) return false
+    if (lastAttemptAt <= 0L) return true
+    return now - lastAttemptAt >= cooldownMs
+}
+
+internal fun pairingClaimErrorMessage(error: Exception?, fallback: String = "配对失败"): String {
+    if (error is ApiException) {
+        if (!error.code.isNullOrBlank()) {
+            val mapped = pairingErrorMessage(error.status, error.code, null)
+            if (!mapped.startsWith("HTTP ")) return mapped
+        }
+        when (error.status) {
+            404 -> return pairingErrorMessage(404, "pairing_not_found")
+            409 -> return pairingErrorMessage(409, "pairing_claimed")
+            410 -> return pairingErrorMessage(410, "pairing_expired")
+            429 -> return pairingErrorMessage(429, "capacity_exceeded")
+        }
+        val message = error.message.orEmpty().trim()
+        if (message.isNotEmpty() && message != "HTTP ${error.status}") return message
+        return fallback
+    }
+    return error?.message?.takeIf { it.isNotBlank() } ?: fallback
+}
+
+internal fun versionInfoToJson(info: UpdateChecker.VersionInfo): String = JSONObject()
+    .put("versionCode", info.versionCode)
+    .put("versionName", info.versionName)
+    .put("releaseNotes", info.releaseNotes)
+    .put("downloadUrl", info.downloadUrl)
+    .put("fileSize", info.fileSize)
+    .put("sha256", info.sha256)
+    .toString()
+
+internal fun versionInfoFromJson(raw: String?): UpdateChecker.VersionInfo? {
+    if (raw.isNullOrBlank()) return null
+    return runCatching {
+        val json = JSONObject(raw)
+        val versionCode = json.getLong("versionCode")
+        val versionName = json.getString("versionName")
+        val downloadUrl = json.getString("downloadUrl")
+        val fileSize = json.getLong("fileSize")
+        val sha256 = json.getString("sha256")
+        if (versionCode <= 0L || versionName.isBlank() || downloadUrl.isBlank() || fileSize <= 0L) {
+            null
+        } else {
+            UpdateChecker.VersionInfo(versionCode, versionName, json.optString("releaseNotes", ""), downloadUrl, fileSize, sha256)
+        }
+    }.getOrNull()
 }

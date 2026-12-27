@@ -134,40 +134,56 @@ internal fun verifyDirectPin(device: Device, attempt: String, signal: JSONObject
     MessageDigest.isEqual(expected.toByteArray(), signal.getString("pinMac").toByteArray())
 }.getOrDefault(false)
 
-internal fun relaySocketRequest(device: Device): Request = Request.Builder()
-    .url(device.serverUrl.trimEnd('/') + "/api/v1/client/ws")
-    .header("Sec-WebSocket-Protocol", "codexrm, codexrm.token.${device.token}")
-    .build()
+internal fun relaySocketRequest(device: Device): Request? =
+    clientWebSocketRequest(device.serverUrl, device.token)
 
 internal fun verifySecurePairing(device: Device, invitation: SecureInvitation, complete: (String?, String?) -> Unit): () -> Unit {
     val main = Handler(Looper.getMainLooper())
+    val request = relaySocketRequest(device)
+    if (request == null) {
+        main.post { complete(null, "服务器地址或连接凭据无效，请重新配对") }
+        return {}
+    }
     var finished = false
-    lateinit var socket: WebSocket
+    var socket: WebSocket? = null
+    var timeout: Runnable? = null
     lateinit var relay: SecureRelay
-    lateinit var timeout: Runnable
     fun finish(key: String?, error: String?, cancelled: Boolean = false) {
         if (finished) return
         finished = true
-        main.removeCallbacks(timeout)
+        timeout?.let { main.removeCallbacks(it) }
         relay.close()
-        socket.cancel()
+        socket?.cancel()
         if (!cancelled) complete(key, error)
     }
-    timeout = Runnable { finish(null, "无法验证电脑 Agent，请确认它在线并重新生成配对码") }
+    val timeoutRunnable = Runnable { finish(null, "无法验证电脑 Agent，请确认它在线并重新生成配对码") }
+    timeout = timeoutRunnable
     relay = SecureRelay(device.clientId, invitation.secret, invitation.route,
-        write = { socket.send(it) }, onReady = { finish(it, null) }, onMessage = {},
+        write = { socket?.send(it) == true }, onReady = { finish(it, null) }, onMessage = {},
         onFailure = { finish(null, "电脑 Agent 的身份验证失败，请重新生成配对码") })
-    socket = Network.webSocketClient.newWebSocket(relaySocketRequest(device), object : WebSocketListener() {
-        override fun onMessage(webSocket: WebSocket, text: String) {
-            main.post { if (!finished) runCatching { relay.receive(JSONObject(text)) }.onFailure { finish(null, "配对连接无效") } }
-        }
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            main.post { finish(null, "配对连接已断开，请重新生成配对码") }
-        }
-        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            main.post { finish(null, "配对连接已断开，请重新生成配对码") }
-        }
-    })
-    main.postDelayed(timeout, 15_000)
+    socket = try {
+        Network.webSocketClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                main.post { if (!finished) runCatching { relay.receive(JSONObject(text)) }.onFailure { finish(null, "配对连接无效") } }
+            }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val failure = resolveRelaySocketFailure(response)
+                main.post {
+                    finish(null, if (failure.stopRetrying) {
+                        failure.message ?: wsAuthFailureMessage("unauthorized")
+                    } else {
+                        "配对连接已断开，请重新生成配对码"
+                    })
+                }
+            }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                main.post { finish(null, "配对连接已断开，请重新生成配对码") }
+            }
+        })
+    } catch (_: Exception) {
+        finish(null, "配对连接失败，请检查网络后重试")
+        return {}
+    }
+    main.postDelayed(timeoutRunnable, 15_000)
     return { finish(null, null, cancelled = true) }
 }
