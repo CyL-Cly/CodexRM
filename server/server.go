@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"compress/flate"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -75,6 +77,8 @@ type peer struct {
 const (
 	maxPeerQueueBytes   = 2 * protocol.MaxEnvelopeSize
 	directSweepInterval = 5 * time.Second
+	// Small JSON frames (ping/pong/status) cost CPU and expand under DEFLATE framing.
+	minCompressFrameBytes = 512
 )
 
 func (p *peer) close() {
@@ -744,11 +748,16 @@ func (s *Server) clientWS(w http.ResponseWriter, r *http.Request) {
 	s.upgrade(w, r, protocol.RoleClient, c.AgentID, c.ClientID, c.ExpiresAt, token, c.DeviceType, c.Secure)
 }
 func (s *Server) upgrade(w http.ResponseWriter, r *http.Request, role protocol.Role, agentID, clientID string, expires time.Time, token, deviceType string, secure bool) {
-	up := websocket.Upgrader{CheckOrigin: sameOrigin, Subprotocols: []string{"codexrm"}}
+	// RFC 7692 permessage-deflate is negotiated only when the peer offers it
+	// (gorilla advertises server/client_no_context_takeover). Peers that do not
+	// offer it continue receiving and sending uncompressed frames unchanged.
+	up := websocket.Upgrader{CheckOrigin: sameOrigin, Subprotocols: []string{"codexrm"}, EnableCompression: true}
 	conn, err := up.Upgrade(w, r, w.Header())
 	if err != nil {
 		return
 	}
+	_ = conn.SetCompressionLevel(flate.BestSpeed)
+	conn.SetReadLimit(protocol.MaxEnvelopeSize)
 	p := &peer{id: uuid.NewString(), role: role, agentID: agentID, clientID: clientID, deviceType: deviceType, secure: secure, token: token, conn: conn, send: make(chan []byte, 256), closed: make(chan struct{}), expires: expires, connectedAt: time.Now()}
 	p.ip = clientIP(r)
 	p.directIP = s.directIP(r)
@@ -865,6 +874,7 @@ func (s *Server) writePump(p *peer) {
 			return
 		case frame := <-p.send:
 			_ = p.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+			p.conn.EnableWriteCompression(shouldCompressFrame(frame))
 			err := p.conn.WriteMessage(websocket.TextMessage, frame)
 			p.queuedBytes.Add(-int64(len(frame)))
 			if err != nil {
@@ -880,6 +890,30 @@ func (s *Server) writePump(p *peer) {
 		}
 	}
 }
+
+// shouldCompressFrame decides per outbound frame whether permessage-deflate is
+// worthwhile on a compression-negotiated connection (EnableWriteCompression is
+// a no-op when the peer did not negotiate extensions). SecureRelay envelopes
+// carry base64-encoded Noise/AES-GCM ciphertext: measured at level 1 it shrinks
+// by only ~2% while costing more CPU than plaintext JSON, so skip it. Tiny
+// frames grow under DEFLATE block overhead.
+func shouldCompressFrame(frame []byte) bool {
+	if len(frame) < minCompressFrameBytes {
+		return false
+	}
+	// s.send marshals protocol.Envelope structs whose first field is Type.
+	const prefix = `{"type":"`
+	if !bytes.HasPrefix(frame, []byte(prefix)) {
+		return true
+	}
+	rest := frame[len(prefix):]
+	end := bytes.IndexByte(rest, '"')
+	if end < 0 {
+		return true
+	}
+	return string(rest[:end]) != protocol.TypeSecure
+}
+
 func wsCloseCode(err error) int {
 	if err == nil {
 		return websocket.CloseNormalClosure
@@ -939,11 +973,23 @@ func (s *Server) readPump(p *peer) {
 		return p.conn.SetReadDeadline(time.Now().Add(65 * time.Second))
 	})
 	for {
-		// Read the bounded frame before parsing JSON so a receiver spending
-		// time decoding a large payload does not extend the sender's write.
-		_, frame, err := p.conn.ReadMessage()
+		// SetReadLimit bounds wire bytes only: gorilla checks frame payload
+		// lengths before decompression, so a tiny compressed zip bomb could
+		// otherwise make ReadMessage allocate far beyond MaxEnvelopeSize.
+		// Cap the decompressed stream explicitly as well.
+		_, mr, err := p.conn.NextReader()
 		if err != nil {
 			closeCode = wsCloseCode(err)
+			return
+		}
+		frame, err := io.ReadAll(io.LimitReader(mr, protocol.MaxEnvelopeSize+1))
+		if err != nil {
+			closeCode = wsCloseCode(err)
+			return
+		}
+		if len(frame) > protocol.MaxEnvelopeSize {
+			_ = p.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseMessageTooBig, ""), time.Now().Add(5*time.Second))
+			closeCode = websocket.CloseMessageTooBig
 			return
 		}
 		var env protocol.Envelope

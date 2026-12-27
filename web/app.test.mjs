@@ -164,7 +164,7 @@ function loadApp(storage = new Map(), hash = "", { hidden = false, webgl = null,
   return { context, elements, claims, profiles, contextRequests, history, document, documentListeners, windowListeners, timers,
     advance,
     profile: vm.runInContext("({browserClientProfile, syncClientProfile})", context),
-    app: vm.runInContext("({state, workspaceGroups, renderThreads, renderWorkspacePath, setHome, displayedTurnStatus, loadThreads, onEvent, renderApprovals, sandboxPolicy, answerRequest, newChat, selectWorkspace, restoreDraft, resizePrompt, submit, stopTurn, acceptMessageQueue, loadMessageQueue, connect, disconnectSocket, toast, showError, renderConnection, openPair, pairingErrorMessage, isThreadConflictError, compactErrorMessage, clientSocketTarget, clientSocketURL, isLegacyAgentVersion, transportModeLabel, handleClientUnauthorized, loadModels, selectThreadModel, selectedModel, threadProviderId, modelKey, turnParams, makeOutboxEntry, stageOutbox, bindOutbox, clearOutbox, syncOutbox, keepOutboxDraft, renderPersistentNotice, addAttachments, currentAttachments, userContent, messageInput, readAttachment, itemHTML, groupOperationItems, operationGroupHTML, rememberDisclosure, disclosureOpen, renderMessages, requestThreadDeletion, removeThread, openThread, olderTurns, scheduleSnapshot, bootstrap, resetView, selectDevice, settings, updateAgent, closeCodexDesktop, createDeviceButton})", context) };
+    app: vm.runInContext("({state, workspaceGroups, renderThreads, renderWorkspacePath, setHome, displayedTurnStatus, loadThreads, onEvent, renderApprovals, sandboxPolicy, answerRequest, newChat, selectWorkspace, restoreDraft, resizePrompt, submit, stopTurn, acceptMessageQueue, loadMessageQueue, connect, disconnectSocket, toast, showError, renderConnection, openPair, pairingErrorMessage, isThreadConflictError, compactErrorMessage, clientSocketTarget, clientSocketURL, isLegacyAgentVersion, transportModeLabel, handleClientUnauthorized, loadModels, selectThreadModel, selectedModel, threadProviderId, modelKey, turnParams, makeOutboxEntry, stageOutbox, bindOutbox, clearOutbox, syncOutbox, keepOutboxDraft, renderPersistentNotice, addAttachments, currentAttachments, userContent, messageInput, readAttachment, itemHTML, groupOperationItems, operationGroupHTML, rememberDisclosure, disclosureOpen, renderMessages, requestThreadDeletion, removeThread, openThread, olderTurns, scheduleSnapshot, bootstrap, resetView, selectDevice, settings, updateAgent, closeCodexDesktop, createDeviceButton, setOnlyFinalReplies, toggleOnlyFinalReplies, finalReplyItemIds, threadSearchMatches, setThreadSearchQuery, stepThreadSearch, openThreadSearch, closeThreadSearch, updateJumpLatest, jumpToLatest, isNearBottom})", context) };
 }
 
 const deferred = () => {
@@ -3650,4 +3650,312 @@ test("thread-store conflicts auto-open read-only views and format compact toasts
   const html = fallback.elements.get("messages").innerHTML;
   assert.ok(html.includes(cleanR9));
   assert.doesNotMatch(html, /原始错误|active writer/);
+});
+
+test("only-final-replies filter hides tool and commentary noise, persists, and stays non-destructive", () => {
+  const storage = new Map();
+  const { app, elements } = loadApp(storage);
+  app.state.current = { id: "thread-1" };
+  app.setHome(false);
+  app.state.turns = [
+    { id: "turn-1", status: "completed", items: [
+      { id: "u1", type: "userMessage", content: [{ type: "text", text: "请修复登录问题" }] },
+      { id: "r1", type: "reasoning", reasoningText: "需要检查 auth token" },
+      { id: "c1", type: "commandExecution", command: "pnpm test --filter login", aggregatedOutput: "ok", status: "completed" },
+      { id: "a1", type: "agentMessage", phase: "commentary", text: "先跑一遍测试看看" },
+      { id: "a2", type: "agentMessage", phase: "final_answer", text: "登录问题已修复完成" },
+      { id: "cmp", type: "contextCompaction" },
+    ] },
+    { id: "turn-2", status: "completed", items: [
+      { id: "u2", type: "userMessage", content: [{ type: "text", text: "再补充文档" }] },
+      { id: "a3", type: "agentMessage", text: "我先看看 README" },
+      { id: "a4", type: "agentMessage", text: "文档已补充到 README.md" },
+    ] },
+  ];
+  assert.deepEqual(Array.from(app.finalReplyItemIds(app.state.turns)).sort(), ["a2", "a4", "u1", "u2"]);
+
+  app.renderMessages();
+  const fullHtml = elements.get("messages").innerHTML;
+  for (const text of ["pnpm test --filter login", "先跑一遍测试看看", "我先看看 README", "登录问题已修复完成"])
+    assert.ok(fullHtml.includes(text), `full view includes: ${text}`);
+
+  elements.get("final-only-toggle").onclick();
+  assert.equal(app.state.onlyFinalReplies, true);
+  assert.equal(storage.get("codexrm.onlyFinalReplies"), "true");
+  assert.equal(elements.get("final-only-toggle").getAttribute("aria-pressed"), "true");
+  assert.equal(elements.get("final-only-toggle").classList.contains("active"), true);
+  assert.equal(elements.get("header-final-only").getAttribute("aria-pressed"), "true");
+  assert.equal(elements.get("header-final-only-label").textContent, "显示完整过程");
+
+  app.renderMessages(); // incremental pass must skip hidden items cleanly
+  const filtered = elements.get("messages").innerHTML;
+  for (const text of ["请修复登录问题", "登录问题已修复完成", "再补充文档", "文档已补充到 README.md"])
+    assert.ok(filtered.includes(text), `filtered view keeps: ${text}`);
+  for (const text of ["pnpm test --filter login", "先跑一遍测试看看", "我先看看 README", "auth token", "上下文已压缩"])
+    assert.ok(!filtered.includes(text), `filtered view hides: ${text}`);
+  assert.equal(app.state.turns[0].items.length, 6, "filter never deletes items from state");
+
+  app.state.turns.push({ id: "turn-3", status: "failed", items: [], error: { message: "网络超时请重试" } });
+  app.renderMessages();
+  assert.ok(elements.get("messages").innerHTML.includes("网络超时请重试"), "errors remain visible in final-only mode");
+
+  const reloaded = loadApp(storage);
+  assert.equal(reloaded.app.state.onlyFinalReplies, true, "preference restores from localStorage");
+  assert.equal(reloaded.elements.get("final-only-toggle").getAttribute("aria-pressed"), "true");
+  assert.equal(reloaded.elements.get("header-final-only-label").textContent, "显示完整过程");
+
+  elements.get("header-final-only").onclick();
+  assert.equal(app.state.onlyFinalReplies, false);
+  assert.equal(storage.get("codexrm.onlyFinalReplies"), "false");
+  assert.equal(elements.get("final-only-toggle").getAttribute("aria-pressed"), "false");
+  assert.ok(elements.get("messages").innerHTML.includes("先跑一遍测试看看"), "toggling off restores full process");
+});
+
+test("in-thread search matches case-insensitively, navigates with wrap-around, highlights, and clears on Escape", () => {
+  const { app, elements, document, documentListeners } = loadApp();
+  app.state.current = { id: "thread-1" };
+  app.setHome(false);
+  app.state.turns = [
+    { id: "turn-1", status: "completed", items: [
+      { id: "u1", type: "userMessage", content: [{ type: "text", text: "部署 Alpha 服务" }] },
+      { id: "a1", type: "agentMessage", phase: "final_answer", text: "Alpha 部署步骤如下" },
+      { id: "c1", type: "commandExecution", command: "echo alpha", aggregatedOutput: "done", status: "completed" },
+      { id: "a2", type: "agentMessage", phase: "final_answer", text: "无关的 Gamma 内容" },
+    ] },
+  ];
+  app.renderMessages();
+  assert.equal(elements.get("thread-search-toggle").hidden, false);
+  assert.equal(elements.get("sidebar-search-kbd").hidden, true, "sidebar / hint hides when / searches the thread");
+
+  let nativeFindPrevented = false;
+  documentListeners.get("keydown")({ key: "f", ctrlKey: true, preventDefault() { nativeFindPrevented = true; } });
+  assert.equal(nativeFindPrevented, false, "native Ctrl+F is never hijacked");
+  assert.equal(app.state.threadSearch.open, false);
+
+  let searchFocused = false;
+  elements.get("thread-search-input").focus = () => { searchFocused = true; };
+  let shortcutPrevented = false;
+  documentListeners.get("keydown")({ key: "F", ctrlKey: true, shiftKey: true, preventDefault() { shortcutPrevented = true; } });
+  assert.equal(shortcutPrevented, true);
+  assert.equal(app.state.threadSearch.open, true);
+  assert.equal(elements.get("thread-search-bar").hidden, false);
+  assert.equal(elements.get("thread-search-toggle").getAttribute("aria-expanded"), "true");
+  assert.equal(searchFocused, true);
+
+  const root = elements.get("messages");
+  const nodes = Object.fromEntries(["u1", "a1", "c1", "a2"].map((id) => {
+    const node = document.createElement("div");
+    node.dataset.itemId = id;
+    node.scrollIntoViewCalls = [];
+    node.scrollIntoView = (options) => node.scrollIntoViewCalls.push(options);
+    return [id, node];
+  }));
+  const collapsedGroup = document.createElement("details");
+  collapsedGroup.open = false;
+  collapsedGroup.dataset.detail = "operations:c1";
+  nodes.c1.parentNode = collapsedGroup;
+  collapsedGroup.parentNode = root;
+  root.querySelectorAll = (selector) => selector === "[data-item-id]" ? Object.values(nodes) : [];
+
+  elements.get("thread-search-input").oninput({ target: { value: "alpha" } });
+  assert.equal(elements.get("thread-search-input").value, "alpha");
+  assert.deepEqual(Array.from(app.state.threadSearch.matches), ["u1", "a1", "c1"]);
+  assert.equal(elements.get("thread-search-count").textContent, "1/3");
+  assert.equal(elements.get("thread-search-count").getAttribute("aria-label"), "第 1 个匹配，共 3 个");
+  assert.equal(elements.get("thread-search-prev").disabled, false);
+  assert.equal(elements.get("thread-search-next").disabled, false);
+  assert.equal(nodes.u1.classList.contains("search-match"), true);
+  assert.equal(nodes.u1.classList.contains("search-current"), true);
+  assert.equal(nodes.a1.classList.contains("search-match"), true);
+  assert.equal(nodes.a1.classList.contains("search-current"), false);
+  assert.equal(nodes.a2.classList.contains("search-match"), false);
+
+  elements.get("thread-search-next").onclick();
+  assert.equal(app.state.threadSearch.index, 1);
+  assert.equal(elements.get("thread-search-count").textContent, "2/3");
+  assert.equal(nodes.a1.classList.contains("search-current"), true);
+  assert.equal(nodes.a1.scrollIntoViewCalls.at(-1).block, "center");
+  assert.equal(nodes.a1.scrollIntoViewCalls.at(-1).behavior, "auto");
+
+  elements.get("thread-search-input").onkeydown({ key: "Enter", shiftKey: true, preventDefault() {} });
+  assert.equal(app.state.threadSearch.index, 0);
+  assert.equal(elements.get("thread-search-count").textContent, "1/3");
+
+  elements.get("thread-search-prev").onclick(); // wraps backward to last match
+  assert.equal(app.state.threadSearch.index, 2);
+  assert.equal(elements.get("thread-search-count").textContent, "3/3");
+  assert.equal(nodes.c1.classList.contains("search-current"), true);
+  assert.equal(collapsedGroup.open, true, "jumping into a collapsed operation group expands it");
+  assert.equal(app.disclosureOpen("operations:c1", false), true);
+
+  elements.get("thread-search-input").onkeydown({ key: "Enter", preventDefault() {} });
+  assert.equal(app.state.threadSearch.index, 0, "Enter wraps forward to first match");
+
+  // Only-final filter restricts search to visible final replies.
+  app.setOnlyFinalReplies(true, false);
+  assert.deepEqual(Array.from(app.state.threadSearch.matches), ["u1", "a1"]);
+  app.setThreadSearchQuery("echo");
+  assert.equal(app.state.threadSearch.matches.length, 0);
+  assert.equal(elements.get("thread-search-count").textContent, "0/0");
+  assert.equal(elements.get("thread-search-prev").disabled, true);
+  assert.equal(elements.get("thread-search-next").disabled, true);
+  app.setOnlyFinalReplies(false, false);
+  app.setThreadSearchQuery("gamma");
+  assert.deepEqual(Array.from(app.state.threadSearch.matches), ["a2"]);
+
+  let toggleFocused = false;
+  elements.get("thread-search-toggle").focus = () => { toggleFocused = true; };
+  elements.get("thread-search-input").onkeydown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  assert.equal(app.state.threadSearch.open, false);
+  assert.equal(app.state.threadSearch.query, "");
+  assert.equal(app.state.threadSearch.matches.length, 0);
+  assert.equal(elements.get("thread-search-input").value, "");
+  assert.equal(elements.get("thread-search-bar").hidden, true);
+  assert.equal(elements.get("thread-search-toggle").getAttribute("aria-expanded"), "false");
+  assert.equal(elements.get("thread-search-count").textContent, "");
+  assert.equal(toggleFocused, true, "Escape returns focus to the search toggle");
+  for (const node of Object.values(nodes)) {
+    assert.equal(node.classList.contains("search-match"), false);
+    assert.equal(node.classList.contains("search-current"), false);
+  }
+
+  // Global "/" searches the open thread; on home it focuses sidebar session search.
+  documentListeners.get("keydown")({ key: "/", preventDefault() {} });
+  assert.equal(app.state.threadSearch.open, true);
+  documentListeners.get("keydown")({ key: "Escape", preventDefault() {} });
+  assert.equal(app.state.threadSearch.open, false);
+
+  app.state.current = null;
+  app.setHome(true);
+  assert.equal(elements.get("sidebar-search-kbd").hidden, false);
+  let sidebarFocused = false;
+  elements.get("search").focus = () => { sidebarFocused = true; };
+  documentListeners.get("keydown")({ key: "/", preventDefault() {} });
+  assert.equal(sidebarFocused, true, "on home / still focuses session search");
+  assert.equal(app.state.threadSearch.open, false);
+});
+
+test("jump-to-latest uses a 200px threshold, flags streaming while reading up, and resets on bottom", () => {
+  const { app, elements, context } = loadApp();
+  app.state.current = { id: "thread-1" };
+  app.state.turns = [{ id: "turn-1", status: "inProgress", items: [{ id: "m1", type: "agentMessage", text: "开始处理" }] }];
+  app.setHome(false);
+  const area = elements.get("scroll-area");
+  area.scrollHeight = 3000;
+  area.clientHeight = 600;
+  const button = elements.get("jump-latest");
+  const onScroll = area.listeners.get("scroll");
+  assert.equal(typeof onScroll, "function");
+
+  area.scrollTop = 2400;
+  onScroll();
+  assert.equal(button.hidden, true, "hidden at bottom");
+
+  area.scrollTop = 2200; // distance === 200 is not above threshold
+  onScroll();
+  assert.equal(button.hidden, true, "hidden at exact 200px boundary");
+  area.scrollTop = 2199; // distance === 201
+  onScroll();
+  assert.equal(button.hidden, false, "appears above 200px from bottom");
+  assert.equal(button.classList.contains("has-new"), false);
+  assert.equal(elements.get("jump-latest-label").textContent, "最新");
+  assert.equal(button.getAttribute("aria-label"), "回到底部最新");
+
+  context.requestAnimationFrame = (callback) => callback();
+  app.onEvent({ method: "item/agentMessage/delta", params: { threadId: "thread-1", turnId: "turn-1", itemId: "m1", delta: "追加内容" } });
+  assert.equal(button.hidden, false);
+  assert.equal(button.classList.contains("has-new"), true, "streaming while reading up sets new indicator");
+  assert.equal(elements.get("jump-latest-label").textContent, "新消息");
+  assert.match(button.getAttribute("aria-label"), /有新消息/);
+
+  let scrollRequest = null;
+  area.scrollTo = (options) => { scrollRequest = options; area.scrollTop = options.top; };
+  button.onclick();
+  assert.equal(scrollRequest.top, 3000);
+  assert.equal(scrollRequest.behavior, "smooth");
+  assert.equal(button.hidden, true, "button hides once at bottom");
+  assert.equal(button.classList.contains("has-new"), false, "new indicator resets on jump-to-bottom");
+  assert.equal(elements.get("jump-latest-label").textContent, "最新");
+
+  area.scrollTop = 1000;
+  area.scrollTo = undefined; // fallback path
+  app.updateJumpLatest({ newActivity: true });
+  assert.equal(button.hidden, false);
+  assert.equal(button.classList.contains("has-new"), true);
+  app.jumpToLatest();
+  assert.equal(area.scrollTop, 3000);
+  assert.equal(button.hidden, true);
+
+  area.scrollTop = 1000;
+  app.updateJumpLatest({ newActivity: true });
+  area.scrollTop = 2250; // 150px from bottom -> back within threshold manually
+  onScroll();
+  assert.equal(button.hidden, true);
+  assert.equal(button.classList.contains("has-new"), false);
+
+  area.scrollTop = 0;
+  app.state.current = null;
+  app.setHome(true);
+  onScroll();
+  assert.equal(button.hidden, true, "never shown on home screen");
+});
+
+test("pruned header status, legacy pair-code styling, mobile targets and CSP rules stay clean", async () => {
+  const { app, elements } = newThreadApp();
+  app.renderConnection();
+  assert.equal(elements.get("header-status").hidden, true, "routine '设备在线' copy is hidden");
+  assert.equal(elements.get("header-status").textContent, "");
+
+  app.state.current = { id: "t1", turns: [{ id: "turn", status: "inProgress", items: [] }] };
+  app.state.turns = app.state.current.turns;
+  app.renderConnection();
+  assert.equal(elements.get("activity").hidden, false, "activity bar shows running progress once");
+  assert.equal(elements.get("header-status").hidden, true, "running status is not duplicated under title");
+
+  app.state.readOnly = true;
+  app.renderConnection();
+  assert.equal(elements.get("header-status").hidden, false);
+  assert.equal(elements.get("header-status").textContent, "只读模式");
+  app.state.readOnly = false;
+  app.state.online = false;
+  app.renderConnection();
+  assert.equal(elements.get("header-status").hidden, false);
+  assert.equal(elements.get("header-status").textContent, "设备离线");
+
+  const fresh = loadApp();
+  assert.equal(fresh.elements.get("final-only-toggle").hidden, true);
+  assert.equal(fresh.elements.get("thread-search-toggle").hidden, true);
+  assert.equal(fresh.elements.get("jump-latest").hidden, true);
+
+  const html = readFileSync(new URL("index.html", import.meta.url), "utf8");
+  const css = readFileSync(new URL("styles.css", import.meta.url), "utf8");
+  assert.ok(html.includes('placeholder="rm2.…"'));
+  assert.ok(!html.includes("rm2.?"), "legacy regex-like placeholder removed");
+  assert.match(html, /id="pair-code"[\s\S]*?aria-describedby="pair-error"/);
+  const pairRule = css.match(/\.dialog \.pair-code \{[^}]*\}/)?.[0] || "";
+  assert.match(pairRule, /text-transform:\s*none/);
+  assert.doesNotMatch(pairRule, /uppercase|letter-spacing:\s*6px/);
+  assert.ok(css.includes("max-height: 32dvh"), "approval cards use dynamic viewport units on mobile");
+  assert.match(css, /\.thread-search-bar \.icon-button \{ width: 40px; height: 40px; \}/);
+  assert.doesNotMatch(html, /\s(?:style|on[a-z]+)\s*=/i, "no inline style or event handler attributes in HTML");
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/i, "no inline scripts under CSP");
+
+  fresh.context.testSecureRelay.parsePairingCode = () => { throw new Error("配对码格式无效"); };
+  const pairCode = fresh.elements.get("pair-code");
+  pairCode.value = "broken";
+  let focused = false;
+  pairCode.focus = () => { focused = true; };
+  await fresh.elements.get("pair-form").onsubmit({ preventDefault() {} });
+  assert.equal(fresh.elements.get("pair-error").textContent, "配对码格式无效");
+  assert.equal(pairCode.getAttribute("aria-invalid"), "true");
+  assert.equal(focused, true, "failed pairing focuses the code input");
+
+  pairCode.value = "rm2.corrected";
+  pairCode.oninput();
+  assert.equal(fresh.elements.get("pair-error").textContent, "", "editing clears stale pairing error");
+  assert.equal(pairCode.getAttribute("aria-invalid"), null);
+
+  pairCode.setAttribute("aria-invalid", "true");
+  fresh.app.openPair();
+  assert.equal(pairCode.getAttribute("aria-invalid"), null, "reopening pair dialog resets invalid state");
 });

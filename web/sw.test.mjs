@@ -121,7 +121,7 @@ function createHarness() {
   };
 }
 
-const VERSION = "20261227-1";
+const VERSION = "20261227-2";
 const SHELL = `codexrm-shell-${VERSION}`;
 const PAGES = `codexrm-pages-${VERSION}`;
 const RUNTIME = `codexrm-runtime-${VERSION}`;

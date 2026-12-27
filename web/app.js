@@ -1,4 +1,4 @@
-import { renderChatMarkdown } from "./chat-markdown.js?v=20261227-1";
+import { renderChatMarkdown } from "./chat-markdown.js?v=20261227-2";
 
 const $ = (id) => document.getElementById(id);
 const paths = {
@@ -33,6 +33,10 @@ const paths = {
   attach: "m8 13 7-7a3 3 0 0 1 4 4l-9 9a5 5 0 0 1-7-7l9-9",
   file: "M5 3h9l5 5v13H5zM14 3v6h5M8 13h8m-8 4h6",
   trash: "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7",
+  eye: "M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Zm13 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
+  "arrow-down": "M12 4v16m6-6-6 6-6-6",
+  "chevron-up": "m8 14 4-4 4 4",
+  "chevron-down": "m8 10 4 4 4-4",
 };
 const iconCache = new Map();
 const icon = (name) => {
@@ -115,6 +119,8 @@ const state = {
   settings: readStorage("codexrm.settings", {}),
   workspaceViews: readStorage("codexrm.workspaceViews", {}),
   workspaceSectionCollapsed: readStorage("codexrm.workspaceSectionCollapsed", false) === true,
+  onlyFinalReplies: readStorage("codexrm.onlyFinalReplies", false) === true,
+  threadSearch: { open: false, query: "", matches: [], index: -1 },
   drafts: readStorage("codexrm.drafts.v1", {}),
   outbox: readStorage("codexrm.outbox.v1", []),
   attachmentDrafts: readStorage("codexrm.attachments.v1", {}),
@@ -134,6 +140,8 @@ const state = {
 };
 if (!state.devices.some((d) => d.agent.agentId === state.selected))
   state.selected = state.devices[0]?.agent.agentId || null;
+const JUMP_LATEST_THRESHOLD = 200;
+const jumpLatestView = { hasNew: false };
 const currentDevice = () =>
   state.devices.find((d) => d.agent.agentId === state.selected);
 function persist() {
@@ -1418,7 +1426,7 @@ function handleClientUnauthorized(device, code) {
   renderConnection();
   toast(state.pairingNoticeMessage);
 }
-const secureRelayModule = () => import("./secure-relay.js?v=20261227-1");
+const secureRelayModule = () => import("./secure-relay.js?v=20261227-2");
 function connect({ reconnect = false } = {}) {
   if (state.backgroundSuspended && document.visibilityState === "hidden") return;
   if (reconnect && state.pairingExpired) return;
@@ -1750,10 +1758,17 @@ function renderComposerControls() {
   $("composer-hint").textContent = providerUnavailable ? providerSwitchHint : running ? "Enter 排队 · Ctrl / ⌘ Enter 插队 · Shift Enter 换行" : "Enter 发送 · Shift Enter 换行";
   $("thread-actions").hidden = !state.current;
   const connected = state.online && state.browserOnline;
-  const status = connected
-    ? (running ? "Codex 正在处理…" : state.loaded ? "设备在线" : "正在同步…")
-    : (currentDevice() || !state.browserOnline ? $("connection-label").textContent : "尚未连接设备");
+  const status = !connected
+    ? (currentDevice() || !state.browserOnline ? $("connection-label").textContent : "尚未连接设备")
+    : state.detached
+      ? "会话同步中…"
+      : state.readOnly
+        ? "只读模式"
+        : state.loading
+          ? "正在同步…"
+          : "";
   $("header-status").textContent = status;
+  $("header-status").hidden = !status;
   $("activity").hidden = !running;
   $("activity-text").textContent = state.online
     ? "Codex 正在处理"
@@ -2220,6 +2235,7 @@ function setHome(home) {
   $("welcome").hidden = !home;
   renderThreadTitle();
   $("thread-actions").hidden = home;
+  syncReadingControls();
 }
 function beginTitleEdit() {
   if (!state.current) return;
@@ -2395,6 +2411,8 @@ async function openThread(id, silent = false) {
       cursor = page.nextCursor;
     }
     reportRecoveredResults(id, thread.turns || []);
+    if (state.threadSearch.open) closeThreadSearch(false);
+    jumpLatestView.hasNew = false;
     state.current = thread;
     if (result.model) state.current.model = result.model;
     if (thread.cwd) {
@@ -2421,6 +2439,18 @@ async function openThread(id, silent = false) {
     scheduleSnapshot();
     if (!silent) closeSidebar();
     scrollBottom();
+    updateJumpLatest();
+    const openedThreadId = thread.id;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const area = $("scroll-area");
+        if (state.current?.id !== openedThreadId || state.loading) return;
+        if (distanceFromBottom(area) <= JUMP_LATEST_THRESHOLD) {
+          area.scrollTop = area.scrollHeight;
+          updateJumpLatest();
+        }
+      });
+    });
   } finally {
     if (generation === state.generation && state.openThreadRequest === request) {
       state.openThreadRequest = null;
@@ -3031,14 +3061,244 @@ function scheduleRender() {
   requestAnimationFrame(() => {
     renderScheduled = false;
     const area = $("scroll-area");
-    const following = area.scrollHeight - area.scrollTop - area.clientHeight <= 32;
+    const following = isNearBottom(area, 32);
     renderMessages();
-    if (following) scrollBottom();
+    if (following) {
+      scrollBottom();
+      updateJumpLatest();
+    } else {
+      updateJumpLatest({ newActivity: true });
+    }
   });
 }
 function scrollBottom() {
   const area = $("scroll-area");
   area.scrollTop = area.scrollHeight;
+}
+
+function distanceFromBottom(area = $("scroll-area")) {
+  return Math.max(0, (area.scrollHeight || 0) - (area.scrollTop || 0) - (area.clientHeight || 0));
+}
+function isNearBottom(area = $("scroll-area"), threshold = JUMP_LATEST_THRESHOLD) {
+  return distanceFromBottom(area) <= threshold;
+}
+function updateJumpLatest({ newActivity = false } = {}) {
+  const button = $("jump-latest");
+  const inThread = Boolean(state.current) && !$("main").classList.contains("home");
+  const away = inThread && !isNearBottom($("scroll-area"), JUMP_LATEST_THRESHOLD);
+  if (!away) jumpLatestView.hasNew = false;
+  else if (newActivity) jumpLatestView.hasNew = true;
+  button.hidden = !away;
+  button.classList.toggle("has-new", away && jumpLatestView.hasNew);
+  $("jump-latest-label").textContent = jumpLatestView.hasNew ? "新消息" : "最新";
+  const aria = jumpLatestView.hasNew ? "有新消息，回到底部最新" : "回到底部最新";
+  button.setAttribute("aria-label", aria);
+  button.title = aria;
+}
+function jumpToLatest() {
+  const area = $("scroll-area");
+  jumpLatestView.hasNew = false;
+  const behavior = matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+  if (typeof area.scrollTo === "function") area.scrollTo({ top: area.scrollHeight, behavior });
+  else area.scrollTop = area.scrollHeight;
+  updateJumpLatest();
+}
+
+function finalReplyItemIds(turns = state.turns) {
+  const ids = new Set();
+  for (const turn of turns || []) {
+    const items = turn.items || [];
+    let lastPlainId = null;
+    let hasFinalPhase = false;
+    for (const item of items) {
+      if (item?.type !== "agentMessage") continue;
+      if (item.phase === "final_answer") hasFinalPhase = true;
+      else if (!item.phase && !asyncQuestions(item).length) lastPlainId = item.id;
+    }
+    for (const item of items) {
+      if (!item?.id || isOperationItem(item) || item.type === "contextCompaction") continue;
+      if (item.type !== "agentMessage") {
+        ids.add(item.id);
+        continue;
+      }
+      if (
+        item.phase === "final_answer" ||
+        asyncQuestions(item).length > 0 ||
+        (!item.phase && !hasFinalPhase && item.id === lastPlainId)
+      )
+        ids.add(item.id);
+    }
+  }
+  return ids;
+}
+function syncFinalOnlyButtons() {
+  const on = state.onlyFinalReplies;
+  const label = on ? "显示完整过程" : "只看最终回复";
+  const button = $("final-only-toggle");
+  button.setAttribute("aria-pressed", String(on));
+  button.classList.toggle("active", on);
+  button.setAttribute("aria-label", label);
+  button.title = on ? "显示完整过程（当前只看最终回复）" : "只看最终回复（隐藏工具与思考过程）";
+  $("header-final-only").setAttribute("aria-pressed", String(on));
+  $("header-final-only-label").textContent = label;
+}
+function setOnlyFinalReplies(enabled, persist = true) {
+  state.onlyFinalReplies = Boolean(enabled);
+  if (persist) {
+    try { localStorage.setItem("codexrm.onlyFinalReplies", JSON.stringify(state.onlyFinalReplies)); } catch {}
+  }
+  syncFinalOnlyButtons();
+  renderMessages();
+}
+function toggleOnlyFinalReplies() {
+  setOnlyFinalReplies(!state.onlyFinalReplies);
+  toast(state.onlyFinalReplies ? "只看最终回复已开启，已隐藏工具与思考过程" : "已显示完整执行过程");
+}
+
+function itemSearchText(item) {
+  switch (item?.type) {
+    case "userMessage":
+      return userContent(item.content || []).text;
+    case "agentMessage":
+    case "planMessage":
+      return item.text || "";
+    case "reasoning":
+      return item.reasoningText || [...(item.summary || []), ...(item.content || [])]
+        .map((entry) => (typeof entry === "string" ? entry : entry?.text || "")).join("\n");
+    case "commandExecution":
+      return `${item.command || ""}\n${item.aggregatedOutput || ""}`;
+    case "fileChange":
+      return (item.changes || []).map((change) => `${change.path || ""}\n${change.diff || ""}`).join("\n");
+    case "webSearch":
+      return `${item.query || ""}\n${JSON.stringify(item.action || {})}`;
+    case "diff":
+      return item.diff || "";
+    case "plan":
+      return item.text || (item.plan || []).map((step) => step?.step || "").join("\n");
+    case "mcpToolCall":
+    case "dynamicToolCall":
+      return `${item.server || ""} ${item.tool || ""}\n${JSON.stringify(item.arguments ?? {})}`;
+    default:
+      return item?.text || "";
+  }
+}
+function threadSearchMatches(query = state.threadSearch.query, { turns = state.turns, onlyFinal = state.onlyFinalReplies } = {}) {
+  const term = String(query || "").trim().toLowerCase();
+  if (!term) return [];
+  const visibleIds = onlyFinal ? finalReplyItemIds(turns) : null;
+  const matches = [];
+  for (const turn of turns || []) {
+    for (const item of turn.items || []) {
+      if (!item?.id || (visibleIds && !visibleIds.has(item.id))) continue;
+      if (itemSearchText(item).toLowerCase().includes(term)) matches.push(item.id);
+    }
+  }
+  return matches;
+}
+function renderThreadSearchStatus() {
+  const search = state.threadSearch;
+  const term = search.query.trim();
+  const total = search.matches.length;
+  const count = $("thread-search-count");
+  count.textContent = total ? `${search.index + 1}/${total}` : term ? "0/0" : "";
+  count.setAttribute("aria-label", total ? `第 ${search.index + 1} 个匹配，共 ${total} 个` : term ? "没有匹配的消息" : "搜索当前会话");
+  $("thread-search-prev").disabled = total === 0;
+  $("thread-search-next").disabled = total === 0;
+}
+function syncSearchHighlights({ scroll = false } = {}) {
+  const root = $("messages");
+  const search = state.threadSearch;
+  const searching = search.open && Boolean(search.query.trim());
+  const matchIds = searching ? new Set(search.matches) : null;
+  const activeId = searching && search.index >= 0 ? search.matches[search.index] : null;
+  let activeNode = null;
+  root.querySelectorAll("[data-item-id]").forEach((node) => {
+    const id = node.dataset?.itemId || node.getAttribute?.("data-item-id") || "";
+    const isCurrent = activeId !== null && id === activeId;
+    node.classList.toggle("search-match", Boolean(matchIds?.has(id)));
+    node.classList.toggle("search-current", isCurrent);
+    if (isCurrent) activeNode = node;
+  });
+  if (!scroll || !activeNode) return;
+  for (let parent = activeNode.parentNode; parent && parent !== root; parent = parent.parentNode) {
+    if (parent.tagName === "DETAILS" && !parent.open) {
+      parent.open = true;
+      if (parent.dataset?.detail) rememberDisclosure(parent.dataset.detail, true);
+    }
+  }
+  // Instant jumps keep rapid next/prev steps and content-visibility estimates exact.
+  activeNode.scrollIntoView?.({ block: "center", behavior: "auto" });
+  requestAnimationFrame(() => {
+    if (!activeNode.isConnected || state.threadSearch.index < 0) return;
+    const rect = activeNode.getBoundingClientRect();
+    const area = $("scroll-area").getBoundingClientRect();
+    if (Math.abs(rect.top + rect.height / 2 - (area.top + area.height / 2)) > 24)
+      activeNode.scrollIntoView?.({ block: "center", behavior: "auto" });
+  });
+}
+function applyThreadSearch({ resetIndex = false, scroll = false, syncInput = false } = {}) {
+  const search = state.threadSearch;
+  const term = search.query.trim();
+  const previousId = search.index >= 0 ? search.matches[search.index] : null;
+  search.matches = term ? threadSearchMatches(term) : [];
+  if (!search.matches.length) search.index = -1;
+  else if (resetIndex || previousId === null) search.index = 0;
+  else {
+    const kept = search.matches.indexOf(previousId);
+    search.index = kept >= 0 ? kept : Math.min(search.index, search.matches.length - 1);
+  }
+  if (syncInput && $("thread-search-input").value !== search.query) $("thread-search-input").value = search.query;
+  renderThreadSearchStatus();
+  syncSearchHighlights({ scroll });
+}
+function setThreadSearchQuery(query, { scroll = true } = {}) {
+  state.threadSearch.query = String(query ?? "");
+  applyThreadSearch({ resetIndex: true, scroll, syncInput: true });
+}
+function stepThreadSearch(delta = 1) {
+  const search = state.threadSearch;
+  if (!search.open || !search.matches.length) return;
+  search.index = (search.index + delta + search.matches.length) % search.matches.length;
+  renderThreadSearchStatus();
+  syncSearchHighlights({ scroll: true });
+}
+function openThreadSearch() {
+  if (!state.current) return;
+  const search = state.threadSearch;
+  search.open = true;
+  $("thread-search-bar").hidden = false;
+  $("thread-search-toggle").setAttribute("aria-expanded", "true");
+  $("thread-search-toggle").classList.add("active");
+  applyThreadSearch({ resetIndex: search.index < 0, scroll: false, syncInput: true });
+  const input = $("thread-search-input");
+  input.focus();
+  input.select?.();
+}
+function closeThreadSearch(restoreFocus = false) {
+  const wasOpen = state.threadSearch.open;
+  state.threadSearch.open = false;
+  state.threadSearch.query = "";
+  state.threadSearch.matches = [];
+  state.threadSearch.index = -1;
+  $("thread-search-bar").hidden = true;
+  $("thread-search-toggle").setAttribute("aria-expanded", "false");
+  $("thread-search-toggle").classList.remove("active");
+  if ($("thread-search-input").value !== "") $("thread-search-input").value = "";
+  renderThreadSearchStatus();
+  syncSearchHighlights();
+  if (restoreFocus && wasOpen) $("thread-search-toggle").focus();
+}
+function syncReadingControls() {
+  const hasThread = Boolean(state.current) && !$("main").classList.contains("home");
+  $("final-only-toggle").hidden = !hasThread;
+  $("thread-search-toggle").hidden = !hasThread;
+  $("header-final-only").hidden = !hasThread;
+  $("header-thread-search").hidden = !hasThread;
+  $("sidebar-search-kbd").hidden = hasThread;
+  if (!hasThread && state.threadSearch.open) closeThreadSearch(false);
+  if (!hasThread) $("thread-search-bar").hidden = true;
+  syncFinalOnlyButtons();
+  updateJumpLatest();
 }
 
 function markdown(text = "", itemId = "") {
@@ -3401,9 +3661,11 @@ function renderMessages() {
   const focusId = captureFocus(root);
   const items = state.turns.flatMap((turn) => turn.items || []);
   const statuses = questionStatuses(items);
+  const finalIds = state.onlyFinalReplies ? finalReplyItemIds(state.turns) : null;
   const threadId = state.current?.id || null;
   const sameThread = messageRender.threadId === threadId;
   const layout = JSON.stringify([
+    state.onlyFinalReplies,
     !!state.historyCursor,
     state.readOnly,
     state.detached,
@@ -3422,6 +3684,7 @@ function renderMessages() {
   if (sameThread && messageRender.layout === layout && root.childElementCount) {
     let incremental = true;
     for (const item of items) {
+      if (finalIds && !finalIds.has(item.id)) continue;
       const cached = messageRender.items.get(item.id);
       const status = statuses.get(item.id);
       if (cached?.source === item && cached.status === status && !dirtyMessageItems.has(item.id)) continue;
@@ -3445,6 +3708,7 @@ function renderMessages() {
       dirtyMessageItems.clear();
       hydrateAttachmentImages();
       restoreFocus(root, focusId);
+      if (state.threadSearch.open) applyThreadSearch({ scroll: false });
       return;
     }
   }
@@ -3473,10 +3737,13 @@ function renderMessages() {
     const status = displayedTurnStatus(turn);
     const turnActive = status === "inProgress";
     for (const group of groupOperationItems(turnItems)) {
-      const grouped = group.operation && group.items.length > 1
-        ? addBlock(`operations:${group.items[0].id}`, operationGroupHTML(group.items, turnActive && group.items.at(-1) === latestItem))
+      if (finalIds && group.operation) continue;
+      const visibleItems = finalIds ? group.items.filter((item) => finalIds.has(item.id)) : group.items;
+      if (!visibleItems.length) continue;
+      const grouped = group.operation && visibleItems.length > 1
+        ? addBlock(`operations:${visibleItems[0].id}`, operationGroupHTML(visibleItems, turnActive && visibleItems.at(-1) === latestItem))
         : null;
-      for (const item of group.items) {
+      for (const item of visibleItems) {
         const active = turnActive && item === latestItem;
         const questionStatus = statuses.get(item.id);
         const block = grouped || addBlock(`item:${item.id}`, messageItemHTML(item, questionStatus, active));
@@ -3511,6 +3778,7 @@ function renderMessages() {
   dirtyMessageItems.clear();
   hydrateAttachmentImages();
   restoreFocus(root, focusId);
+  if (state.threadSearch.open) applyThreadSearch({ scroll: false });
 }
 $("messages").addEventListener("click", async (event) => {
   const disclosureSummary = event.target.closest("[data-disclosure-summary]");
@@ -4188,6 +4456,7 @@ function pairCodeFromLink() {
 function openPair(code = "") {
   $("pair-code").value = code;
   $("pair-error").textContent = "";
+  $("pair-code").removeAttribute("aria-invalid");
   $("agent-command").textContent =
     `codexrm-agent --server ${location.origin}\n  --cwd <本地项目路径>`;
   $("pair-dialog").showModal();
@@ -4482,6 +4751,7 @@ $("pair-form").onsubmit = async (event) => {
       throw error;
     }
     $("pair-code").value = "";
+    $("pair-code").removeAttribute("aria-invalid");
     const old = state.devices.find(
       (d) => d.agent.agentId === result.agent.agentId,
     );
@@ -4501,6 +4771,8 @@ $("pair-form").onsubmit = async (event) => {
     }
   } catch (error) {
     $("pair-error").textContent = pairingErrorMessage(error);
+    $("pair-code").setAttribute("aria-invalid", "true");
+    $("pair-code").focus();
   } finally {
     $("pair-submit").disabled = false;
     $("pair-submit").innerHTML = "连接设备" + icon("arrow-right");
@@ -4680,6 +4952,34 @@ document.querySelectorAll("dialog").forEach((d) =>
 );
 $("new-chat").onclick = newChat;
 $("add-device").onclick = () => openPair();
+$("pair-code").oninput = () => {
+  $("pair-error").textContent = "";
+  $("pair-code").removeAttribute("aria-invalid");
+};
+$("final-only-toggle").onclick = toggleOnlyFinalReplies;
+$("header-final-only").onclick = () => { closeHeaderActions(); toggleOnlyFinalReplies(); };
+$("thread-search-toggle").onclick = () => {
+  if (state.threadSearch.open) closeThreadSearch(true);
+  else openThreadSearch();
+};
+$("header-thread-search").onclick = () => { closeHeaderActions(); openThreadSearch(); };
+$("thread-search-close").onclick = () => closeThreadSearch(true);
+$("thread-search-prev").onclick = () => stepThreadSearch(-1);
+$("thread-search-next").onclick = () => stepThreadSearch(1);
+$("thread-search-input").oninput = (event) =>
+  setThreadSearchQuery(event?.target?.value ?? $("thread-search-input").value);
+$("thread-search-input").onkeydown = (event) => {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation?.();
+    closeThreadSearch(true);
+  } else if (event.key === "Enter") {
+    event.preventDefault();
+    stepThreadSearch(event.shiftKey ? -1 : 1);
+  }
+};
+$("jump-latest").onclick = jumpToLatest;
+$("scroll-area").addEventListener("scroll", () => updateJumpLatest(), { passive: true });
 $("connection-button").onclick = openDevicePicker;
 function closeHeaderActions() {
   if ($("header-actions-dialog").open) $("header-actions-dialog").close();
@@ -4932,23 +5232,41 @@ $("theme-toggle").onclick = toggleTheme;
 $("header-theme").onclick = () => { closeHeaderActions(); toggleTheme(); };
 applyTheme(readStorage("codexrm.theme", "dark"));
 renderThreadTitle();
+syncReadingControls();
 syncSidebarWidth();
 syncSidebarAccessibility();
 document.addEventListener("keydown", (e) => {
   sidebarKeydown(e);
   if (e.defaultPrevented || document.querySelector("dialog[open]")) return;
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+  const key = e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && key === "f") {
+    e.preventDefault();
+    if (state.current) openThreadSearch();
+    return;
+  }
+  if (e.key === "Escape" && state.threadSearch.open) {
+    e.preventDefault();
+    closeThreadSearch(true);
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && key === "k") {
     e.preventDefault();
     newChat();
+    return;
   }
   if (
     e.key === "/" &&
-    !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName) &&
-    !document.querySelector("dialog[open]")
+    !e.ctrlKey && !e.metaKey && !e.altKey &&
+    !e.isComposing &&
+    !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName || "") &&
+    !document.activeElement?.isContentEditable
   ) {
     e.preventDefault();
-    openSidebar();
-    $("search").focus();
+    if (state.current) openThreadSearch();
+    else {
+      openSidebar();
+      $("search").focus();
+    }
   }
 });
 setInterval(() => {

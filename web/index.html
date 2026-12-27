@@ -13,16 +13,16 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="CodexRM" />
     <title>CodexRM · 远程工作区</title>
-    <link rel="icon" href="/icons/icon.svg?v=20261227-1" type="image/svg+xml" />
-    <link rel="apple-touch-icon" href="/icons/icon-192.png?v=20261227-1" />
-    <link rel="manifest" href="/manifest.webmanifest?v=20261227-1" />
-    <link rel="modulepreload" href="/app.js?v=20261227-1" />
-    <link rel="modulepreload" href="/chat-markdown.js?v=20261227-1" />
-    <script src="/theme.js?v=20261227-1"></script>
-    <link rel="stylesheet" href="/dsh-theme.css?v=20261227-1" />
-    <link rel="stylesheet" href="/styles.css?v=20261227-1" />
-    <script src="/pwa.js?v=20261227-1" defer></script>
-    <script src="/app.js?v=20261227-1" type="module"></script>
+    <link rel="icon" href="/icons/icon.svg?v=20261227-2" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icons/icon-192.png?v=20261227-2" />
+    <link rel="manifest" href="/manifest.webmanifest?v=20261227-2" />
+    <link rel="modulepreload" href="/app.js?v=20261227-2" />
+    <link rel="modulepreload" href="/chat-markdown.js?v=20261227-2" />
+    <script src="/theme.js?v=20261227-2"></script>
+    <link rel="stylesheet" href="/dsh-theme.css?v=20261227-2" />
+    <link rel="stylesheet" href="/styles.css?v=20261227-2" />
+    <script src="/pwa.js?v=20261227-2" defer></script>
+    <script src="/app.js?v=20261227-2" type="module"></script>
   </head>
   <body>
     <div id="app">
@@ -49,7 +49,7 @@
             id="search"
             placeholder="搜索会话"
             aria-label="搜索会话"
-          /><kbd>/</kbd></label
+          /><kbd id="sidebar-search-kbd">/</kbd></label
         >
         <div class="sidebar-section">
           <div class="section-label">
@@ -152,6 +152,12 @@
             <span id="agent-version-badge" class="version-badge" role="status" title="电脑端版本较旧，建议更新" hidden>电脑端版本较旧，建议更新</span>
           </div>
           <div class="header-actions">
+            <button id="final-only-toggle" class="icon-button topbar-pill reading-action" type="button"
+              title="只看最终回复（隐藏工具与思考过程）" aria-label="只看最终回复" aria-pressed="false"
+              aria-controls="messages" data-icon="eye" hidden></button>
+            <button id="thread-search-toggle" class="icon-button topbar-pill reading-action" type="button"
+              title="搜索当前会话（Ctrl+Shift+F 或 /）" aria-label="搜索当前会话" aria-expanded="false"
+              aria-controls="thread-search-bar" data-icon="search" hidden></button>
             <button id="connection-button" class="connection-badge topbar-pill" type="button" title="选择设备"
               aria-haspopup="dialog" aria-controls="device-dialog">
               <i class="status-dot"></i><span id="connection-label">连接设备</span><span data-icon="chevron"></span>
@@ -162,6 +168,14 @@
               aria-haspopup="dialog" aria-controls="header-actions-dialog" aria-expanded="false" data-icon="more-vertical"></button>
           </div>
         </header>
+        <div id="thread-search-bar" class="thread-search-bar topbar-pill" role="search" aria-label="搜索当前会话" hidden>
+          <span class="thread-search-icon" data-icon="search" aria-hidden="true"></span>
+          <input id="thread-search-input" type="search" placeholder="搜索当前会话…" aria-label="搜索当前会话消息" autocomplete="off" spellcheck="false" />
+          <span id="thread-search-count" class="thread-search-count" role="status" aria-live="polite" aria-atomic="true"></span>
+          <button id="thread-search-prev" class="icon-button" type="button" aria-label="上一个匹配" title="上一个匹配（Shift+Enter）" data-icon="chevron-up" disabled></button>
+          <button id="thread-search-next" class="icon-button" type="button" aria-label="下一个匹配" title="下一个匹配（Enter）" data-icon="chevron-down" disabled></button>
+          <button id="thread-search-close" class="icon-button" type="button" aria-label="关闭会话搜索" title="关闭（Esc）" data-icon="close"></button>
+        </div>
         <div class="workspace">
           <div id="scroll-area" class="scroll-area">
             <section id="welcome" class="welcome">
@@ -186,6 +200,9 @@
             ></div>
           </div>
           <div class="composer-zone">
+            <button id="jump-latest" class="jump-latest" type="button" aria-label="回到底部最新" title="回到底部最新" hidden>
+              <span data-icon="arrow-down" aria-hidden="true"></span><span class="jump-latest-dot" aria-hidden="true"></span><span id="jump-latest-label">最新</span>
+            </button>
             <div id="approval-area" class="approval-area"></div>
             <div id="message-queue" class="message-queue" aria-label="排队消息" hidden></div>
             <div id="activity" class="activity" hidden>
@@ -252,6 +269,8 @@
       <button id="header-new-chat" class="header-menu-row" type="button" autofocus><span data-icon="plus"></span>新会话</button>
       <button id="header-device" class="header-menu-row compact-header-action" type="button" aria-haspopup="dialog"
         aria-controls="device-dialog"><span data-icon="monitor"></span>选择设备</button>
+      <button id="header-final-only" class="header-menu-row reading-menu-action" type="button" aria-pressed="false" hidden><span data-icon="eye"></span><span id="header-final-only-label">只看最终回复</span></button>
+      <button id="header-thread-search" class="header-menu-row reading-menu-action" type="button" hidden><span data-icon="search"></span>搜索当前会话</button>
       <button id="thread-actions" class="header-menu-row" type="button" aria-haspopup="dialog"
         aria-controls="thread-dialog" hidden><span data-icon="edit"></span>会话操作</button>
       <button id="header-theme" class="header-menu-row compact-header-action" type="button"><span data-icon="sun"></span>切换明暗主题</button>
@@ -324,9 +343,12 @@
         ><input
           id="pair-code"
           class="pair-code"
-          placeholder="rm2.?"
+          placeholder="rm2.…"
           autocomplete="off"
           autocapitalize="none"
+          spellcheck="false"
+          enterkeyhint="go"
+          aria-describedby="pair-error"
           maxlength="128"
           required
         />
