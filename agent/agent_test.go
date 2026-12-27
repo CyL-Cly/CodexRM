@@ -55,6 +55,8 @@ func TestTurnStartSentWithoutReplyReportsUnknown(t *testing.T) {
 				}
 				if conn.ReadJSON(&req) == nil && req.Method == "turn/start" && reject {
 					_ = conn.WriteJSON(map[string]any{"id": req.ID, "error": &appserver.RPCError{Code: want, Message: "invalid model"}})
+					// Drain until peer closes so Linux loopback does not RST the reply before it is read.
+					_, _, _ = conn.ReadMessage()
 				}
 			}))
 			defer upstream.Close()

@@ -150,7 +150,11 @@ func TestCodexRetryTrackerDedupReminderAndRecovery(t *testing.T) {
 
 func TestFileSharingViolationClassificationAndFriendlyMessage(t *testing.T) {
 	lockedPath := `D:\Program Files\WindowsApps\OpenAI.Codex_26.1215.5372.0_x64__2p2nqsd0c76g0\app\resources\codex.exe`
-	base := &os.PathError{Op: "fork/exec", Path: lockedPath, Err: syscall.Errno(32)}
+	var lockErr error = errors.New("The process cannot access the file because it is being used by another process.")
+	if runtime.GOOS == "windows" {
+		lockErr = syscall.Errno(32)
+	}
+	base := &os.PathError{Op: "fork/exec", Path: lockedPath, Err: lockErr}
 	wrapped := fmt.Errorf("start Codex (install Codex desktop or pass --codex): %w", base)
 	if !isFileSharingViolation(wrapped) {
 		t.Fatalf("expected sharing violation for %v", wrapped)
@@ -225,14 +229,25 @@ func TestCodexWindowsAppsRootsAndVersionParsing(t *testing.T) {
 		t.Fatalf("deduped WindowsApps roots = %v, want %v", roots, wantRoots)
 	}
 
-	pkgDir := `D:\Program Files\WindowsApps\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0`
-	cliPath := filepath.Join(pkgDir, "app", "resources", "codex.exe")
-	if got := findWindowsAppsRoot(cliPath); !strings.EqualFold(got, `D:\Program Files\WindowsApps`) {
-		t.Fatalf("findWindowsAppsRoot = %q", got)
+	localRoot := filepath.Join(base, "Program Files", "WindowsApps")
+	localPkg := filepath.Join(localRoot, "OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0", "app", "resources", "codex.exe")
+	if got := findWindowsAppsRoot(localPkg); !strings.EqualFold(got, localRoot) {
+		t.Fatalf("findWindowsAppsRoot(%q) = %q, want %q", localPkg, got, localRoot)
 	}
-	if got := findWindowsAppsRoot(`C:\tools\codex.exe`); got != "" {
+	if runtime.GOOS == "windows" {
+		pkgDir := `D:\Program Files\WindowsApps\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0`
+		cliPath := filepath.Join(pkgDir, "app", "resources", "codex.exe")
+		if got := findWindowsAppsRoot(cliPath); !strings.EqualFold(got, `D:\Program Files\WindowsApps`) {
+			t.Fatalf("findWindowsAppsRoot = %q", got)
+		}
+		if got := findWindowsAppsRoot(`C:\tools\codex.exe`); got != "" {
+			t.Fatalf("unexpected WindowsApps root %q", got)
+		}
+	}
+	if got := findWindowsAppsRoot(filepath.Join(base, "tools", "codex.exe")); got != "" {
 		t.Fatalf("unexpected WindowsApps root %q", got)
 	}
+	cliPath := localPkg
 	if got := codexPackageVersion(cliPath); !reflect.DeepEqual(got, []int{26, 1218, 6710, 0}) {
 		t.Fatalf("codexPackageVersion = %v", got)
 	}

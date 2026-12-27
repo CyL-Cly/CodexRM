@@ -125,15 +125,19 @@ func TestEncryptedRelayPublishEnforcesPlaintextLimit(t *testing.T) {
 		t.Run(method+"/below", func(t *testing.T) {
 			relay, clientChannel, clientConn := testEncryptedRelay(t)
 			frame := paddedRelayFrame(t, method, securechannel.MaxPlaintext-1024)
-			if err := relay.publish(frame); err != nil {
-				t.Fatalf("publish below the secure limit: %v", err)
-			}
+			pubErr := make(chan error, 1)
+			go func() {
+				pubErr <- relay.publish(frame)
+			}()
 			if err := clientConn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 				t.Fatal(err)
 			}
 			var env protocol.Envelope
 			if err := clientConn.ReadJSON(&env); err != nil {
 				t.Fatal(err)
+			}
+			if err := <-pubErr; err != nil {
+				t.Fatalf("publish below the secure limit: %v", err)
 			}
 			if env.Secure == nil {
 				t.Fatalf("expected a secure frame, got %+v", env)
