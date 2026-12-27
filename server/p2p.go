@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CyL-Cly/CodexRM/p2p"
@@ -22,13 +24,17 @@ import (
 // -> ready -> activating -> active (see p2p.SignalPhaseFromFlags). One pair
 // has a single id (the session handle). An Agent may have up to
 // protocol.P2PMaxSessions concurrent pairs.
+// Candidate counters record how many candidates/local addresses each peer
+// offered; mapping labels are normalized allowlisted hints only.
 type directPair struct {
 	id                                                                  string
 	agent                                                               *peer
-	deadline                                                            time.Time
+	startedAt, deadline                                                 time.Time
 	agentTicket, clientTicket                                           string
-	lan, ipv6, clientInitiated, persistent                              bool
+	lan, ipv6, clientInitiated, persistent, dualNATPunch                bool
 	agentOffer, clientOffer, agentReady, clientReady, requested, active bool
+	agentCands, clientCands, agentLocal, clientLocal                    int
+	agentMapping, clientMapping                                         string
 }
 
 func (p *directPair) independent() bool { return p.persistent && p.active }
@@ -42,6 +48,108 @@ func (p *directPair) phase() p2p.SignalPhase {
 		return p2p.SignalStarting
 	}
 	return p2p.SignalPhaseFromFlags(p.agentOffer, p.clientOffer, p.agentReady, p.clientReady, p.requested, p.active)
+}
+
+// sanitizeP2PReason accepts only non-empty ASCII alphanumeric/underscore tokens
+// (at most 40 bytes). Anything else (spaces, punctuation, newlines, addresses,
+// pins, tokens) is rejected in favor of fallback so peer input cannot forge log
+// lines or leak arbitrary payloads.
+func sanitizeP2PReason(reason, fallback string) string {
+	if reason == "" {
+		return fallback
+	}
+	if len(reason) > 40 {
+		reason = reason[:40]
+	}
+	for i := 0; i < len(reason); i++ {
+		c := reason[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			continue
+		}
+		return fallback
+	}
+	return reason
+}
+
+// p2pStats aggregates process-wide P2P outcomes without touching Server fields.
+type p2pStats struct {
+	mu          sync.Mutex
+	begun       int
+	busy        int
+	ended       int
+	active      int
+	stopped     int
+	expired     int
+	failSummary bool
+	reasons     map[string]int
+}
+
+func newP2PStats() *p2pStats {
+	return &p2pStats{reasons: make(map[string]int)}
+}
+
+var directStats = newP2PStats()
+
+func (st *p2pStats) recordBegin() {
+	st.mu.Lock()
+	st.begun++
+	st.mu.Unlock()
+}
+
+func (st *p2pStats) recordBusy() {
+	st.mu.Lock()
+	st.busy++
+	st.mu.Unlock()
+}
+
+func (st *p2pStats) recordEnd(outcome, reason string) (string, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.reasons == nil {
+		st.reasons = make(map[string]int)
+	}
+	st.ended++
+	switch outcome {
+	case "active":
+		st.active++
+	case "expired":
+		st.expired++
+	default:
+		st.stopped++
+	}
+	st.reasons[reason]++
+	emit := st.ended%50 == 0
+	if outcome != "active" && !st.failSummary {
+		st.failSummary = true
+		emit = true
+	}
+	if !emit {
+		return "", false
+	}
+	return st.summaryLocked(), true
+}
+
+func (st *p2pStats) summaryLocked() string {
+	type kv struct {
+		k string
+		v int
+	}
+	pairs := make([]kv, 0, len(st.reasons))
+	for k, v := range st.reasons {
+		pairs = append(pairs, kv{k, v})
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].v != pairs[j].v {
+			return pairs[i].v > pairs[j].v
+		}
+		return pairs[i].k < pairs[j].k
+	})
+	top := make([]string, 0, 3)
+	for i := 0; i < len(pairs) && i < 3; i++ {
+		top = append(top, fmt.Sprintf("%s:%d", pairs[i].k, pairs[i].v))
+	}
+	return fmt.Sprintf("p2p stats begun=%d ended=%d active=%d stopped=%d expired=%d busy=%d top=%s",
+		st.begun, st.ended, st.active, st.stopped, st.expired, st.busy, strings.Join(top, ","))
 }
 
 func publicVerifierIP(ip netip.Addr) bool {
@@ -143,11 +251,25 @@ func (s *Server) sendDirect(to, client *peer, sig *protocol.P2PSignal) {
 // Caller holds s.mu. Forget signaling state when either RM socket goes away.
 // An established persistent QUIC link has a separate lifetime at its endpoints.
 func (s *Server) detachDirect(client *peer) {
-	if pair := client.direct; pair != nil && pair.independent() {
+	pair := client.direct
+	if pair == nil {
+		return
+	}
+	if pair.independent() {
 		client.direct = nil
 		return
 	}
-	s.stopDirect(client)
+	now := time.Now()
+	switch {
+	case pair.expired(now):
+		s.stopDirectFrom(client, "server", "expired")
+	case !diagnosticPeerAlive(pair.agent, now):
+		s.stopDirectFrom(client, "agent", "agent_disconnect")
+	default:
+		// Replaced client sockets are closed before detachDirect; a live agent
+		// with a departing client means the client side is going away.
+		s.stopDirectFrom(client, "client", "client_disconnect")
+	}
 }
 
 // Caller holds s.mu. Pair state belongs to the specific upgraded sockets.
@@ -155,14 +277,70 @@ func (s *Server) stopDirect(client *peer) {
 	s.stopDirectWithReason(client, "")
 }
 
+// stopDirectWithReason stops a pair for an RM-originated reason, which is also
+// carried on the wire stop signal (empty stays empty on the wire).
 func (s *Server) stopDirectWithReason(client *peer, reason string) {
-	if pair := client.direct; pair != nil {
-		client.direct = nil
-		stop := protocol.P2P(protocol.P2PKindStop, pair.id)
-		stop.Reason = reason
-		s.sendDirect(pair.agent, client, stop)
-		s.sendDirect(client, client, stop)
+	s.endDirect(client, "server", reason, reason)
+}
+
+// stopDirectFrom stops a pair initiated by by (agent, client, or server) with a
+// local diagnostic reason. Peer-supplied text is sanitized for logs only and is
+// never put on the wire stop signal.
+func (s *Server) stopDirectFrom(client *peer, by, reason string) {
+	s.endDirect(client, by, reason, "")
+}
+
+func (s *Server) endDirect(client *peer, by, reason, wireReason string) {
+	pair := client.direct
+	if pair == nil {
+		return
 	}
+	now := time.Now()
+	isExpired := pair.expired(now) || reason == "expired"
+	client.direct = nil
+
+	logBy := by
+	switch logBy {
+	case "agent", "client", "server":
+	default:
+		logBy = "server"
+	}
+	logReason := sanitizeP2PReason(reason, "")
+	outcome := "stopped"
+	switch {
+	case isExpired:
+		outcome = "expired"
+		logBy = "server"
+		logReason = "expired"
+	case pair.active:
+		outcome = "active"
+	}
+	if logReason == "" {
+		switch logBy {
+		case "agent":
+			logReason = "agent_stop"
+		case "client":
+			logReason = "client_stop"
+		default:
+			logReason = "server_stop"
+		}
+	}
+
+	durMs := int64(0)
+	if !pair.startedAt.IsZero() && now.After(pair.startedAt) {
+		durMs = now.Sub(pair.startedAt).Milliseconds()
+	}
+	log.Printf("p2p end id=%s outcome=%s phase=%s by=%s reason=%s dur_ms=%d lan=%t ipv6=%t dualNAT=%t agent_cands=%d client_cands=%d agent_map=%s client_map=%s",
+		pair.id, outcome, pair.phase(), logBy, logReason, durMs, pair.lan, pair.ipv6, pair.dualNATPunch,
+		pair.agentCands, pair.clientCands, sanitizeP2PReason(pair.agentMapping, "none"), sanitizeP2PReason(pair.clientMapping, "none"))
+	if summary, ok := directStats.recordEnd(outcome, logReason); ok {
+		log.Print(summary)
+	}
+
+	stop := protocol.P2P(protocol.P2PKindStop, pair.id)
+	stop.Reason = wireReason
+	s.sendDirect(pair.agent, client, stop)
+	s.sendDirect(client, client, stop)
 }
 
 func directAlive(p *peer, now time.Time) bool {
@@ -243,7 +421,11 @@ func (s *Server) handleDirect(p *peer, env protocol.Envelope) {
 		return
 	}
 	if client.direct != nil && (client.direct.expired(now) || client.direct.agent != agent) {
-		s.detachDirect(client)
+		if client.direct.expired(now) {
+			s.stopDirectFrom(client, "server", "expired")
+		} else {
+			s.detachDirect(client)
+		}
 	}
 	pair := client.direct
 	if sig.Kind == protocol.P2PKindBegin && p == client {
@@ -267,6 +449,8 @@ func (s *Server) handleDirect(p *peer, env protocol.Envelope) {
 			}
 		}
 		if count >= protocol.P2PMaxSessions {
+			log.Printf("p2p busy sessions=%d max=%d lan=%t ipv6=%t", count, protocol.P2PMaxSessions, lan, ipv6)
+			directStats.recordBusy()
 			s.sendDirect(client, client, protocol.P2P(protocol.P2PKindBusy, ""))
 			return
 		}
@@ -274,7 +458,10 @@ func (s *Server) handleDirect(p *peer, env protocol.Envelope) {
 		if _, err := rand.Read(key[:]); err != nil {
 			return
 		}
-		pair = &directPair{id: uuid.NewString(), agent: agent, deadline: now.Add(protocol.P2PAttempt), lan: lan, ipv6: ipv6}
+		pair = &directPair{
+			id: uuid.NewString(), agent: agent, startedAt: now, deadline: now.Add(protocol.P2PAttempt),
+			lan: lan, ipv6: ipv6, agentMapping: "none", clientMapping: "none",
+		}
 		start := protocol.P2P(protocol.P2PKindStart, pair.id)
 		start.Secret, start.STUN = hex.EncodeToString(key[:]), stun
 		start.LAN, start.IPv6, start.MultiPath = lan, ipv6, lan || len(stun) > 0
@@ -283,6 +470,7 @@ func (s *Server) handleDirect(p *peer, env protocol.Envelope) {
 		pair.persistent = client.secure && agent.persistentDirectCapable && sig.Persistent
 		start.Persistent = pair.persistent
 		start.DualNATPunch = len(stun) > 0 && agent.dualNATPunchCapable && sig.DualNATPunch
+		pair.dualNATPunch = start.DualNATPunch
 		start.ForceRelay = sig.ForceRelay
 		start.DisableFullPunch = sig.DisableFullPunch
 		if s.verifier != nil {
@@ -297,9 +485,11 @@ func (s *Server) handleDirect(p *peer, env protocol.Envelope) {
 			start.VerifyMore = s.verifyMore
 		}
 		client.direct = pair
+		directStats.recordBegin()
 		clientStart := *start
 		clientStart.Ticket = pair.clientTicket
-		log.Printf("p2p begin id=%s phase=%s forceRelay=%t disableFullPunch=%t", pair.id, pair.phase(), start.ForceRelay, start.DisableFullPunch)
+		log.Printf("p2p begin id=%s phase=%s lan=%t ipv6=%t persistent=%t clientInit=%t forceRelay=%t disableFullPunch=%t",
+			pair.id, pair.phase(), pair.lan, pair.ipv6, pair.persistent, pair.clientInitiated, start.ForceRelay, start.DisableFullPunch)
 		s.sendDirect(agent, client, start)
 		s.sendDirect(client, client, &clientStart)
 		return
@@ -315,15 +505,30 @@ func (s *Server) handleDirect(p *peer, env protocol.Envelope) {
 	forward := protocol.P2P(sig.Kind, pair.id)
 	switch sig.Kind {
 	case protocol.P2PKindStop:
+		by := "client"
+		if p == agent {
+			by = "agent"
+		}
 		if p == agent && !pair.active && pair.agentOffer && pair.clientOffer && sig.Reason == protocol.P2PReasonDualUnpredictableNAT {
-			s.stopDirectWithReason(client, sig.Reason)
+			// Wire compatibility: only this negotiated NAT reason is echoed on the wire.
+			s.endDirect(client, by, sig.Reason, sig.Reason)
 		} else {
-			s.stopDirect(client)
+			// Wire stop reason stays empty; peer reason is sanitized for local logs only.
+			s.stopDirectFrom(client, by, sig.Reason)
 		}
 		return
 	case protocol.P2PKindOffer:
 		if (p == agent && pair.agentOffer) || (p == client && pair.clientOffer) {
 			return
+		}
+		mapping, _ := protocol.NormalizeMapping(sig.Mapping, sig.Step)
+		if mapping == "" {
+			mapping = "unknown"
+		}
+		if p == agent {
+			pair.agentCands, pair.agentLocal, pair.agentMapping = len(sig.Candidates), len(sig.Local), mapping
+		} else {
+			pair.clientCands, pair.clientLocal, pair.clientMapping = len(sig.Candidates), len(sig.Local), mapping
 		}
 		pin, err := hex.DecodeString(sig.Pin)
 		if err != nil || len(pin) != 32 || len(sig.Candidates) > protocol.P2PMaxCandidates || len(sig.Local) > protocol.P2PMaxCandidates || len(sig.Proofs) > protocol.P2PMaxCandidates || len(sig.PathMappings) > protocol.P2PMaxCandidates {

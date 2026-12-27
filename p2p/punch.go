@@ -257,19 +257,27 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 	}
 	var wg sync.WaitGroup
 	var received, rejected atomic.Uint64
-	var sent uint64 // Only the punch loop writes to the socket.
+	var sent, writeErrs uint64 // Only the punch loop writes to the socket.
+	var writeCause string
 	stop := make(chan struct{})
 	defer func() {
 		close(stop)
 		for _, c := range s.sockets {
-			_ = c.SetReadDeadline(time.Now())
+			if c != nil {
+				_ = c.SetReadDeadline(time.Now())
+			}
 		}
 		wg.Wait()
 		s.stateMu.Lock()
 		s.report.Punch = PunchCounts{Sent: sent, Received: received.Load(), Rejected: rejected.Load()}
+		s.report.WriteErrors = writeErrs
+		s.report.WriteCause = writeCause
+		s.report.Sockets = len(s.sockets)
 		s.stateMu.Unlock()
 		for _, c := range s.sockets {
-			_ = c.SetReadDeadline(time.Time{})
+			if c != nil {
+				_ = c.SetReadDeadline(time.Time{})
+			}
 		}
 	}()
 	events := make(chan probe, 1024)
@@ -285,7 +293,20 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 	for _, a := range local {
 		localIPs[a.Addr()] = true
 	}
+	passive := s.agent && len(targets) == 0 && len(local) == 0
+	s.stateMu.Lock()
+	s.report.Sockets = len(s.sockets)
+	s.report.Targets = len(targets)
+	s.report.Local = len(local)
+	s.report.IPv4 = len(ipv4)
+	s.report.IPv6 = len(ipv6)
+	s.report.Passive = passive
+	s.report.DualNAT = dualNAT
+	s.stateMu.Unlock()
 	listen := func(i int, c *net.UDPConn) {
+		if c == nil {
+			return
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -317,17 +338,39 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 			}
 		}()
 	}
-	if s.preflight && outboundBlocked(ctx) {
-		s.disableFullPunch = true
-	}
+	// Start readers before any blocking preflight so early peer probes are drained and counted.
 	order := s.rankedPaths()
 	pathSockets := len(order)
 	for _, i := range order {
-		listen(i, s.sockets[i])
+		if i >= 0 && i < len(s.sockets) {
+			listen(i, s.sockets[i])
+		}
 	}
+	blockedOutbound := false
+	if s.preflight && !s.disableFullPunch && ctx.Err() == nil {
+		blockedOutbound = outboundBlocked(ctx)
+		if blockedOutbound {
+			s.disableFullPunch = true
+		}
+	}
+	s.stateMu.Lock()
+	s.report.OutboundBlocked = blockedOutbound
+	s.stateMu.Unlock()
 	send := func(socket int, kind byte, dst netip.AddrPort) {
+		if socket < 0 || socket >= len(s.sockets) || s.sockets[socket] == nil {
+			writeErrs++
+			if writeCause == "" {
+				writeCause = "socket unavailable"
+			}
+			return
+		}
 		if _, err := s.sockets[socket].WriteToUDPAddrPort(packet[kind], dst); err == nil {
 			sent++
+		} else {
+			writeErrs++
+			if writeCause == "" {
+				writeCause = causeString(err)
+			}
 		}
 	}
 	pingAll := func(socket int, addrs []netip.AddrPort) {
@@ -339,7 +382,14 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 	defer tick.Stop()
 	publicAfter := time.Now()
 	if len(local) > 0 {
-		publicAfter = publicAfter.Add(lanHeadStart)
+		headStart := lanHeadStart
+		// Never let the LAN head start consume most of a nearly expired attempt budget.
+		if deadline, ok := ctx.Deadline(); ok {
+			if rem := time.Until(deadline); rem > 0 && headStart > rem/2 {
+				headStart = rem / 2
+			}
+		}
+		publicAfter = publicAfter.Add(headStart)
 	}
 	var nextPrimary, nextLocal, nextSelect, nextRepeat, nextReply time.Time
 	var lastSelected probe
@@ -348,7 +398,6 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 	if dualNAT {
 		probeBudget, socketLimit = dualNATProbeTargets, dualNATPunchSockets
 	}
-	passive := s.agent && len(targets) == 0 && len(local) == 0
 	publicRetry := candidateRetry
 	if pathSockets*len(targets) > 1 {
 		publicRetry = 100 * time.Millisecond
@@ -394,7 +443,9 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 			return -1, netip.AddrPort{}, fmt.Errorf("%w (sockets=%d): %w", ErrUDPPunch, len(s.sockets), ctx.Err())
 		case e := <-events:
 			now := time.Now()
-			if now.Before(publicAfter) && !localIPs[e.addr.Addr()] {
+			// LAN head start delays new public pings only; never drop an
+			// authenticated nomination or confirmation from a public path.
+			if now.Before(publicAfter) && !localIPs[e.addr.Addr()] && e.kind != punchSelected && e.kind != punchConfirm {
 				continue
 			}
 			if !s.agent {

@@ -56,6 +56,23 @@ func (c lanPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	}
 }
 
+// Delegate buffer sizing without exposing SyscallConn or ReadMsgUDP/WriteMsgUDP:
+// quic-go sizes buffers via these methods, then falls back to basicConn so all
+// inbound packets still pass through ReadFrom's on-link ACL.
+func (c lanPacketConn) SetReadBuffer(size int) error {
+	if u, ok := c.PacketConn.(interface{ SetReadBuffer(int) error }); ok {
+		return u.SetReadBuffer(size)
+	}
+	return errors.New("packet conn does not support SetReadBuffer")
+}
+
+func (c lanPacketConn) SetWriteBuffer(size int) error {
+	if u, ok := c.PacketConn.(interface{ SetWriteBuffer(int) error }); ok {
+		return u.SetWriteBuffer(size)
+	}
+	return errors.New("packet conn does not support SetWriteBuffer")
+}
+
 func ListenLAN(ctx context.Context) (*LANListener, error) {
 	var prefixes atomic.Pointer[[]netip.Prefix]
 	refresh := func() {

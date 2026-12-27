@@ -58,6 +58,10 @@ type httpStatusError struct{ status int }
 func (e *httpStatusError) Error() string { return fmt.Sprintf("HTTP %d", e.status) }
 
 func connectionAdvice(err error) string {
+	var codexErr *codexStartupError
+	if errors.As(err, &codexErr) {
+		return codexErr.advice
+	}
 	var status *httpStatusError
 	if errors.As(err, &status) {
 		switch {
@@ -428,28 +432,13 @@ func (a *Agent) Run(ctx context.Context) error {
 		defer mock.Close()
 		a.cfg.AppServerURL = "ws://" + mock.Addr
 	}
+	exitRetry := &codexRetryTracker{}
 	for ctx.Err() == nil {
-		var app *appserver.Client
-		var e error
-		if a.cfg.AppServerURL != "" {
-			app, e = appserver.Dial(ctx, a.cfg.AppServerURL, a.cfg.AppServerToken)
-		} else {
-			app, e = appserver.Launch(ctx, a.cfg.CodexPath, a.cfg.Cwd)
-		}
+		app, e := a.startCodexWithRetry(ctx)
 		if e != nil {
-			a.setConnection(Degraded, errors.New("Codex app-server unavailable"), time.Time{})
 			return e
 		}
-		initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		_, e = app.Initialize(initCtx, "codexrm-agent", protocol.Version)
-		cancel()
-		if e != nil {
-			a.closeTextApp()
-			a.closeTextApp()
-			_ = app.Close()
-			a.setConnection(Degraded, errors.New("Codex initialization failed"), time.Time{})
-			return fmt.Errorf("initialize Codex: %w", e)
-		}
+		readyAt := time.Now()
 		log.Printf("Codex ready; workspace: %s; mock=%v", a.cfg.Cwd, a.cfg.Mock)
 		if a.cfg.OnReady != nil {
 			a.cfg.OnReady()
@@ -523,16 +512,113 @@ func (a *Agent) Run(ctx context.Context) error {
 		_ = app.Close()
 		a.clearWxRecordApp(app)
 		if ctx.Err() == nil {
-			log.Printf("Codex exited; restarting in 3s")
-			a.setConnection(Degraded, errors.New("Codex app-server exited"), time.Now().Add(3*time.Second))
+			if time.Since(readyAt) >= codexHealthyRunDuration {
+				exitRetry.reset()
+			}
+			delay, emit, reminder := exitRetry.recordFailure("Codex app-server exited", time.Now())
+			a.setConnection(Degraded, errors.New("Codex app-server exited"), time.Now().Add(delay))
+			if emit {
+				if reminder {
+					log.Printf("Codex still restarting after %d rapid exits; next restart in %s", exitRetry.failures, delay)
+				} else {
+					log.Printf("Codex exited; restarting in %s", delay)
+				}
+			}
 			select {
 			case <-ctx.Done():
-			case <-time.After(3 * time.Second):
+			case <-time.After(delay):
 			}
 		}
 	}
 	return ctx.Err()
 }
+
+// startCodexWithRetry keeps Codex lookup/launch/initialize retries inside Run so
+// callers do not bounce out every few seconds and re-log identical failures.
+func (a *Agent) startCodexWithRetry(ctx context.Context) (*appserver.Client, error) {
+	app, err := runCodexStartLoop(ctx,
+		func(ctx context.Context) (*appserver.Client, error) {
+			var app *appserver.Client
+			var err error
+			if a.cfg.AppServerURL != "" {
+				app, err = appserver.Dial(ctx, a.cfg.AppServerURL, a.cfg.AppServerToken)
+			} else {
+				app, err = launchCodexDesktopCLI(ctx, a.cfg.CodexPath, a.cfg.Cwd)
+			}
+			if err == nil {
+				initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				_, err = app.Initialize(initCtx, "codexrm-agent", protocol.Version)
+				cancel()
+				if err != nil {
+					err = fmt.Errorf("initialize Codex: %w", err)
+				}
+			}
+			if err != nil {
+				if app != nil {
+					a.closeTextApp()
+					_ = app.Close()
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, newCodexStartupError(err)
+			}
+			return app, nil
+		},
+		func(err error, retryAt time.Time) {
+			a.setConnection(Degraded, err, retryAt)
+		},
+		sleepContext,
+		time.Now,
+		log.Printf,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if a.ConnectionSnapshot().State == Degraded {
+		a.setConnection(Connecting, nil, time.Time{})
+	}
+	return app, nil
+}
+
+func runCodexStartLoop(
+	ctx context.Context,
+	attempt func(context.Context) (*appserver.Client, error),
+	onStatus func(err error, nextRetryAt time.Time),
+	sleep func(context.Context, time.Duration) error,
+	now func() time.Time,
+	logf func(string, ...any),
+) (*appserver.Client, error) {
+	retry := &codexRetryTracker{}
+	for ctx.Err() == nil {
+		app, err := attempt(ctx)
+		if err == nil {
+			if line, ok := retry.recovered(); ok {
+				logf("%s", line)
+			}
+			return app, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		delay, emit, reminder := retry.recordFailure(err.Error(), now())
+		if onStatus != nil {
+			onStatus(err, now().Add(delay))
+		}
+		if emit {
+			if reminder {
+				logf("agent connection: %v (still failing after %d attempts; next retry in %s)", err, retry.failures, delay)
+			} else {
+				logf("agent connection: %v", err)
+			}
+		}
+		if serr := sleep(ctx, delay); serr != nil {
+			return nil, serr
+		}
+	}
+	return nil, ctx.Err()
+}
+
 func (a *Agent) write(conn *websocket.Conn, env protocol.Envelope) error {
 	if conn == nil {
 		return errors.New("relay offline")

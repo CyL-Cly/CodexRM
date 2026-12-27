@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -246,5 +247,119 @@ func TestAttemptReportSeparatesTransportStages(t *testing.T) {
 		if got := s.AttemptReport().FailureCode(); got != want {
 			t.Fatalf("stage %s reported %s, want %s", stage, got, want)
 		}
+	}
+}
+
+func TestAttemptReportCountsSurvivePunchTimeoutAndRejection(t *testing.T) {
+	socket, socketAddr := loopbackUDP(t)
+	peer, peerAddr := loopbackUDP(t)
+	s := &Session{id: "timeout-counts", key: []byte("0123456789abcdef0123456789abcdef"), sockets: []*net.UDPConn{socket}}
+	offer := protocol.P2PSignal{ID: s.id, Pin: strings.Repeat("ab", 32), Candidates: []string{peerAddr.String()}}
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		bad := s.packet(2, punchPing)
+		bad[len(bad)-1] ^= 0xff
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(15 * time.Millisecond):
+				_, _ = peer.WriteToUDPAddrPort(bad, socketAddr)
+			}
+		}
+	}()
+	_, err := s.Connect(ctx, offer, nil, nil)
+	if !errors.Is(err, ErrUDPPunch) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Connect = %v, want wrapped ErrUDPPunch and deadline exceeded", err)
+	}
+	report := s.AttemptReport()
+	if report.Punch.Sent == 0 || report.Punch.Received == 0 || report.Punch.Rejected != report.Punch.Received {
+		t.Fatalf("punch counts not populated on timeout: %s", report)
+	}
+	if report.FailureCode() != "punch_no_valid_udp" || report.Stage != ConnPunching || s.State() != ConnFailed {
+		t.Fatalf("unexpected stage/failure code: %s code=%s state=%s", report, report.FailureCode(), s.State())
+	}
+	if report.Cause != "context deadline exceeded" || report.Sockets != 1 || report.Targets != 1 || report.IPv4 != 1 || report.OfferedCands != 1 {
+		t.Fatalf("missing failure context: %s", report)
+	}
+	text := report.String()
+	for _, leak := range []string{peerAddr.Addr().String(), socketAddr.Addr().String(), strconv.Itoa(int(peerAddr.Port())), strconv.Itoa(int(socketAddr.Port()))} {
+		if strings.Contains(text, leak) {
+			t.Fatalf("report leaked address or port %q: %s", leak, text)
+		}
+	}
+}
+
+func TestAttemptReportPassiveCauseDistinguishesCancelAndTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cancelled bool
+		wantCause string
+	}{
+		{"peer cancelled", true, "context canceled"},
+		{"deadline exceeded", false, "context deadline exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			socket, _ := loopbackUDP(t)
+			s := &Session{id: "passive", key: make([]byte, 32), agent: true, clientInitiated: true, sockets: []*net.UDPConn{socket}}
+			offer := protocol.P2PSignal{ID: s.id, Pin: strings.Repeat("ab", 32)}
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if tc.cancelled {
+				ctx, cancel = context.WithCancel(t.Context())
+				time.AfterFunc(40*time.Millisecond, cancel)
+			} else {
+				ctx, cancel = context.WithTimeout(t.Context(), 40*time.Millisecond)
+			}
+			defer cancel()
+			if _, err := s.Connect(ctx, offer, nil, nil); err == nil {
+				t.Fatal("expected punch failure")
+			}
+			report := s.AttemptReport()
+			if report.Cause != tc.wantCause || !report.Passive || report.Targets != 0 || report.Punch.Sent != 0 {
+				t.Fatalf("report = %s, want cause %q passive pin-only", report, tc.wantCause)
+			}
+		})
+	}
+}
+
+func TestAttemptReportRecordsWriteFailures(t *testing.T) {
+	closedConn, _ := loopbackUDP(t)
+	_ = closedConn.Close()
+	_, peerAddr := loopbackUDP(t)
+	s := &Session{id: "closed-write", key: make([]byte, 32), sockets: []*net.UDPConn{closedConn}}
+	offer := protocol.P2PSignal{ID: s.id, Pin: strings.Repeat("ab", 32), Candidates: []string{peerAddr.String()}}
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	if _, err := s.Connect(ctx, offer, nil, nil); err == nil {
+		t.Fatal("expected punch failure on closed socket")
+	}
+	report := s.AttemptReport()
+	if report.Punch.Sent != 0 || report.WriteErrors == 0 || report.WriteCause == "" {
+		t.Fatalf("write errors not reported: %s", report)
+	}
+	if report.Cause != "context deadline exceeded" || s.State() != ConnFailed {
+		t.Fatalf("unexpected cause/state: %s state=%s", report, s.State())
+	}
+	if strings.Contains(report.String(), peerAddr.String()) {
+		t.Fatalf("report exposed target address: %s", report)
+	}
+}
+
+func TestAttemptReportRecordsOfferedVsUsableTargets(t *testing.T) {
+	socket, _ := loopbackUDP(t)
+	s := &Session{id: "filtered", key: make([]byte, 32), agent: true, sockets: []*net.UDPConn{socket},
+		lan: []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}}
+	offer := protocol.P2PSignal{ID: s.id, Pin: strings.Repeat("ab", 32),
+		Candidates: []string{"[2001:db8::1]:12345"}, Local: []string{"10.99.0.5:12345"}}
+	if _, err := s.Connect(t.Context(), offer, nil, nil); !errors.Is(err, ErrNoPeerCandidate) {
+		t.Fatalf("Connect = %v, want ErrNoPeerCandidate", err)
+	}
+	report := s.AttemptReport()
+	if report.OfferedCands != 1 || report.OfferedLocal != 1 || report.Targets != 0 || report.Local != 0 || report.Cause != "no_peer_candidate" {
+		t.Fatalf("unexpected report: %s", report)
 	}
 }

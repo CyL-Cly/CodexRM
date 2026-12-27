@@ -235,3 +235,71 @@ func TestObservedPoolReordersWithinExistingProbeBudget(t *testing.T) {
 		seen[a] = true
 	}
 }
+
+func TestLANHeadStartDoesNotDropPublicSelection(t *testing.T) {
+	mobile, mobileAddr := loopbackUDP(t)
+	peer, peerAddr := loopbackUDP(t)
+	s := &Session{id: "head start", key: bytes.Repeat([]byte{3}, 32), sockets: []*net.UDPConn{mobile}}
+	// A LAN candidate on a different IP enables the LAN head start; the peer's
+	// source IP (127.0.0.1) is not in localIPs.
+	local := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.2:9")}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(15 * time.Millisecond):
+				_, _ = peer.WriteToUDPAddrPort(s.packet(2, punchSelected), mobileAddr)
+			}
+		}
+	}()
+	start := time.Now()
+	i, addr, err := s.punchPaths(ctx, []netip.AddrPort{peerAddr}, local, nil, time.Hour, false)
+	elapsed := time.Since(start)
+	if err != nil || i != 0 || addr != peerAddr {
+		t.Fatalf("punch = socket %d, addr %v, err %v; want peer %v", i, addr, err, peerAddr)
+	}
+	if elapsed >= lanHeadStart {
+		t.Fatalf("punchSelected waited out LAN head start: %v", elapsed)
+	}
+	if got := s.AttemptReport().Punch.Received; got == 0 {
+		t.Fatal("received count not recorded on success")
+	}
+}
+
+func TestLANHeadStartCappedByContextBudget(t *testing.T) {
+	mobile, _ := loopbackUDP(t)
+	peer, peerAddr := loopbackUDP(t)
+	s := &Session{id: "short budget", key: bytes.Repeat([]byte{4}, 32), sockets: []*net.UDPConn{mobile}}
+	// LAN targets are unreachable; public target must still be probed within a short budget.
+	local := []netip.AddrPort{netip.MustParseAddrPort("127.0.0.2:9")}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := s.punchPaths(ctx, []netip.AddrPort{peerAddr}, local, nil, time.Hour, false)
+		done <- err
+	}()
+	_ = peer.SetReadDeadline(time.Now().Add(190 * time.Millisecond))
+	got := 0
+	var buf [64]byte
+	for {
+		n, from, err := peer.ReadFromUDPAddrPort(buf[:])
+		if err != nil {
+			break
+		}
+		if from == mobile.LocalAddr().(*net.UDPAddr).AddrPort() && n == 38 && bytes.Equal(buf[:n], s.packet(1, punchPing)) {
+			got++
+		}
+	}
+	if err := <-done; err == nil {
+		t.Fatal("expected short context to end passive-unconfirmed punch")
+	}
+	if got == 0 {
+		t.Fatal("LAN head start starved public targets for the whole short attempt budget")
+	}
+}

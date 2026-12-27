@@ -1,13 +1,19 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -301,5 +307,270 @@ func TestRelayConnectionReportsCurrentVersion(t *testing.T) {
 	}
 	if reported.Load() != release.VersionName {
 		t.Fatalf("reported version %v, want %s", reported.Load(), release.VersionName)
+	}
+}
+
+func TestRunCodexStartLoopBackoffDedupRecoveryAndReset(t *testing.T) {
+	sentinel := &appserver.Client{}
+	missingErr := newCodexStartupError(errors.New("Codex CLI not found in Codex desktop installation or PATH; install Codex desktop or pass --codex"))
+
+	runScenario := t.Run
+	runScenario("backoff schedule, dedup reminders and recovery log", func(t *testing.T) {
+		nowVal := time.Unix(1_700_000_000, 0)
+		var sleeps []time.Duration
+		var logs []string
+		var statusErrs int
+		var lastRetryAt time.Time
+
+		app, err := runCodexStartLoop(t.Context(),
+			func(context.Context) (*appserver.Client, error) {
+				if len(sleeps) >= 8 {
+					return sentinel, nil
+				}
+				return nil, missingErr
+			},
+			func(err error, retryAt time.Time) {
+				if err == nil {
+					t.Error("onStatus received nil error during failure")
+				}
+				statusErrs++
+				lastRetryAt = retryAt
+			},
+			func(ctx context.Context, d time.Duration) error {
+				sleeps = append(sleeps, d)
+				nowVal = nowVal.Add(d)
+				return ctx.Err()
+			},
+			func() time.Time { return nowVal },
+			func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+		)
+		if err != nil || app != sentinel {
+			t.Fatalf("runCodexStartLoop returned %v, %v", app, err)
+		}
+		wantSleeps := []time.Duration{3 * time.Second, 3 * time.Second, 6 * time.Second, 12 * time.Second, 20 * time.Second,
+			30 * time.Second, 30 * time.Second, 30 * time.Second}
+		if !reflectDeepEqualDurations(sleeps, wantSleeps) {
+			t.Fatalf("sleeps = %v, want %v", sleeps, wantSleeps)
+		}
+		if statusErrs != 8 || lastRetryAt.IsZero() {
+			t.Fatalf("status updates = %d (lastRetryAt=%v), want 8 non-zero retry times", statusErrs, lastRetryAt)
+		}
+		if len(logs) != 4 {
+			t.Fatalf("expected 4 log lines (initial + 2 reminders + recovery), got %d: %q", len(logs), logs)
+		}
+		if !strings.Contains(logs[0], "Codex CLI not found") {
+			t.Fatalf("first log should show original failure immediately: %q", logs[0])
+		}
+		if !strings.Contains(logs[1], "still failing") || !strings.Contains(logs[2], "still failing") {
+			t.Fatalf("expected sparse reminders, got %q", logs[1:3])
+		}
+		if !strings.Contains(logs[3], "Codex CLI recovered after 8 retries") {
+			t.Fatalf("missing recovery line: %q", logs)
+		}
+	})
+
+	runScenario("backoff resets after clean start", func(t *testing.T) {
+		nowVal := time.Unix(1_700_000_000, 0)
+		var sleeps []time.Duration
+		var logs []string
+		failuresLeft := 2
+		attempt := func(context.Context) (*appserver.Client, error) {
+			if failuresLeft > 0 {
+				failuresLeft--
+				return nil, missingErr
+			}
+			return sentinel, nil
+		}
+		sleep := func(ctx context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return ctx.Err()
+		}
+		logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+		if _, err := runCodexStartLoop(t.Context(), attempt, nil, sleep, func() time.Time { return nowVal }, logf); err != nil {
+			t.Fatal(err)
+		}
+		if !reflectDeepEqualDurations(sleeps, []time.Duration{3 * time.Second, 3 * time.Second}) ||
+			!strings.Contains(logs[len(logs)-1], "Codex CLI recovered after 2 retries") {
+			t.Fatalf("first cycle sleeps=%v logs=%q", sleeps, logs)
+		}
+
+		// A fresh retry cycle (after Codex ran and exited) starts at 3s again.
+		sleeps = nil
+		logs = nil
+		failuresLeft = 1
+		if _, err := runCodexStartLoop(t.Context(), attempt, nil, sleep, func() time.Time { return nowVal }, logf); err != nil {
+			t.Fatal(err)
+		}
+		if !reflectDeepEqualDurations(sleeps, []time.Duration{3 * time.Second}) ||
+			!strings.Contains(logs[len(logs)-1], "Codex CLI recovered after 1 retry") {
+			t.Fatalf("second cycle did not reset to 3s: sleeps=%v logs=%q", sleeps, logs)
+		}
+	})
+
+	runScenario("clean start without prior failures logs no recovery", func(t *testing.T) {
+		var logs []string
+		app, err := runCodexStartLoop(t.Context(),
+			func(context.Context) (*appserver.Client, error) { return sentinel, nil },
+			nil,
+			func(context.Context, time.Duration) error { t.Fatal("unexpected sleep"); return nil },
+			time.Now,
+			func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+		)
+		if err != nil || app != sentinel || len(logs) != 0 {
+			t.Fatalf("clean start: app=%v err=%v logs=%v", app, err, logs)
+		}
+	})
+
+	runScenario("context cancellation during backoff stops retrying promptly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		attempts := 0
+		_, err := runCodexStartLoop(ctx,
+			func(context.Context) (*appserver.Client, error) {
+				attempts++
+				return nil, missingErr
+			},
+			nil,
+			func(context.Context, time.Duration) error {
+				cancel()
+				return context.Canceled
+			},
+			time.Now,
+			func(string, ...any) {},
+		)
+		if !errors.Is(err, context.Canceled) || attempts != 1 {
+			t.Fatalf("cancelled loop err=%v attempts=%d, want context.Canceled after 1 attempt", err, attempts)
+		}
+	})
+}
+
+func reflectDeepEqualDurations(a, b []time.Duration) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestAgentCodexStartupConnectionStatusFormatting(t *testing.T) {
+	a := &Agent{}
+	lockErr := fmt.Errorf("start Codex (install Codex desktop or pass --codex): %w",
+		&os.PathError{Op: "fork/exec", Path: `D:\Program Files\WindowsApps\OpenAI.Codex_26.1215.5372.0_x64__2p2nqsd0c76g0\app\resources\codex.exe`,
+			Err: errors.New("The process cannot access the file because it is being used by another process.")})
+	err := newCodexStartupError(lockErr)
+	nextRetry := time.Now().Add(6 * time.Second)
+	a.setConnection(Degraded, err, nextRetry)
+
+	snap := a.ConnectionSnapshot()
+	if snap.State != Degraded || snap.NextRetryAt == nil || !snap.NextRetryAt.Equal(nextRetry.UTC()) {
+		t.Fatalf("snapshot state/retryAt = %+v", snap)
+	}
+	if !strings.Contains(snap.Error, "更新") || !strings.Contains(snap.Error, "自动重试") ||
+		snap.Error == "无法连接远程服务器；请检查服务器地址、网络和服务状态，稍后重试" {
+		t.Fatalf("snapshot error = %q, want Codex update guidance", snap.Error)
+	}
+}
+
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestAgentRunRetriesCodexStartupWithoutSpammingLogs(t *testing.T) {
+	for _, mode := range []string{"missing explicit Codex CLI", "unreachable app-server URL"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := Config{
+				ServerURL:    "http://127.0.0.1:1",
+				DataDir:      t.TempDir(),
+				Cwd:          t.TempDir(),
+				NoAutoPair:   true,
+				CodexPath:    filepath.Join(t.TempDir(), "codex-does-not-exist.exe"),
+				AppServerURL: "",
+			}
+			if strings.HasPrefix(mode, "unreachable") {
+				ln, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				addr := ln.Addr().String()
+				_ = ln.Close()
+				cfg.CodexPath = ""
+				cfg.AppServerURL = "ws://" + addr
+			}
+			a, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.creds = creds{Token: "token", ExpiresAt: 0}
+
+			buf := &lockedLogBuffer{}
+			origOut := log.Writer()
+			origFlags := log.Flags()
+			log.SetOutput(buf)
+			defer func() {
+				log.SetOutput(origOut)
+				log.SetFlags(origFlags)
+			}()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- a.Run(ctx) }()
+
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if snap := a.ConnectionSnapshot(); snap.State == Degraded && snap.NextRetryAt != nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			snap := a.ConnectionSnapshot()
+			if snap.State != Degraded || snap.NextRetryAt == nil || snap.Error == "" {
+				cancel()
+				<-done
+				t.Fatalf("Run did not publish Degraded status with retry time: %+v", snap)
+			}
+			if strings.Contains(snap.Error, "无法连接远程服务器") {
+				t.Errorf("Codex startup error showed server network advice: %q", snap.Error)
+			}
+
+			time.Sleep(200 * time.Millisecond)
+			select {
+			case runErr := <-done:
+				t.Fatalf("Run returned early instead of retrying Codex startup: %v", runErr)
+			default:
+			}
+
+			cancel()
+			select {
+			case runErr := <-done:
+				if !errors.Is(runErr, context.Canceled) {
+					t.Fatalf("Run error after cancel = %v, want context.Canceled", runErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Run did not stop promptly after context cancel during backoff")
+			}
+
+			logs := buf.String()
+			if count := strings.Count(logs, "agent connection:"); count != 1 {
+				t.Fatalf("expected exactly 1 deduplicated agent connection log, got %d:\n%s", count, logs)
+			}
+		})
 	}
 }

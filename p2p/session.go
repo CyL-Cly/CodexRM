@@ -79,7 +79,17 @@ func (s *Session) AttemptReport() AttemptReport {
 
 func (s *Session) fail(err error) error {
 	s.stateMu.Lock()
-	s.report.Stage = s.state
+	switch s.state {
+	case ConnFailed, ConnClosed, ConnRelay:
+		if s.report.Stage == "" {
+			s.report.Stage = s.state
+		}
+	default:
+		s.report.Stage = s.state
+	}
+	if err != nil {
+		s.report.Cause = causeString(err)
+	}
 	s.state = ConnFailed
 	s.stateMu.Unlock()
 	return err
@@ -454,6 +464,24 @@ func (s *Session) Connect(ctx context.Context, offer protocol.P2PSignal, ready <
 	}
 	// Only the Agent can wait for a probe without a verified peer candidate.
 	passive := s.agent && s.clientInitiated && len(offer.Candidates) == 0 && len(offer.Local) == 0
+	ipv4Count, ipv6Count := 0, 0
+	for _, a := range targets {
+		if a.Addr().Is4() {
+			ipv4Count++
+		} else {
+			ipv6Count++
+		}
+	}
+	s.stateMu.Lock()
+	s.report.OfferedCands = len(offer.Candidates)
+	s.report.OfferedLocal = len(offer.Local)
+	s.report.Targets = len(targets)
+	s.report.Local = len(local)
+	s.report.IPv4 = ipv4Count
+	s.report.IPv6 = ipv6Count
+	s.report.Sockets = len(s.sockets)
+	s.report.Passive = passive
+	s.stateMu.Unlock()
 	if len(targets) == 0 && len(local) == 0 && !passive {
 		return nil, s.fail(ErrNoPeerCandidate)
 	}
@@ -469,6 +497,9 @@ func (s *Session) Connect(ctx context.Context, offer protocol.P2PSignal, ready <
 		dualUnpredictable = dualUnpredictable && a.Addr().Is4() && hint.Mapping == protocol.P2PMappingVaries
 	}
 	publicDualPunch := dualUnpredictable && s.dualNATPunch && len(targets) > 0
+	s.stateMu.Lock()
+	s.report.DualNAT = publicDualPunch
+	s.stateMu.Unlock()
 	punchCtx := ctx
 	if dualUnpredictable && !passive {
 		limit := dualNATPunchTimeout
