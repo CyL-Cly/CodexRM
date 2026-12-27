@@ -27,7 +27,7 @@ func (a *Agent) callThread(ctx context.Context, app *appserver.Client, owner, me
 	if method == "thread/turns/list" {
 		page, err := threadHistoryPage(ctx, app, params)
 		if err != nil {
-			return nil, err
+			return nil, asThreadConflictError(err)
 		}
 		return mustJSON(page), nil
 	}
@@ -63,7 +63,8 @@ func (a *Agent) callThread(ctx context.Context, app *appserver.Client, owner, me
 		}
 	}
 	if method == switchProviderMethod {
-		return a.switchThreadProvider(ctx, app, id, q, params)
+		raw, err := a.switchThreadProvider(ctx, app, id, q, params)
+		return raw, asThreadConflictError(err)
 	}
 	if q != nil && (method == "turn/start" || method == "turn/steer") {
 		a.queueMu.Lock()
@@ -87,7 +88,7 @@ func (a *Agent) callThread(ctx context.Context, app *appserver.Client, owner, me
 			params["model"] = route.Model
 		}
 		if err := a.resumeDetachedThread(ctx, app, id, q); err != nil {
-			return nil, requestNotSent(err)
+			return nil, requestNotSent(asThreadConflictError(err))
 		}
 	}
 	_, explicitProvider := params["codexrmProvider"]
@@ -108,7 +109,7 @@ func (a *Agent) callThread(ctx context.Context, app *appserver.Client, owner, me
 			a.queueMu.Unlock()
 			return a.openWithoutProvider(ctx, app, id, params["excludeTurns"] == true)
 		}
-		return nil, requestNotSent(err)
+		return nil, requestNotSent(asThreadConflictError(err))
 	}
 	if method == "turn/start" && id != "" {
 		a.mu.Lock()
@@ -120,7 +121,9 @@ func (a *Agent) callThread(ctx context.Context, app *appserver.Client, owner, me
 	if loadHistory {
 		params["excludeTurns"] = true
 	}
-	raw, err := app.Call(ctx, method, params)
+	raw, err := callWithThreadConflictRetry(ctx, method, func(ctx context.Context) (json.RawMessage, error) {
+		return app.Call(ctx, method, params)
+	})
 	var historyErr error
 	if err == nil && loadHistory {
 		var hydrated json.RawMessage
@@ -225,7 +228,7 @@ func (a *Agent) openWithoutProvider(ctx context.Context, app *appserver.Client, 
 		raw, err = a.threadSnapshot(ctx, app, params)
 	}
 	if err != nil {
-		return nil, err
+		return nil, asThreadConflictError(err)
 	}
 	var result map[string]json.RawMessage
 	var thread map[string]json.RawMessage
@@ -285,9 +288,13 @@ func (a *Agent) resumeDetachedThread(ctx context.Context, app *appserver.Client,
 	params["threadId"], params["excludeTurns"] = id, true
 	prepareUserInput("thread/resume", params)
 	if err := a.prepareProvider(ctx, app, "thread/resume", params); err != nil {
-		return err
+		return asThreadConflictError(err)
 	}
-	if _, err := app.Call(ctx, "thread/resume", params); err != nil {
+	// Resuming a detached thread is a prerequisite before turn/start is sent.
+	// Retrying only this idempotent attach can never double-submit the turn.
+	if _, err := callWithThreadConflictRetry(ctx, "thread/resume", func(ctx context.Context) (json.RawMessage, error) {
+		return app.Call(ctx, "thread/resume", params)
+	}); err != nil {
 		return err
 	}
 	a.queueMu.Lock()

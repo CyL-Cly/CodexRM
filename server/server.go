@@ -55,6 +55,7 @@ type peer struct {
 	dispatchMu            sync.Mutex
 	revoked               bool
 	expires               time.Time
+	connectedAt           time.Time
 	ip                    string
 	directIP              netip.Addr
 	directCapable         bool
@@ -71,7 +72,10 @@ type peer struct {
 	persistentDirectCapable bool
 }
 
-const maxPeerQueueBytes = 2 * protocol.MaxEnvelopeSize
+const (
+	maxPeerQueueBytes   = 2 * protocol.MaxEnvelopeSize
+	directSweepInterval = 5 * time.Second
+)
 
 func (p *peer) close() {
 	p.once.Do(func() {
@@ -150,6 +154,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	go s.maintainClients()
+	go s.maintainDirectPairs()
 	return s, nil
 }
 func sameOrigin(r *http.Request) bool {
@@ -172,6 +177,10 @@ func staticResponseHeaders(w http.ResponseWriter, r *http.Request) {
 	case path == "/sw.js":
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Service-Worker-Allowed", "/")
+	case path == "/favicon.ico", path == "/robots.txt":
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+	case path == "/release-history.json":
+		w.Header().Set("Cache-Control", "no-cache")
 	case path == "/", path == "/index.html", path == "/manifest.webmanifest":
 		w.Header().Set("Cache-Control", "no-cache")
 	case strings.HasPrefix(path, "/icons/"):
@@ -206,13 +215,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /"+release.ServerManifestName, s.serverUpdateManifest)
 	mux.HandleFunc("GET /updates/{file}", s.updatePackage)
 	mux.HandleFunc("/updates/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
-	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+	health := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, release.ServerHealth{
 			OK: true, Service: "codexrm", ProtocolVersion: protocol.Version,
 			VersionCode: release.ServerVersionCode, VersionName: release.ServerVersionName,
 		})
-	})
+	}
+	mux.HandleFunc("GET /api/v1/health", health)
+	mux.HandleFunc("GET /healthz", health)
 	mux.HandleFunc("POST /api/v1/agent/enroll", enroll)
 	mux.HandleFunc("POST /api/v1/agent/pair", pair)
 	mux.HandleFunc("GET /api/v1/agent/pair/status", s.pairStatus)
@@ -252,6 +263,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func fail(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
 }
+func failWithCode(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg, "code": code})
+}
 func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
 	defer r.Body.Close()
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -265,16 +279,43 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
 	return nil
 }
 func bearer(r *http.Request) string {
+	token, _ := bearerWithSource(r)
+	return token
+}
+
+// bearerWithSource returns the credential and its fixed transport label.
+// The token value must never be logged.
+func bearerWithSource(r *http.Request) (string, string) {
 	parts := strings.Fields(r.Header.Get("Authorization"))
 	if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-		return parts[1]
+		return parts[1], "header"
 	}
 	for _, value := range websocket.Subprotocols(r) {
 		if strings.HasPrefix(value, "codexrm.token.") {
-			return strings.TrimPrefix(value, "codexrm.token.")
+			return strings.TrimPrefix(value, "codexrm.token."), "subprotocol"
 		}
 	}
-	return r.URL.Query().Get("token")
+	if token := r.URL.Query().Get("token"); token != "" {
+		return token, "query"
+	}
+	return "", "none"
+}
+
+func elapsedMS(start time.Time) int64 {
+	if start.IsZero() {
+		return 0
+	}
+	ms := time.Since(start).Milliseconds()
+	if ms < 0 {
+		return 0
+	}
+	return ms
+}
+
+// logAuthFail takes only fixed role/endpoint/code labels and bearerWithSource labels.
+func logAuthFail(role, endpoint, code, authVia string, status int, start time.Time) {
+	log.Printf("auth_fail role=%s endpoint=%s status=%d code=%s auth_via=%s dur_ms=%d",
+		role, endpoint, status, code, authVia, elapsedMS(start))
 }
 func secureEqual(a, b string) bool {
 	return a != "" && b != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
@@ -379,6 +420,7 @@ func (s *Server) pairStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"claimed": claimed})
 }
 func (s *Server) claim(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	if s.cfg.RequireSecureClients {
 		fail(w, http.StatusUpgradeRequired, "secure pairing requires an updated client")
 		return
@@ -398,10 +440,11 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request) {
 		req.DeviceType = "browser"
 	}
 	c, a, err := s.store.ClaimPairing(req.Code, req.ClientName, req.DeviceType, clientIP(r))
-	s.writeClaimResult(w, c, a, err)
+	s.writeClaimResult(w, r, c, a, err, start)
 }
 
 func (s *Server) claimSecureRoute(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
 	var req protocol.SecurePairClaimRequest
 	if readJSON(w, r, &req) != nil || !securechannel.ValidRoute(req.Route) {
@@ -419,37 +462,53 @@ func (s *Server) claimSecureRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c, a, err := s.store.ClaimSecureRoute(req.Route, req.ClientName, req.DeviceType, clientIP(r))
-	s.writeClaimResult(w, c, a, err)
+	s.writeClaimResult(w, r, c, a, err, start)
 }
 
-func (s *Server) writeClaimResult(w http.ResponseWriter, c *store.ClientRecord, a *store.AgentRecord, err error) {
+func (s *Server) writeClaimResult(w http.ResponseWriter, r *http.Request, c *store.ClientRecord, a *store.AgentRecord, err error, start time.Time) {
 	if err != nil {
-		status := 400
+		status, code, msg := 400, "claim_failed", "pairing failed"
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			status = 404
+			status, code, msg = 404, "pairing_not_found", "pairing code not found or invalid; check the code or generate a new one on your computer"
 		case errors.Is(err, store.ErrExpired):
-			status = 410
+			status, code, msg = 410, "pairing_expired", "pairing code expired; generate a new code on your computer"
 		case errors.Is(err, store.ErrAlreadyClaimed):
-			status = 409
+			status, code, msg = 409, "pairing_claimed", "pairing code already claimed; generate a new code on your computer"
 		case errors.Is(err, store.ErrCapacity):
-			status = http.StatusTooManyRequests
+			status, code, msg = http.StatusTooManyRequests, "capacity_exceeded", "server client capacity reached; try again later"
+		default:
+			if err != nil {
+				msg = err.Error()
+			}
 		}
-		fail(w, status, err.Error())
+		endpoint := "/api/v1/client/claim"
+		if r != nil && r.URL.Path == "/api/v2/client/route" {
+			endpoint = "/api/v2/client/route"
+		}
+		authVia := "none"
+		if r != nil {
+			_, authVia = bearerWithSource(r)
+		}
+		log.Printf("claim_fail role=client endpoint=%s status=%d code=%s auth_via=%s dur_ms=%d",
+			endpoint, status, code, authVia, elapsedMS(start))
+		failWithCode(w, status, code, msg)
 		return
 	}
 	s.notifyClientsChanged(a.AgentID)
 	writeJSON(w, 200, protocol.PairClaimResponse{ClientID: c.ClientID, Token: c.Token, EnvironmentID: c.EnvironmentID, Agent: a.AgentInfo, ExpiresAt: 0})
 }
 func (s *Server) list(w http.ResponseWriter, r *http.Request) {
-	token := bearer(r)
+	start := time.Now()
+	token, authVia := bearerWithSource(r)
 	if secureEqual(token, s.cfg.AdminToken) {
 		writeJSON(w, 200, map[string]any{"data": s.store.ListAgents()})
 		return
 	}
 	c, err := s.store.AuthenticateClient(token)
 	if err != nil {
-		fail(w, 401, "unauthorized")
+		logAuthFail("client", "/api/v1/agents", "unauthorized", authVia, http.StatusUnauthorized, start)
+		failWithCode(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
 	a, err := s.store.GetAgent(c.AgentID)
@@ -526,9 +585,12 @@ func (s *Server) removeClient(clientID, agentID string, remove func() error) err
 }
 
 func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
-	c, err := s.store.AuthenticateClient(bearer(r))
+	start := time.Now()
+	token, authVia := bearerWithSource(r)
+	c, err := s.store.AuthenticateClient(token)
 	if err != nil {
-		fail(w, 401, "unauthorized")
+		logAuthFail("client", "/api/v1/client/revoke", "unauthorized", authVia, http.StatusUnauthorized, start)
+		failWithCode(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
 	err = s.removeClient(c.ClientID, c.AgentID, func() error {
@@ -641,10 +703,12 @@ func (s *Server) deleteClient(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) agentWS(w http.ResponseWriter, r *http.Request) {
-	token := bearer(r)
+	start := time.Now()
+	token, authVia := bearerWithSource(r)
 	a, err := s.store.AuthenticateAgent(token)
 	if err != nil {
-		fail(w, 401, "unauthorized")
+		logAuthFail("agent", "/api/v1/agent/ws", "unauthorized", authVia, http.StatusUnauthorized, start)
+		failWithCode(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
 	if err := s.store.SetAgentAppVersion(a.AgentID, r.Header.Get(protocol.AppVersionHeader)); err != nil {
@@ -654,14 +718,17 @@ func (s *Server) agentWS(w http.ResponseWriter, r *http.Request) {
 	s.upgrade(w, r, protocol.RoleAgent, a.AgentID, "", a.ExpiresAt, token, "", false)
 }
 func (s *Server) clientWS(w http.ResponseWriter, r *http.Request) {
-	token := bearer(r)
+	start := time.Now()
+	token, authVia := bearerWithSource(r)
 	c, err := s.store.AuthenticateClient(token)
 	if err != nil {
-		fail(w, 401, "unauthorized")
+		logAuthFail("client", "/api/v1/client/ws", "unauthorized", authVia, http.StatusUnauthorized, start)
+		failWithCode(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
 	if s.cfg.RequireSecureClients && !c.Secure {
-		fail(w, http.StatusUnauthorized, "re-pair with a secure code")
+		logAuthFail("client", "/api/v1/client/ws", "secure_repair_required", authVia, http.StatusUnauthorized, start)
+		failWithCode(w, http.StatusUnauthorized, "secure_repair_required", "re-pair with a secure code")
 		return
 	}
 	if s.beforeClientUpgrade != nil {
@@ -675,7 +742,7 @@ func (s *Server) upgrade(w http.ResponseWriter, r *http.Request, role protocol.R
 	if err != nil {
 		return
 	}
-	p := &peer{id: uuid.NewString(), role: role, agentID: agentID, clientID: clientID, deviceType: deviceType, secure: secure, token: token, conn: conn, send: make(chan []byte, 256), closed: make(chan struct{}), expires: expires}
+	p := &peer{id: uuid.NewString(), role: role, agentID: agentID, clientID: clientID, deviceType: deviceType, secure: secure, token: token, conn: conn, send: make(chan []byte, 256), closed: make(chan struct{}), expires: expires, connectedAt: time.Now()}
 	p.ip = clientIP(r)
 	p.directIP = s.directIP(r)
 	s.mu.Lock()
@@ -806,7 +873,23 @@ func (s *Server) writePump(p *peer) {
 		}
 	}
 }
+func wsCloseCode(err error) int {
+	if err == nil {
+		return websocket.CloseNormalClosure
+	}
+	var closeErr *websocket.CloseError
+	if errors.As(err, &closeErr) {
+		return closeErr.Code
+	}
+	return websocket.CloseAbnormalClosure
+}
+
 func (s *Server) readPump(p *peer) {
+	closeCode := websocket.CloseNormalClosure
+	start := p.connectedAt
+	if start.IsZero() {
+		start = time.Now()
+	}
 	defer func() {
 		s.mu.Lock()
 		changed := false
@@ -834,6 +917,11 @@ func (s *Server) readPump(p *peer) {
 		if changed {
 			s.broadcastStatus(p.agentID)
 		}
+		endpoint := "/api/v1/client/ws"
+		if p.role == protocol.RoleAgent {
+			endpoint = "/api/v1/agent/ws"
+		}
+		log.Printf("ws_close role=%s endpoint=%s close_code=%d dur_ms=%d", p.role, endpoint, closeCode, elapsedMS(start))
 	}()
 	p.conn.SetReadLimit(protocol.MaxEnvelopeSize)
 	_ = p.conn.SetReadDeadline(time.Now().Add(65 * time.Second))
@@ -848,17 +936,21 @@ func (s *Server) readPump(p *peer) {
 		// time decoding a large payload does not extend the sender's write.
 		_, frame, err := p.conn.ReadMessage()
 		if err != nil {
+			closeCode = wsCloseCode(err)
 			return
 		}
 		var env protocol.Envelope
 		if err := json.Unmarshal(frame, &env); err != nil {
+			closeCode = websocket.CloseInvalidFramePayloadData
 			return
 		}
 		if err := s.recordClientHeartbeat(p); err != nil {
 			log.Printf("record client heartbeat: %v", err)
+			closeCode = websocket.ClosePolicyViolation
 			return
 		}
 		if !p.expires.IsZero() && time.Now().After(p.expires) {
+			closeCode = websocket.ClosePolicyViolation
 			return
 		}
 		_ = p.conn.SetReadDeadline(time.Now().Add(65 * time.Second))
@@ -994,6 +1086,23 @@ func (s *Server) broadcastStatus(agentID string) {
 	s.mu.RUnlock()
 	for _, p := range list {
 		s.sendStatus(p, protocol.TypeAgentStatus)
+	}
+}
+
+// maintainDirectPairs sweeps stalled direct negotiations on a short interval;
+// maintainClients itself lives in client_activity.go outside the R6 file scope.
+func (s *Server) maintainDirectPairs() {
+	ticker := time.NewTicker(directSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.maintenanceDone:
+			return
+		case now := <-ticker.C:
+			s.mu.Lock()
+			s.sweepExpiredDirect(now)
+			s.mu.Unlock()
+		}
 	}
 }
 

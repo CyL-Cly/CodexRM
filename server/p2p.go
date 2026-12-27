@@ -272,6 +272,32 @@ func (s *Server) detachDirect(client *peer) {
 	}
 }
 
+// Caller holds s.mu. End expired non-independent pairs even when no peer signal
+// or disconnect arrives. Independent persistent links have their own lifetime.
+func (s *Server) sweepExpiredDirect(now time.Time) {
+	seen := make(map[*peer]struct{}, len(s.clients))
+	sweep := func(client *peer) {
+		if client == nil {
+			return
+		}
+		if _, ok := seen[client]; ok {
+			return
+		}
+		seen[client] = struct{}{}
+		if client.direct != nil && client.direct.expired(now) {
+			s.stopDirectFrom(client, "server", "expired")
+		}
+	}
+	for _, client := range s.clients {
+		sweep(client)
+	}
+	for _, clients := range s.byAgent {
+		for _, client := range clients {
+			sweep(client)
+		}
+	}
+}
+
 // Caller holds s.mu. Pair state belongs to the specific upgraded sockets.
 func (s *Server) stopDirect(client *peer) {
 	s.stopDirectWithReason(client, "")
@@ -436,6 +462,20 @@ func (s *Server) handleDirect(p *peer, env protocol.Envelope) {
 			return
 		}
 		if pair != nil || now.Sub(client.lastDirect) < protocol.P2PAttempt {
+			phase := pair.phase()
+			if pair != nil {
+				remaining := pair.deadline.Sub(now).Milliseconds()
+				if remaining < 0 {
+					remaining = 0
+				}
+				log.Printf("p2p begin_ignored reason=pair_active phase=%s remaining_ms=%d id=%s", phase, remaining, pair.id)
+			} else {
+				remaining := (protocol.P2PAttempt - now.Sub(client.lastDirect)).Milliseconds()
+				if remaining < 0 {
+					remaining = 0
+				}
+				log.Printf("p2p begin_ignored reason=cooldown phase=%s remaining_ms=%d", phase, remaining)
+			}
 			return
 		}
 		client.lastDirect = now

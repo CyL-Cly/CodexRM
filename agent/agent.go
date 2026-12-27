@@ -924,7 +924,10 @@ func (a *Agent) session(appCtx context.Context, app *appserver.Client) error {
 				})
 			} else if env.Type == protocol.TypeP2P && env.P2P != nil {
 				key := secured.directKey(env.ClientID)
-				if key != nil || env.P2P.Kind == protocol.P2PKindRouting || env.P2P.Kind == protocol.P2PKindLeave {
+				// Stop is teardown only: after an RM reconnect (before Noise re-handshake)
+				// it must still reach in-flight sessions. RM stamps ClientID and pair ID;
+				// directSignalWithKey additionally requires both to match a non-LAN session.
+				if key != nil || env.P2P.Kind == protocol.P2PKindRouting || env.P2P.Kind == protocol.P2PKindLeave || env.P2P.Kind == protocol.P2PKindStop {
 					a.directSignalWithKey(ctx, appCtx, app, conn, slots, env, key)
 				}
 			}

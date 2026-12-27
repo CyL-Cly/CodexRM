@@ -457,6 +457,14 @@ func (s *Store) startPairing(agentID string, manual bool, prefix string) (*Pairi
 	return &cp, nil
 }
 
+// ClaimPairing atomically consumes an unexpired, unclaimed pairing code (manual
+// code aliases are accepted case-insensitively without dashes) and creates a
+// permanent client credential (ExpiresAt zero). Known contracts to be aware of:
+//   - The target agent's own token expiry (AgentRecord.ExpiresAt) and Online flag
+//     are intentionally not checked here; a still-valid pairing can be claimed
+//     while its agent is offline and re-polls PairingStatus on reconnect.
+//   - Claimed pairing rows stay in s.pairings until the next startPairing sweep
+//     deletes expired rows; they can never be claimed again (ErrAlreadyClaimed).
 func (s *Store) ClaimPairing(code, clientName, deviceType string, ip ...string) (*ClientRecord, *AgentRecord, error) {
 	return s.claimPairing(code, clientName, deviceType, false, ip...)
 }
@@ -587,7 +595,18 @@ func (s *Store) findPairingLocked(code string) (*PairingRecord, bool) {
 	return nil, false
 }
 
+// RevokeClient deletes the client credential matching token, or returns
+// ErrUnauthorized. Store-level caveats:
+//   - Only s.clients is changed; live WebSocket peers are closed by the relay
+//     (Server.removeClient), so calling RevokeClient directly does not by itself
+//     disconnect an already-connected peer.
+//   - On persistence failure the client row is kept intact and an error is
+//     returned; Server.removeClient has already marked/closed the peer, so the
+//     client may reconnect with the still-valid token unless the caller retries.
 func (s *Store) RevokeClient(token string) error {
+	if token == "" {
+		return ErrUnauthorized
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, c := range s.clients {
@@ -604,6 +623,10 @@ func (s *Store) RevokeClient(token string) error {
 	return ErrUnauthorized
 }
 
+// ListClients returns copies of all client rows for agentID with Token cleared.
+// It does not filter inactive/expired rows (PruneInactiveClients removes those
+// separately). Ordering is CreatedAt ascending with ClientID as a deterministic
+// tie-break so equal-timestamp clients do not shuffle with map iteration order.
 func (s *Store) ListClients(agentID string) []ClientRecord {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -615,7 +638,12 @@ func (s *Store) ListClients(agentID string) []ClientRecord {
 			out = append(out, cp)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ClientID < out[j].ClientID
+	})
 	return out
 }
 

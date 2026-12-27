@@ -51,6 +51,9 @@ type Host struct {
 	connectionState        agent.ConnectionState
 	lastConnectedAt        *time.Time
 	nextRetryAt            *time.Time
+	retryNow               func() time.Time
+	retrySleep             func(context.Context, time.Duration) error
+	retryLogf              func(string, ...any)
 	changed                chan struct{}
 	ctx                    context.Context
 	cancel                 context.CancelFunc
@@ -421,6 +424,155 @@ func (h *Host) checkForUpdateMode(applyImmediately bool) (bool, error) {
 	return true, nil
 }
 
+const (
+	connectionRetryMaxDelay    = 30 * time.Second
+	connectionRetryLogEvery    = 5
+	connectionRetryLogInterval = 60 * time.Second
+)
+
+// Keep the first retries fast for brief relay outages, then back off to avoid
+// hammering DNS or enrollment endpoints while a relay is down.
+var connectionRetrySchedule = [...]time.Duration{
+	3 * time.Second,
+	3 * time.Second,
+	6 * time.Second,
+	12 * time.Second,
+	20 * time.Second,
+}
+
+func connectionRetryDelay(failures int) time.Duration {
+	if failures <= 0 {
+		return connectionRetrySchedule[0]
+	}
+	if failures <= len(connectionRetrySchedule) {
+		return connectionRetrySchedule[failures-1]
+	}
+	return connectionRetryMaxDelay
+}
+
+type connectionRetryTracker struct {
+	failures        int
+	lastKey         string
+	lastLogAt       time.Time
+	sinceLog        int
+	totalSuppressed int
+}
+
+func (t *connectionRetryTracker) reset() {
+	*t = connectionRetryTracker{}
+}
+
+// recordFailure advances the backoff and reports whether this failure should be
+// logged now (first occurrence, changed error, or periodic reminder) or skipped.
+func (t *connectionRetryTracker) recordFailure(key string, now time.Time) (delay time.Duration, emit, reminder bool) {
+	t.failures++
+	delay = connectionRetryDelay(t.failures)
+	if t.lastLogAt.IsZero() || t.lastKey != key {
+		t.lastKey = key
+		t.lastLogAt = now
+		t.sinceLog = 0
+		return delay, true, false
+	}
+	t.sinceLog++
+	t.totalSuppressed++
+	if t.sinceLog >= connectionRetryLogEvery || now.Sub(t.lastLogAt) >= connectionRetryLogInterval {
+		t.sinceLog = 0
+		t.lastLogAt = now
+		return delay, true, true
+	}
+	return delay, false, false
+}
+
+func (t *connectionRetryTracker) recovered() (string, bool) {
+	failures, suppressed := t.failures, t.totalSuppressed
+	t.reset()
+	if failures == 0 {
+		return "", false
+	}
+	unit := "attempts"
+	if failures == 1 {
+		unit = "attempt"
+	}
+	msg := fmt.Sprintf("recovered after %d failed %s", failures, unit)
+	if suppressed > 0 {
+		msg += fmt.Sprintf(" (%d duplicate errors suppressed)", suppressed)
+	}
+	return msg, true
+}
+
+var errRetryLoopStop = errors.New("connection retry loop stopped")
+
+// connectionRetryLoop must be driven from a single goroutine. healthy is invoked
+// synchronously from Config.OnReady on that same goroutine.
+type connectionRetryLoop struct {
+	label   string
+	onRetry func(err error, nextRetryAt time.Time)
+	tracker connectionRetryTracker
+	now     func() time.Time
+	sleep   func(context.Context, time.Duration) error
+	logf    func(string, ...any)
+}
+
+func (l *connectionRetryLoop) logfFn() func(string, ...any) {
+	if l.logf != nil {
+		return l.logf
+	}
+	return log.Printf
+}
+
+func (l *connectionRetryLoop) healthy() {
+	if line, ok := l.tracker.recovered(); ok {
+		l.logfFn()("%s: %s", l.label, line)
+	}
+}
+
+func (l *connectionRetryLoop) run(ctx context.Context, attempt func(context.Context) error) {
+	now := l.now
+	if now == nil {
+		now = time.Now
+	}
+	sleep := l.sleep
+	if sleep == nil {
+		sleep = sleepRetryContext
+	}
+	logf := l.logfFn()
+	for ctx.Err() == nil {
+		err := attempt(ctx)
+		if ctx.Err() != nil || errors.Is(err, errRetryLoopStop) {
+			return
+		}
+		if err == nil {
+			err = errors.New("connection closed unexpectedly")
+		}
+		current := now()
+		delay, emit, reminder := l.tracker.recordFailure(err.Error(), current)
+		if l.onRetry != nil {
+			l.onRetry(err, current.Add(delay).UTC())
+		}
+		if emit {
+			if reminder {
+				logf("%s: %v (still failing after %d attempts; next retry in %s)", l.label, err, l.tracker.failures, delay)
+			} else {
+				logf("%s: %v", l.label, err)
+			}
+		}
+		if sleep(ctx, delay) != nil {
+			return
+		}
+	}
+}
+
+func sleepRetryContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (h *Host) runConnection(ctx context.Context, cfg clientconfig.Connection, version uint64) {
 	if cfg.Server == "" {
 		return
@@ -432,49 +584,72 @@ func (h *Host) runConnection(ctx context.Context, cfg clientconfig.Connection, v
 	}
 	base.NoAutoPair = true
 	base = withLocalSettings(base, cfg)
-	a, err := agent.NewForServer(base)
-	if err != nil {
-		h.setError(version, err)
-		return
+
+	var a *agent.Agent
+	loop := &connectionRetryLoop{
+		label: "agent connection",
+		now:   h.retryNow,
+		sleep: h.retrySleep,
+		logf:  h.retryLogf,
+		onRetry: func(err error, retryAt time.Time) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if h.version != version {
+				return
+			}
+			if a != nil && h.active == a {
+				if snapshot := a.ConnectionSnapshot(); snapshot.LastConnectedAt != nil {
+					last := snapshot.LastConnectedAt.UTC()
+					h.lastConnectedAt = &last
+				}
+			}
+			// No Run loop is active while waiting for the next attempt; detach
+			// h.active so Status() reports this Retrying state and NextRetryAt
+			// instead of the exited agent's snapshot.
+			h.active, h.activeCtx, h.activeVersion = nil, nil, 0
+			h.lastError = "连接初始化或运行失败；请检查服务器、授权、网络及 Codex 配置后重试"
+			h.connectionState = agent.Retrying
+			retryAt = retryAt.UTC()
+			h.nextRetryAt = &retryAt
+		},
 	}
-	h.mu.Lock()
-	if h.version != version || ctx.Err() != nil {
-		h.mu.Unlock()
-		return
-	}
-	h.active, h.activeCtx, h.activeVersion, h.lastError = a, ctx, version, ""
-	h.connectionState, h.nextRetryAt = agent.Connecting, nil
-	h.mu.Unlock()
-	for ctx.Err() == nil {
-		err = a.Run(ctx)
-		if ctx.Err() != nil {
-			break
-		}
-		h.setError(version, err)
+	prevReady := base.OnReady
+	base.OnReady = func() {
+		loop.healthy()
 		h.mu.Lock()
 		if h.version == version {
-			h.connectionState = agent.Retrying
-			retryAt := time.Now().Add(3 * time.Second).UTC()
-			h.nextRetryAt = &retryAt
+			h.nextRetryAt = nil
 		}
 		h.mu.Unlock()
-		select {
-		case <-ctx.Done():
-		case <-time.After(3 * time.Second):
+		if prevReady != nil {
+			prevReady()
 		}
 	}
-}
-
-func (h *Host) setError(version uint64, err error) {
-	if err == nil {
-		return
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.version == version {
-		h.lastError = "连接初始化或运行失败；请检查服务器、授权、网络及 Codex 配置后重试"
-	}
-	log.Printf("agent connection: %v", err)
+	defer func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if a != nil && h.active == a && h.version == version {
+			h.active, h.activeCtx, h.activeVersion = nil, nil, 0
+		}
+	}()
+	loop.run(ctx, func(runCtx context.Context) error {
+		if a == nil {
+			created, err := agent.NewForServer(base)
+			if err != nil {
+				return err
+			}
+			a = created
+		}
+		h.mu.Lock()
+		if runCtx.Err() != nil || h.version != version {
+			h.mu.Unlock()
+			return errRetryLoopStop
+		}
+		h.active, h.activeCtx, h.activeVersion, h.lastError = a, runCtx, version, ""
+		h.connectionState, h.nextRetryAt = agent.Connecting, nil
+		h.mu.Unlock()
+		return a.Run(runCtx)
+	})
 }
 
 func (h *Host) current(ctx context.Context) (*agent.Agent, context.Context, func(), error) {

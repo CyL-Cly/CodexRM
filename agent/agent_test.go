@@ -574,3 +574,187 @@ func TestAgentRunRetriesCodexStartupWithoutSpammingLogs(t *testing.T) {
 		})
 	}
 }
+
+func TestSecureRelayStopWithoutDirectKey(t *testing.T) {
+	const (
+		clientA   = "cli_aaaa0000-0000-0000-0000-00000000000a"
+		clientB   = "cli_bbbb0000-0000-0000-0000-00000000000b"
+		clientC   = "cli_cccc0000-0000-0000-0000-00000000000c"
+		clientLAN = "cli_dddd0000-0000-0000-0000-00000000000d"
+		clientNew = "cli_eeee0000-0000-0000-0000-00000000000e"
+		sessA     = "11111111-1111-4111-8111-111111111111"
+		sessB     = "22222222-2222-4222-8222-222222222222"
+		sessC     = "33333333-3333-4333-8333-333333333333"
+		sessLAN   = "44444444-4444-4444-8444-444444444444"
+		sessNew   = "55555555-5555-4555-8555-555555555555"
+	)
+
+	serverConns := make(chan *websocket.Conn, 1)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/agent/ws" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		serverConns <- conn
+	}))
+	defer srv.Close()
+
+	a := &Agent{
+		cfg:          Config{ServerURL: srv.URL, SecureRelay: true, DataDir: t.TempDir()},
+		creds:        creds{Token: "token", AgentID: "agent"},
+		eventClients: map[string]bool{clientB: true},
+	}
+
+	newSession := func(client, id string) *directSession {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		return &directSession{
+			id: id, client: client, ctx: ctx, cancel: cancel, created: time.Now(),
+			offer: make(chan protocol.P2PSignal, 1), ready: make(chan struct{}, 1), activate: make(chan struct{}, 1),
+		}
+	}
+	pendingA := newSession(clientA, sessA)
+	otherB := newSession(clientB, sessB)
+	activeC := newSession(clientC, sessC)
+	lanD := newSession(clientLAN, sessLAN)
+	lanD.lanAuth = &lanAuthorization{}
+
+	// Fresh post-reconnect state: no Noise peers and no persisted keys, so directKey is nil.
+	a.pendingDirect = map[string]*directSession{clientA: pendingA}
+	a.direct = map[string]*directSession{clientB: otherB, clientC: activeC, clientLAN: lanD}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- a.session(ctx, nil) }()
+
+	var wsServer *websocket.Conn
+	select {
+	case wsServer = <-serverConns:
+	case <-time.After(3 * time.Second):
+		t.Fatal("agent did not connect to relay websocket")
+	}
+	defer func() {
+		cancel()
+		_ = wsServer.Close()
+		select {
+		case <-errCh:
+		case <-time.After(3 * time.Second):
+			t.Error("agent session did not exit after relay close")
+		}
+	}()
+
+	// Drain agent->RM frames so we can assert no P2P offer/start traffic is generated.
+	unexpectedSignals := make(chan *protocol.P2PSignal, 16)
+	go func() {
+		for {
+			var env protocol.Envelope
+			if err := wsServer.ReadJSON(&env); err != nil {
+				return
+			}
+			if env.Type == protocol.TypeP2P && env.P2P != nil && env.P2P.Kind != protocol.P2PKindHello {
+				unexpectedSignals <- env.P2P
+			}
+		}
+	}()
+
+	sendSig := func(clientID string, sig *protocol.P2PSignal) {
+		t.Helper()
+		if err := wsServer.WriteJSON(protocol.Envelope{Type: protocol.TypeP2P, ClientID: clientID, P2P: sig}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Negative probes sent before the positive stop for sessA. Because session()
+	// processes WS frames sequentially on one goroutine, cancellation of sessA
+	// proves every probe above has already been handled.
+	sendSig(clientA, protocol.P2P(protocol.P2PKindStop, "99999999-9999-4999-8999-999999999999")) // wrong session ID
+	sendSig(clientB, protocol.P2P(protocol.P2PKindStop, sessA))                                  // another client's ID
+	sendSig("", protocol.P2P(protocol.P2PKindStop, sessA))                                       // empty ClientID
+	badVersion := protocol.P2P(protocol.P2PKindStop, sessA)
+	badVersion.Version = protocol.P2PVersion + 1
+	sendSig(clientA, badVersion)
+
+	// start/offer/ready/activate/lease must stay gated on directKey != nil.
+	start := protocol.P2P(protocol.P2PKindStart, sessNew)
+	start.Persistent = false
+	sendSig(clientNew, start)
+	sendSig(clientA, protocol.P2P(protocol.P2PKindOffer, sessA))
+	sendSig(clientA, protocol.P2P(protocol.P2PKindReady, sessA))
+	sendSig(clientA, protocol.P2P(protocol.P2PKindActivate, sessA))
+	sendSig(clientA, protocol.P2P(protocol.P2PKindLease, sessA))
+
+	// Leave without directKey is already allowed and must only touch eventClients.
+	sendSig(clientB, protocol.P2P(protocol.P2PKindLeave, ""))
+
+	// Positive stop for matching in-flight session with directKey == nil.
+	sendSig(clientA, protocol.P2P(protocol.P2PKindStop, sessA))
+	select {
+	case <-pendingA.ctx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("P2PKindStop with nil directKey did not cancel matching in-flight session")
+	}
+
+	a.eventMu.Lock()
+	_, pendingStillThere := a.pendingDirect[clientA]
+	_, newSessionCreated := a.direct[clientNew]
+	_, otherBDirect := a.direct[clientB]
+	eventClientB := a.eventClients[clientB]
+	otherBErr := otherB.ctx.Err()
+	offerLen, readyLen, activateLen := len(pendingA.offer), len(pendingA.ready), len(pendingA.activate)
+	a.eventMu.Unlock()
+
+	if pendingStillThere {
+		t.Fatal("canceled pending session was not removed from pendingDirect")
+	}
+	if newSessionCreated {
+		t.Fatal("P2PKindStart without directKey created a session")
+	}
+	if !otherBDirect || otherBErr != nil {
+		t.Fatal("mismatched ClientID stop canceled another client's session")
+	}
+	if eventClientB {
+		t.Fatal("P2PKindLeave without directKey did not remove client from eventClients")
+	}
+	if offerLen != 0 || readyLen != 0 || activateLen != 0 {
+		t.Fatalf("unauthenticated offer/ready/activate reached session channels: %d/%d/%d", offerLen, readyLen, activateLen)
+	}
+
+	// A non-LAN session in a.direct is also canceled, while LAN and mismatched stay alive.
+	sendSig(clientLAN, protocol.P2P(protocol.P2PKindStop, sessLAN)) // lanAuth sessions must ignore relay stop
+	sendSig(clientA, protocol.P2P(protocol.P2PKindStop, sessB))     // wrong ID for sessB
+	sendSig(clientC, protocol.P2P(protocol.P2PKindStop, sessC))
+	select {
+	case <-activeC.ctx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("P2PKindStop with nil directKey did not cancel matching active non-persistent session")
+	}
+
+	a.eventMu.Lock()
+	_, activeCStillThere := a.direct[clientC]
+	_, lanDStillThere := a.direct[clientLAN]
+	otherBErr = otherB.ctx.Err()
+	lanErr := lanD.ctx.Err()
+	a.eventMu.Unlock()
+
+	if activeCStillThere {
+		t.Fatal("canceled direct session was not removed from direct map")
+	}
+	if !lanDStillThere || lanErr != nil {
+		t.Fatal("relay stop canceled a LAN-authenticated direct session")
+	}
+	if otherBErr != nil {
+		t.Fatal("stop with wrong session ID canceled clientB session")
+	}
+
+	select {
+	case sig := <-unexpectedSignals:
+		t.Fatalf("unexpected agent P2P signal emitted during SecureRelay stop gating: %+v", sig)
+	case <-time.After(100 * time.Millisecond):
+	}
+}

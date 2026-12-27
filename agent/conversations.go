@@ -31,7 +31,9 @@ func listConversations(ctx context.Context, app *appserver.Client, archived bool
 	if cursor != "" {
 		params["cursor"] = cursor
 	}
-	raw, err := app.Call(ctx, "thread/list", params)
+	raw, err := callWithThreadConflictRetry(ctx, "thread/list", func(ctx context.Context) (json.RawMessage, error) {
+		return app.Call(ctx, "thread/list", params)
+	})
 	if err != nil {
 		return nil, "", err
 	}
@@ -361,13 +363,14 @@ func (a *Agent) conversationRPC(ctx context.Context, app *appserver.Client, meth
 	case "codexrm/thread/search":
 		query, _ := params["query"].(string)
 		cursor, _ := params["cursor"].(string)
-		return searchConversations(ctx, app, query, cursor)
+		result, err := searchConversations(ctx, app, query, cursor)
+		return result, asThreadConflictError(err)
 	case "codexrm/thread/related":
 		if id == "" || len(id) > 256 {
 			return nil, &appserver.RPCError{Code: -32602, Message: "会话 ID 无效"}
 		}
 		data, err := a.conversationInventory(ctx, app, nil, id)
-		return map[string]any{"data": data}, err
+		return map[string]any{"data": data}, asThreadConflictError(err)
 	case "codexrm/thread/pins", "codexrm/thread/pin":
 		var pinned *bool
 		if method == "codexrm/thread/pin" {

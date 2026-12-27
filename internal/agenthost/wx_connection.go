@@ -3,7 +3,6 @@ package agenthost
 import (
 	"context"
 	"errors"
-	"log"
 	"time"
 
 	"github.com/CyL-Cly/CodexRM/agent"
@@ -34,29 +33,53 @@ func (h *Host) runWXConnection(ctx context.Context, version uint64, relay, key s
 	cfg.CheckForUpdate = nil
 	cfg.NoAutoPair = true
 	cfg.SecureRelay = false // Compatibility with the separate same-host robot relay.
-	a, err := agent.NewForServer(cfg)
-	if err != nil {
-		log.Printf("WeChat relay: %v", err)
-		return
+
+	var a *agent.Agent
+	loop := &connectionRetryLoop{
+		label: "WeChat relay",
+		now:   h.retryNow,
+		sleep: h.retrySleep,
+		logf:  h.retryLogf,
+		onRetry: func(error, time.Time) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			// WX retries never touch main-connection status fields.
+			if a != nil && h.wxActive == a && h.wxActiveVersion == version {
+				h.wxActive, h.wxActiveCtx, h.wxActiveVersion = nil, nil, 0
+			}
+		},
 	}
-	h.mu.Lock()
-	if h.version != version || ctx.Err() != nil {
+	prevReady := cfg.OnReady
+	cfg.OnReady = func() {
+		loop.healthy()
+		if prevReady != nil {
+			prevReady()
+		}
+	}
+	defer func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if a != nil && h.wxActive == a {
+			h.wxActive, h.wxActiveCtx, h.wxActiveVersion = nil, nil, 0
+		}
+	}()
+	loop.run(ctx, func(runCtx context.Context) error {
+		if a == nil {
+			created, err := agent.NewForServer(cfg)
+			if err != nil {
+				return err
+			}
+			a = created
+		}
+		h.mu.Lock()
+		if runCtx.Err() != nil || h.version != version {
+			h.mu.Unlock()
+			return errRetryLoopStop
+		}
+		h.wxActive, h.wxActiveCtx, h.wxActiveVersion = a, runCtx, version
 		h.mu.Unlock()
-		return
-	}
-	h.wxActive, h.wxActiveCtx, h.wxActiveVersion = a, ctx, version
-	h.mu.Unlock()
-	for ctx.Err() == nil {
-		err := a.Run(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		log.Printf("WeChat relay: %v", err)
-		select {
-		case <-ctx.Done():
-		case <-time.After(3 * time.Second):
-		}
-	}
+		return a.Run(runCtx)
+	})
 }
 
 func (h *Host) currentWX(ctx context.Context) (*agent.Agent, context.Context, func(), error) {
