@@ -60,6 +60,13 @@ internal class UserMessageReconciler {
 
     private fun contentKey(content: JSONArray): List<List<String>> = (0 until content.length()).map { index ->
         val value = content.optJSONObject(index)
+        // Antigravity re-encodes image markers, so JSON escaping and field order can change.
+        if (value?.string("type") == "text") {
+            val file = MessageImages.attachment(value.string("text"))
+            if (file != null && MessageImages.isImage(file) && file.string("id").isNotBlank()) {
+                return@map listOf("imageAttachment", file.string("id"), file.string("path"))
+            }
+        }
         listOf("type", "text", "path", "url", "image_url", "imageUrl").map { value?.string(it).orEmpty() }
     }
 }

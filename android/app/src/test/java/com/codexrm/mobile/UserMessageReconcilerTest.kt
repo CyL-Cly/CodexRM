@@ -116,6 +116,35 @@ class UserMessageReconcilerTest {
         assertEquals("first", messages.accept("turn", "first-real", image("/tmp/first.png")))
     }
 
+    private fun photo(id: String, caption: String = "", android: Boolean = false): JSONArray {
+        val path = "D:\\uploads\\$id\\file-photo.jpg"
+        val file = JSONObject().put("id", id).put("name", "photo.jpg").put("path", path)
+            .put("size", 123).put("mimeType", "image/jpeg")
+        val parts = AttachmentStore.input(caption, listOf(file))
+        // Android escapes slashes. The Antigravity adapter rebuilds the marker with Go's JSON encoder.
+        if (android) {
+            val marker = parts.getJSONObject(parts.length() - 2)
+            marker.put("text", marker.getString("text").replace("image/jpeg", "image\\/jpeg"))
+        }
+        return parts
+    }
+
+    @Test fun captionedImageEchoReplacesLocalRowAfterStartResponse() {
+        messages.begin("local", photo("one", "看看这张图", android = true))
+        messages.acknowledge("local", "turn")
+        val echo = photo("one", "看看这张图")
+        assertNull(messages.accept("turn", "another-caption", photo("one", "其他文字")))
+        assertEquals("local", messages.accept("turn", "real", echo))
+        assertNull(messages.accept("turn", "real", echo))
+    }
+
+    @Test fun imageOnlyEchoBeforeStartResponseMatchesTheRightUpload() {
+        messages.begin("local", photo("one", android = true))
+        assertNull(messages.accept("turn", "other", photo("two")))
+        assertNull(messages.accept("turn", "real", photo("one")))
+        assertEquals("real", messages.acknowledge("local", "turn"))
+    }
+
     @Test fun textElementMetadataDoesNotPreventMatching() {
         messages.begin("local", input("hello").apply { getJSONObject(0).put("text_elements", JSONArray()) }, "turn")
         assertEquals("local", messages.accept("turn", "real", input("hello")))

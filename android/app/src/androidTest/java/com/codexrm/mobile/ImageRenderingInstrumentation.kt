@@ -130,9 +130,19 @@ class ImageRenderingInstrumentation : Instrumentation() {
                 root = Ui.column(screen).apply { setBackgroundColor(Ui.BACKGROUND); setPadding(0, Ui.dp(screen, 38), 0, 0) }
                 screen.setContentView(ScrollView(screen).apply { addView(root) })
                 adapter = MessageAdapter(screen, images!!)
-                val user = ProtocolFormatter.fromItem(JSONObject().put("type", "userMessage").put("id", "user")
-                    .put("content", AttachmentStore.input("已发送图片：删除草稿后仍从缓存显示", listOf(file))))
-                adapter.add(user)
+                val input = AttachmentStore.input("已发送图片：删除草稿后仍从缓存显示", listOf(file))
+                val pending = UserMessageReconciler()
+                pending.begin("local", input)
+                adapter.add(ProtocolFormatter.fromItem(JSONObject().put("type", "userMessage").put("id", "local").put("content", input)))
+                pending.acknowledge("local", "turn")
+                // The Go adapter echoes the same upload without Android's escaped slashes.
+                val echo = org.json.JSONArray(input.toString())
+                val marker = echo.getJSONObject(1)
+                marker.put("text", marker.getString("text").replace("\\/", "/"))
+                val user = ProtocolFormatter.fromItem(JSONObject().put("type", "userMessage").put("id", "user").put("content", echo))
+                val localId = checkNotNull(pending.accept("turn", user.id, echo)) { "Image echo did not match the local message" }
+                adapter.replaceMessage(localId, user)
+                check(adapter.count == 1 && adapter.snapshot().single().id == user.id) { "Image echo duplicated the local message" }
                 userView = adapter.getView(0, null, root)
                 root.addView(userView)
                 assistant = Ui.text(screen).apply {
@@ -216,7 +226,9 @@ class ImageRenderingInstrumentation : Instrumentation() {
                         ancestor = ancestor.parent as View
                     }
                     check(row.background == null) { "Image row still has a bubble" }
-                    val inset = Ui.dp(screen, 14)
+                    // Tool photos have a 14dp media inset inside the tool card's own gutter.
+                    val gutter = Ui.dp(screen, Ui.CHAT_GUTTER)
+                    val inset = if (right) gutter else gutter - Ui.dp(screen, Ui.CHAT_LIST_GUTTER) + Ui.dp(screen, 14)
                     check(photo.width in 1 until width - 2 * inset && kotlin.math.abs(photo.width - photo.height * 2.5) <= 3) {
                         "Image size or aspect ratio changed: ${photo.width}x${photo.height}"
                     }
@@ -227,25 +239,29 @@ class ImageRenderingInstrumentation : Instrumentation() {
                 }
                 checkPhoto(userView, right = true)
                 checkPhoto(toolView, right = false)
-                check(adapter.messageBody(userView)?.background != null) { "Text sent with an attachment lost its bubble" }
+                fun textBubble(row: View) = (requireNotNull(adapter.messageBody(row)).parent as View).background
+                check(textBubble(userView) != null) { "Text sent with an attachment lost its bubble" }
                 layout(markdownUserView)
                 val markdownUser = requireNotNull(adapter.messageBody(markdownUserView))
                 check(markdownUser.background == null) { "Standalone Markdown image still has a bubble" }
                 val line = markdownUser.layout.getLineForOffset(0)
-                val lineLeft = markdownUser.layout.getLineLeft(line)
-                val lineRight = markdownUser.layout.getLineRight(line)
-                check(lineLeft > 0f && kotlin.math.abs(lineRight - markdownUser.width) <= 1f) {
-                    "Markdown image is not right-aligned: $lineLeft..$lineRight of ${markdownUser.width}"
+                // A wrap-content body can be exactly as wide as the image. Check the edge in row coordinates.
+                val bounds = android.graphics.Rect()
+                markdownUser.getDrawingRect(bounds)
+                (markdownUserView as ViewGroup).offsetDescendantRectToMyCoords(markdownUser, bounds)
+                val lineRight = bounds.left + markdownUser.layout.getLineRight(line)
+                check(kotlin.math.abs(lineRight - (width - Ui.dp(screen, Ui.CHAT_GUTTER))) <= 1f) {
+                    "Markdown image is not right-aligned: right=$lineRight of $width"
                 }
 
                 adapter.add(ChatMessage("plain", MessageKind.USER, "", "只有文字"))
                 val recycled = adapter.getView(3, userView, root)
                 check(imageViews(recycled).isEmpty()) { "recycled row kept the previous image" }
                 val recycledMarkdown = adapter.getView(3, markdownUserView, root)
-                check(adapter.messageBody(recycledMarkdown)?.background != null) { "Recycled text row lost its bubble" }
+                check(textBubble(recycledMarkdown) != null) { "Recycled text row lost its bubble" }
             }
             finish(Activity.RESULT_OK, Bundle().apply {
-                putString("stream", "PASS: sent-image cache after draft cleanup/recreation; bubble-free photos aligned to sender; clickable previews; Markdown images with LaTeX; recycled rows. Screenshot: ${screenshot.path}\n")
+                putString("stream", "PASS: single row after image echo, sent-image cache after draft cleanup/recreation, bubble-free photos aligned to sender, clickable previews, Markdown images with LaTeX, recycled rows. Screenshot: ${screenshot.path}\n")
             })
         } catch (error: Throwable) {
             finish(Activity.RESULT_CANCELED, Bundle().apply { putString("stream", "FAIL: ${error.stackTraceToString()}\n") })
