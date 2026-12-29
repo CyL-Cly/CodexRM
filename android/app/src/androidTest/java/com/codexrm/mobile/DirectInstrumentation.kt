@@ -32,12 +32,6 @@ class DirectInstrumentation : Instrumentation() {
         try {
             check(targetContext.packageName.endsWith(".p2pqa") || targetContext.packageName.endsWith(".filetransferqa") ||
                 targetContext.packageName.endsWith(".securerelayqa"))
-            if (args.getString("clipboard") == "true") {
-                val kernelSu = args.getString("kernelSu") == "true"
-                result.putString("stream", "\n" + ClipboardCheck.run(this, SecureRelayCheck.pair(args), kernelSu) + "\n")
-                finish(Activity.RESULT_OK, result)
-                return
-            }
             if (args.getString("conversationReading") == "true") {
                 result.putString("stream", "\n" + ConversationReadingCheck.run(this) + "\n")
                 finish(Activity.RESULT_OK, result)

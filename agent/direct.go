@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/CyL-Cly/CodexRM/internal/appserver"
-	"github.com/CyL-Cly/CodexRM/internal/clipboard"
 	"github.com/CyL-Cly/CodexRM/internal/desktop"
 	"github.com/CyL-Cly/CodexRM/p2p"
 	"github.com/CyL-Cly/CodexRM/protocol"
@@ -793,8 +792,6 @@ func (a *Agent) directLive(d *directSession) bool {
 }
 
 func (a *Agent) serveDirectLink(app *appserver.Client, slots chan struct{}, d *directSession, link *p2p.Link, markRelay func()) {
-	var clips clipboardSubscription
-	defer clips.stop()
 	stopTracking := desktop.TrackDirectPeer(d.ctx, a.cfg.DataDir, d.client)
 	defer stopTracking()
 	go link.WatchQuality(d.ctx)
@@ -835,14 +832,7 @@ func (a *Agent) serveDirectLink(app *appserver.Client, slots chan struct{}, d *d
 			return
 		}
 		var env protocol.Envelope
-		if json.Unmarshal(b, &env) != nil {
-			return
-		}
-		if env.Type == clipboardFrame {
-			clips.handle(a, d, link.IsLAN(), env, clipboard.Open)
-			continue
-		}
-		if env.Type != protocol.TypeClientMessage || !json.Valid(env.Message) {
+		if json.Unmarshal(b, &env) != nil || env.Type != protocol.TypeClientMessage || !json.Valid(env.Message) {
 			return
 		}
 		if !a.directLive(d) {

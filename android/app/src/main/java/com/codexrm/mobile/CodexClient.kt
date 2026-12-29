@@ -168,7 +168,6 @@ internal class CodexClient(
         fun onAuthorizationExpired()
         fun onDirectFallback()
         fun onDirectStatusChanged() = Unit
-        fun onClipboardStatusChanged() = Unit
     }
 
     private data class Pending(val callback: RpcCallback, val timeout: Runnable, val direct: Boolean)
@@ -205,24 +204,7 @@ internal class CodexClient(
     private var directPath = DirectStatus.Connected(lan = false, ipVersion = 0)
     private var directNetworkHandle = 0L
     private val appContext = context.applicationContext
-    private val clipboard = LanClipboard(appContext, listener::onClipboardStatusChanged) { text ->
-        lanConnected && sendBusiness(text, onDirect = true)
-    }
     val lanConnected get() = active && online && directActive && directPath.lan && device.secureKey.isNotEmpty()
-    val syncingClipboard get() = lanConnected && clipboard.active
-
-    val rootClipboardStatus get() = clipboard.rootStatus
-
-    fun syncClipboard(enabled: Boolean, kernelSu: Boolean = false) {
-        if (enabled && lanConnected) {
-            clipboard.start()
-            clipboard.useKernelSu(kernelSu)
-        } else clipboard.stop(notify = lanConnected)
-    }
-
-    fun checkClipboard() {
-        if (syncingClipboard) clipboard.checkLocalCopy()
-    }
 
     private var directWifiLock: WifiManager.WifiLock? = null
     internal val usingDirect: Boolean get() = directActive
@@ -402,10 +384,6 @@ internal class CodexClient(
         val type = envelope.string("type")
         if (!onDirect && !authenticated && secureRelay != null && type != "p2p") {
             secureRelay?.receive(envelope)
-            return
-        }
-        if (type == LanClipboard.TYPE) {
-            if (onDirect && syncingClipboard) clipboard.receive(envelope)
             return
         }
         if (onDirect && (!directActive || type != "server_message")) return
@@ -902,7 +880,6 @@ internal class CodexClient(
 
     private fun dropDirect(failure: String? = null, signalPeer: Boolean = true, stopReason: String? = null) {
         val previous = direct ?: return
-        clipboard.stop(notify = false)
         val wasActive = directActive
         val wasIndependent = independentLAN
         val survivedRelayLoss = directSurvivesRelayLoss

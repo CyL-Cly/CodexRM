@@ -84,7 +84,6 @@ private const val PICK_COMPOSER_ATTACHMENT = 43
 private const val PICK_APPEARANCE_IMAGE = 48
 private const val CAPTURE_ATTACHMENT_PERMISSION = 46
 private const val ALBUM_WRITE_PERMISSION = 47
-private const val CLIPBOARD_FEATURE = "lan_clipboard"
 private const val ATTACHMENT_CAMERA_URI_FLAGS = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
 internal const val STARTUP_UPDATE_RETRY_COOLDOWN_MS = 60_000L
 private const val INSTALL_CONFIRM_NOTIFICATION_ID = 9301
@@ -115,8 +114,6 @@ internal class MainActivity : ComponentActivity() {
     private val expiredAgentIds = mutableSetOf<String>()
     private var device: Device? = null
     private var client: CodexClient? = null
-    private var clipboardAvailable = false
-    private val featurePrompt by lazy { FeaturePrompt(this) }
     private var pairCall: Call? = null
     private var cancelPairVerification: (() -> Unit)? = null
     private var pairOperation = 0
@@ -513,7 +510,6 @@ internal class MainActivity : ComponentActivity() {
         offerPendingInstallConfirmation()
         reviewSharedDraft()
         if (mainVisible) updateControls()
-        refreshClipboard()
     }
     override fun onPause() {
         if (mainVisible) rememberReading()
@@ -521,25 +517,19 @@ internal class MainActivity : ComponentActivity() {
         transfers.pause()
         DeviceRevokeJob.onFailure = null
         handler.removeCallbacks(modelRefresh)
-        if (mainVisible && !isChangingConfigurations) {
+        if (mainVisible && !isChangingConfigurations && TaskMonitor.enabled(this, currentAgent())) {
             val activeThreads = mutableSetOf<String>()
-            if (TaskMonitor.enabled(this, currentAgent())) {
-                activeThreads.addAll(threadList.activeIds)
-                if (running && currentThreadId.isNotEmpty()) activeThreads.add(currentThreadId)
-            }
+            activeThreads.addAll(threadList.activeIds)
+            if (running && currentThreadId.isNotEmpty()) activeThreads.add(currentThreadId)
             TaskMonitor.start(this, currentAgent(), activeThreads.associateWith {
                 if (it == currentThreadId && running) activeTurnId else threadList.activeTurn(it)
-            }, client?.takeIf { online && !isFinishing && keepDirect(it) })
+            })
         }
         super.onPause()
     }
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
-            showStartupUpdateIfReady()
-            refreshClipboard()
-            client?.checkClipboard()
-        }
+        if (hasFocus) showStartupUpdateIfReady()
     }
     override fun onStop() {
         started = false
@@ -550,7 +540,7 @@ internal class MainActivity : ComponentActivity() {
         saveDraft()
         devicePopup?.dismiss()
         handler.removeCallbacks(snapshotTicker)
-        if (!TaskMonitor.holding(client) || client?.let(::keepDirect) != true) disconnect()
+        disconnect()
         super.onStop()
     }
     override fun onDestroy() {
@@ -1560,15 +1550,12 @@ internal class MainActivity : ComponentActivity() {
         if (client != null) return
         if (!started || !mainVisible) return
         online = false
-        clipboardAvailable = false
         client = CodexClient(this, current, object : CodexClient.Listener {
             override fun onState(state: ConnectionState, agent: JSONObject?) {
                 if (device !== current) return
                 val wasOnline = online
                 connectionState = state
                 online = state == ConnectionState.ONLINE; current.online = online
-                if (!online) clipboardAvailable = false
-                refreshClipboard()
                 if (transfers.sharing) transfers.connectionChanged()
                 val announcedVersion = agent?.string("appVersion").orEmpty()
                 val versionChanged = announcedVersion.isNotBlank() && announcedVersion != current.appVersion
@@ -1604,21 +1591,13 @@ internal class MainActivity : ComponentActivity() {
                     updateControls()
                 }
             }
-            override fun onRpcEvent(message: JSONObject) {
-                if (device !== current) return
-                TaskMonitor.forward(client, message)
-                handleRpcEvent(message)
-            }
+            override fun onRpcEvent(message: JSONObject) { if (device === current) handleRpcEvent(message) }
             override fun onFailure(message: String) { if (mainVisible) toast(message) }
             override fun onDirectFallback() {
                 if (online && device?.agentId == current.agentId) bootstrap()
             }
-            override fun onClipboardStatusChanged() {
-                if (device === current) settingsPage?.refreshActionSummaries()
-            }
             override fun onDirectStatusChanged() {
                 if (device?.agentId == current.agentId) {
-                    refreshClipboard()
                     updateConnectionIndicator()
                     updateDirectFiles()
                     transfers.connectionChanged()
@@ -1645,8 +1624,6 @@ internal class MainActivity : ComponentActivity() {
     }
 
     private fun disconnect() {
-        TaskMonitor.release(client)
-        clipboardAvailable = false
         quotaRequest = null
         quotaError = false
         pinChange = null
@@ -1717,8 +1694,6 @@ internal class MainActivity : ComponentActivity() {
             approvalRecoveryMessage = if (recoveringApprovals) "审批状态已从设备重新同步；仍待处理的审批会重新显示。" else ""
             info = result
             outbox.values().filter { it.stage == PendingSendStage.UNCONFIRMED }.forEach { checkReceipt(it) }
-            clipboardAvailable = result.optBoolean("lanClipboard")
-            refreshClipboard()
             transfers.connectionChanged()
             settingsPage?.refreshActionSummaries()
             loadConversationPins()
@@ -4737,65 +4712,6 @@ internal class MainActivity : ComponentActivity() {
         android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show()
     }
 
-    private fun setClipboardSync(owner: Device, enabled: Boolean) {
-        if (device !== owner) return
-        if (enabled) featurePrompt.markSeen(CLIPBOARD_FEATURE)
-        store.setSyncClipboard(owner.clientId, enabled)
-        refreshClipboard()
-        settingsPage?.refreshActionSummaries()
-    }
-
-    private fun keepDirect(connection: CodexClient) = connection.usingDirect &&
-        device?.let { store.syncClipboard(it.clientId) } == true
-
-    private fun refreshClipboard() {
-        val owner = device ?: return
-        val connection = client ?: return
-        val enabled = store.syncClipboard(owner.clientId)
-        connection.syncClipboard(enabled && clipboardAvailable, store.rootClipboard(owner.clientId))
-        if (!started && TaskMonitor.holding(connection) && !keepDirect(connection)) {
-            // Let the direct transport finish its fallback callback before closing it.
-            handler.post { if (!started && client === connection && !keepDirect(connection)) disconnect() }
-        }
-        if (enabled || !clipboardAvailable || !connection.lanConnected || !mainVisible || !resumed ||
-            !hasWindowFocus() || isFinishing || isDestroyed || pendingShares.isNotEmpty() || startupUpdate != null) return
-        featurePrompt.showOnce(this, CLIPBOARD_FEATURE, "同步剪贴板",
-            "与「${owner.displayName}」局域网直连时，双向同步新复制的文本。退到后台会保持连接，可在设置中开启 KernelSU 后台同步。请留意密码和验证码。") {
-            setClipboardSync(owner, true)
-        }
-    }
-
-    private fun clipboardToggles(owner: Device): List<SettingsPage.Toggle> = buildList {
-        val id = owner.clientId
-        add(SettingsPage.Toggle(
-            title = "同步剪贴板",
-            checked = { store.syncClipboard(id) },
-            change = { setClipboardSync(owner, it) },
-            summary = if (online && loaded && !clipboardAvailable)
-                "当前电脑暂不支持，请更新 Agent 并确认电脑有可用的桌面剪贴板"
-            else "仅与「${owner.displayName}」局域网直连时同步新复制的文本，退到后台保持连接",
-        ))
-        if (store.syncClipboard(id) && Build.VERSION.SDK_INT >= 29) {
-            add(SettingsPage.Toggle(
-                title = "KernelSU 后台同步",
-                checked = { store.rootClipboard(id) },
-                change = { enabled ->
-                    if (owner === device) {
-                        store.setRootClipboard(id, enabled)
-                        refreshClipboard()
-                    }
-                },
-                summary = when (client?.rootClipboardStatus) {
-                    RootClipboardStatus.ACTIVE -> "已获得授权，其他应用中新复制的文本也会立即同步到这台电脑"
-                    RootClipboardStatus.STARTING -> "正在通过 KernelSU 请求授权…"
-                    RootClipboardStatus.UNAVAILABLE -> "未能启动。请在 KernelSU 中授予 CodexRM Root 权限后重新打开此开关。普通同步仍可用"
-                    else -> if (store.rootClipboard(id)) "等待支持剪贴板的电脑通过局域网直连"
-                        else "需要在 KernelSU 授予 Root 权限。在其他应用复制的文本将立即同步，请留意密码和验证码"
-                },
-            ))
-        }
-    }
-
     private fun showAppSettings() {
         if (mainVisible) closeSidebar()
         settingsPage?.dismiss()
@@ -4844,7 +4760,7 @@ internal class MainActivity : ComponentActivity() {
                             summary = "${current.displayName} · 完成、失败、中断与审批提醒",
                         )))
                     },
-                    SettingsPage.Section("电脑与连接", toggles = device?.let(::clipboardToggles).orEmpty(), actions = listOfNotNull(
+                    SettingsPage.Section("电脑与连接", actions = listOfNotNull(
                         agentSettings,
                         device?.let { owner -> SettingsPage.Action("重命名设备", { renameDevice(owner) }) { owner.displayName } },
                         SettingsPage.Action("已配对电脑", ::showPairedComputers) { "${devices.size} 台" },
