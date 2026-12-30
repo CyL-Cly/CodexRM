@@ -100,6 +100,67 @@ func TestPhoneTransferSurvivesRestartAndIsScopedToPairedPhone(t *testing.T) {
 	}
 }
 
+func TestPhoneOutboxHintsFollowExternalQueueAndDirectSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a := &Agent{cfg: Config{DataDir: t.TempDir()}}
+	shell := &Agent{cfg: a.cfg}
+	d := &directSession{client: "alice", ctx: ctx, out: make(chan []byte, 8)}
+	list := func(owner string, session *directSession, optIn, want bool) {
+		t.Helper()
+		value, err := a.phoneTransferRPC(ctx, owner, protocol.PhoneTransferPrefix+"list", map[string]any{"watch": optIn}, session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if watching, _ := value.(map[string]any)["watching"].(bool); watching != want {
+			t.Fatalf("watching = %v, want %v", watching, want)
+		}
+	}
+	list("alice", nil, true, false)
+	list("bob", d, true, false)
+	list("alice", d, false, false)
+	list("alice", d, true, true)
+	list("alice", d, true, true)
+	path := filepath.Join(t.TempDir(), "private.txt")
+	if err := os.WriteFile(path, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shell.QueuePhoneFile("bob", path, "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(a.phoneTransferDir("alice", "outbox"), ".staging-test"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	quiet := func() {
+		t.Helper()
+		select {
+		case raw := <-d.out:
+			t.Fatalf("unexpected event: %s", raw)
+		case <-time.After(600 * time.Millisecond):
+		}
+	}
+	quiet()
+	if _, err := shell.QueuePhoneFile("alice", path, "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case raw := <-d.out:
+		var env protocol.Envelope
+		if json.Unmarshal(raw, &env) != nil || env.Type != protocol.TypeServerMessage || env.ClientID != d.client ||
+			string(env.Message) != `{"method":"codexrm/phoneTransfer/changed"}` {
+			t.Fatalf("invalid hint: %s", raw)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no notification after external enqueue")
+	}
+	quiet()
+	cancel()
+	if _, err := shell.QueuePhoneFile("alice", path, "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	quiet()
+}
+
 func TestPhoneUploadReceiptFailureRetriesWithoutDuplicate(t *testing.T) {
 	if !desktop.ReceivesFiles {
 		t.Skip("desktop file receiving not supported")

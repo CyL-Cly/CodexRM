@@ -1556,7 +1556,7 @@ internal class MainActivity : ComponentActivity() {
                 val wasOnline = online
                 connectionState = state
                 online = state == ConnectionState.ONLINE; current.online = online
-                if (transfers.sharing) transfers.connectionChanged()
+                if (transfers.sharing || (wasOnline && !online)) transfers.connectionChanged()
                 val announcedVersion = agent?.string("appVersion").orEmpty()
                 val versionChanged = announcedVersion.isNotBlank() && announcedVersion != current.appVersion
                 agent?.let {
@@ -1646,6 +1646,7 @@ internal class MainActivity : ComponentActivity() {
         conversationResults.values.forEach { it.dismiss() }
         conversationResults.clear()
         client?.stop(); client = null
+        transfers.disconnected()
         directImagesReady = false
         infoImagesReady = false
         updateDirectFiles()
@@ -3541,6 +3542,10 @@ internal class MainActivity : ComponentActivity() {
         }
         val method = message.string("method"); val params = message.objectAt("params")
         when (method) {
+            "codexrm/phoneTransfer/changed" -> {
+                transfers.outboxChanged()
+                return
+            }
             "codexrm/thread/providerChanged" -> {
                 if (currentThreadId != params.string("threadId")) return
                 contextByThread.remove(currentThreadId)

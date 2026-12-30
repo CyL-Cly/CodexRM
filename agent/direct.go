@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -41,6 +42,7 @@ type directSession struct {
 	out             chan []byte
 	files           directFiles
 	phoneFiles      directFiles
+	phoneWatch      sync.Once
 	// Protected by Agent.eventMu, which also serializes publications with switching.
 	active  bool
 	lease   time.Time

@@ -174,14 +174,27 @@ internal object PhoneTransferCheck {
                 capture("chat-search-results")
                 return "relayOnly=true; pendingUpload=1; pendingDownload=1; scopedPair=true; unclippedHeader=true; demoBadge=false; UI screenshots captured"
             }
-            onUi { call("openTransfers") }
-            await("both files delivered over P2P") {
+            await("both files delivered over P2P without opening the transfer page") {
                 val rows = storage.entries(owner)
                 rows.any { it.state == "sent" } && rows.any { it.state == "received" }
             }
             val received = storage.entries(owner).single { it.state == "received" }
             check(storage.payload(owner, received).readText() == "fixture from Windows\n")
             check(storage.entries(other).isEmpty())
+            await("foreground reception offers save") { onUi {
+                check(field(activity, "transferPage") == null)
+                val reception = field(ui, "reception") as? PhoneReception
+                val window = field(ui, "receiveDialog") ?: return@onUi false
+                val dialog = field(window, "dialog") as MiuixDialog
+                reception?.item?.id == received.id && reception.phase == PhoneReception.Phase.RECEIVED &&
+                    dialog.isShowing && dialog.getButton(DialogInterface.BUTTON_NEUTRAL).visible
+            } }
+            capture("file-transfer-received")
+            onUi {
+                val window = checkNotNull(field(ui, "receiveDialog"))
+                check((field(window, "dialog") as MiuixDialog).getButton(DialogInterface.BUTTON_POSITIVE).performClick())
+                call("openTransfers")
+            }
             await("P2P status with IP version") { onUi {
                 val label = (field(ui, "status") as? TextView)?.text?.lineSequence()?.firstOrNull().orEmpty()
                 Regex("(?:局域网直连|公网 P2P 直连) · IPv[46]").matches(label)

@@ -22,6 +22,7 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.widget.doOnTextChanged
+import com.codexrm.mobile.PhoneReception.Phase
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.Executors
@@ -60,7 +61,9 @@ internal class PhoneTransferUi(
     private var knownOwner: Device? = null
     private var remote = emptyList<TransferEntry>()
     private var remoteClient: CodexClient? = null
-    private var lastDirectClient: CodexClient? = null
+    private var lastDirect: DirectTransport? = null
+    private var watching = false
+    private var refreshAfterList = false
     private var listRequest: Any? = null
     private var finishingBatch = false
     private var active: Active? = null
@@ -71,6 +74,11 @@ internal class PhoneTransferUi(
     private var error = ""
     private var sendNext = true
     private var download: DirectFileDownload? = null
+    private var reception: PhoneReception? = null
+    private var receiveDialog: PhoneReceiveDialog? = null
+    private val idleSample = Runnable {
+        reception?.let { updateProgress(it, it.bytes) }
+    }
     private val poll = Runnable { sync() }
     private val shareTimeout = Runnable { sync() }
     private var share: Share? = null
@@ -86,19 +94,38 @@ internal class PhoneTransferUi(
         if (granted) saveToDownloads(owner, item) else toast("需要存储权限才能保存到下载目录")
     }
 
-    fun resume() { resumed = true; sync() }
+    fun resume() {
+        resumed = true
+        sync()
+        showReception()
+    }
     fun pause() {
         resumed = false
         handler.removeCallbacks(poll)
         handler.removeCallbacks(shareTimeout)
+        listRequest = null
+        dismissReception()
     }
     fun destroy() {
         pause()
         share?.let(::endShare)
         download?.cancel()
+        reception = null
         detachPage()
     }
-    fun connectionChanged() { if (resumed) sync() else render() }
+    fun disconnected() {
+        if (resumed) {
+            dismissReception()
+            reception = null
+        }
+        connectionChanged()
+    }
+    fun connectionChanged() = sync()
+
+    fun outboxChanged() {
+        if (!resumed || connection()?.usingDirect != true) return
+        if (listRequest != null) refreshAfterList = true else schedule(0)
+    }
     fun searchableEntries(owner: Device): List<TransferEntry> =
         (store.entries(owner) + if (owner === knownOwner) remote else emptyList()).distinctBy { it.id }
 
@@ -300,7 +327,7 @@ internal class PhoneTransferUi(
         stageNext(0)
     }
 
-    private fun schedule(delay: Long = 8_000) {
+    private fun schedule(delay: Long = phoneListInterval(lastDirect != null, watching)) {
         handler.removeCallbacks(poll)
         if (resumed) handler.postDelayed(poll, delay)
     }
@@ -309,17 +336,28 @@ internal class PhoneTransferUi(
         val owner = selected()
         val client = connection()
         if (owner !== knownOwner || client !== remoteClient) {
-            if (owner !== knownOwner) error = ""
+            if (owner !== knownOwner) {
+                error = ""
+                dismissReception()
+                reception = null
+            }
             knownOwner = owner
             remoteClient = client
-            lastDirectClient = null
             remote = emptyList()
             listRequest = null
         }
-        val directClient = client?.takeIf { it.usingDirect }
-        if (directClient !== lastDirectClient) {
-            lastDirectClient = directClient
-            if (directClient != null) {
+        val direct = client?.directTransport()
+        if (direct !== lastDirect) {
+            lastDirect = direct
+            watching = false
+            listRequest = null
+            if (download != null) {
+                download?.cancel()
+                active?.cancel = null
+                reception?.finish(Phase.INTERRUPTED)
+                showReception()
+            }
+            if (direct != null) {
                 retryAfter.evictAll()
                 if (active == null) error = ""
             }
@@ -339,12 +377,17 @@ internal class PhoneTransferUi(
         if (listRequest != null || active?.item?.state == "remote") return
         val token = Any()
         listRequest = token
-        client.request("codexrm/phoneTransfer/list", timeoutMs = 6_000) { result, failure ->
+        refreshAfterList = false
+        val options = JSONObject().put("watch", direct != null)
+        client.request("codexrm/phoneTransfer/list", options, timeoutMs = 6_000) { result, failure ->
             if (listRequest !== token) return@request
             listRequest = null
             if (!resumed || selected() !== owner || connection() !== client || activity.isDestroyed) return@request
+            if (refreshAfterList) schedule(0)
             if (failure != null || result == null) return@request
+            watching = direct != null && result.optBoolean("watching")
             val files = result.arrayAt("files")
+            val previous = remote
             remote = (0 until minOf(files.length(), 64)).mapNotNull { i ->
                 files.optJSONObject(i)?.let { TransferEntry.parse(it, "remote") }
             }
@@ -355,6 +398,7 @@ internal class PhoneTransferUi(
                 changeRecord(item.id, { store.acknowledgeCancellation(owner, item) })
             }
             dispatch(owner, client, local)
+            if (direct == null && remote.any { file -> previous.none { it.id == file.id } }) retryDirect()
         }
     }
 
@@ -383,7 +427,10 @@ internal class PhoneTransferUi(
             send(owner, client, next)
         } else {
             sendNext = true
-            receive(owner, client, next, local.firstOrNull { it.id == next.id })
+            val recorded = local.associateBy { it.id }
+            val remaining = incoming.filter { it.id != next.id && it.id !in recorded && eligible(it.id) }
+                .mapTo(mutableSetOf()) { it.id }
+            receive(owner, client, next, recorded[next.id], remaining)
         }
     }
 
@@ -428,12 +475,54 @@ internal class PhoneTransferUi(
         }
     }
 
-    private fun receive(owner: Device, client: CodexClient, item: TransferEntry, local: TransferEntry?) {
+    private fun dismissReception() {
+        handler.removeCallbacks(idleSample)
+        val dialog = receiveDialog
+        receiveDialog = null
+        dialog?.dismiss()
+    }
+
+    private fun showReception() {
+        handler.removeCallbacks(idleSample)
+        val state = reception ?: return
+        val owner = knownOwner ?: return
+        if (!state.visible(resumed, selected() === owner) || activity.isFinishing || activity.isDestroyed) return
+        if (receiveDialog == null) {
+            lateinit var dialog: PhoneReceiveDialog
+            dialog = PhoneReceiveDialog(activity, cancel = {
+                val current = reception
+                if (receiveDialog === dialog && selected() === owner && current?.phase == Phase.RECEIVING &&
+                    active?.item === current.item) cancel(owner, current.item)
+            }, save = {
+                val current = reception
+                if (receiveDialog === dialog && selected() === owner && current?.phase == Phase.RECEIVED) save(owner, current.item)
+            }, minimized = {
+                if (receiveDialog === dialog) {
+                    reception?.minimized = true
+                    receiveDialog = null
+                    handler.removeCallbacks(idleSample)
+                }
+            })
+            receiveDialog = dialog
+        }
+        receiveDialog?.show(state)
+        if (state.phase == Phase.RECEIVING) handler.postDelayed(idleSample, 350)
+    }
+
+    private fun updateProgress(state: PhoneReception, count: Long) {
+        val task = active ?: return
+        if (state !== reception || state.phase != Phase.RECEIVING || task.item !== state.item) return
+        state.sample(count, SystemClock.elapsedRealtime())
+        progress(task, "接收 ${state.percent}% · ${transferSize(state.speed)}/s")
+        showReception()
+    }
+
+    private fun receive(owner: Device, client: CodexClient, item: TransferEntry, local: TransferEntry?, remaining: Set<String>) {
         val task = begin(owner, item)
         fun ack(onAck: (() -> Unit)? = null) {
-            if (connection() !== client || selected() !== owner) { finished(task, null); return }
+            if (connection() !== client || selected() !== owner || !client.usingDirect) { finished(task, null); return }
             client.requestPhoneTransfer("ack", JSONObject().put("id", item.id)) { _, issue ->
-                if (selected() === owner && issue == null) remote = remote.filterNot { it.id == item.id }
+                if (selected() === owner && connection() === client && issue == null) remote = remote.filterNot { it.id == item.id }
                 if (issue == null && onAck != null) persist(onAck) { finished(task, it) } else finished(task, issue)
             }
         }
@@ -445,18 +534,39 @@ internal class PhoneTransferUi(
         val transfer = DirectFileDownload(client, phoneTransfer = true)
         download = transfer
         task.cancel = transfer::cancel
+        val state = PhoneReception(item, remaining, reception)
+        reception = state
+        showReception()
         render()
-        transfer.start(activity.cacheDir, JSONObject().put("id", item.id), { count, total ->
-            progress(task, "接收 ${if (total == 0L) 100 else count * 100 / total}%")
+        fun complete(failure: Throwable?) {
+            state.finish(if (failure == null) Phase.RECEIVED else Phase.FAILED, failure?.message.orEmpty())
+            if (reception === state) {
+                showReception()
+                if (resumed && selected() === owner && state.minimized && state.index == state.total) {
+                    toast(when (state.phase) {
+                        Phase.INTERRUPTED -> "P2P 已断开，恢复直连后将自动重试"
+                        Phase.CANCELLED -> "已取消接收 ${item.name}"
+                        Phase.FAILED -> "接收失败：${state.reason.ifBlank { item.name }}"
+                        else -> "已接收 ${state.successes}/${state.total} 个文件，可在文件传输助手中查看"
+                    })
+                }
+            }
+            // A lost ACK is retried silently from the persisted record. A dropped
+            // connection must not apply a failure backoff to the next session.
+            if (failure == null) ack()
+            else finished(task, failure.takeUnless { state.phase == Phase.INTERRUPTED })
+        }
+        transfer.start(activity.cacheDir, JSONObject().put("id", item.id), { count, _ ->
+            updateProgress(state, count)
         }, reportCancellation = true) { outcome ->
             download = null
             task.cancel = null
             render()
             outcome.fold({ staged ->
-                persist({ try { store.receive(owner, item, staged) } finally { staged.file.delete() } }) { failure ->
-                    if (failure == null) ack() else finished(task, failure)
-                }
-            }, { finished(task, it) })
+                state.saving()
+                if (reception === state) showReception()
+                persist({ try { store.receive(owner, item, staged) } finally { staged.file.delete() } }, ::complete)
+            }, ::complete)
         }
     }
 
@@ -465,6 +575,10 @@ internal class PhoneTransferUi(
         if (item.id in changing || (task != null && task.cancel == null)) return
         if (task != null) {
             task.cancelled = true
+            reception?.takeIf { it.item === task.item }?.let {
+                it.finish(Phase.CANCELLED)
+                showReception()
+            }
             task.cancel?.invoke()
             task.cancel = null
         }

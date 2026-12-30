@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -180,6 +181,45 @@ func listPhoneTransfers(base string) ([]PhoneTransfer, error) {
 	return list, nil
 }
 
+// Explorer queues files in a separate process. Watch only published directory
+// names for this peer, starting from the list snapshot so no enqueue is missed
+// between listing and subscribing. The phone still reconciles via list.
+func (d *directSession) watchPhoneTransfers(base string, initial []PhoneTransfer) {
+	known := make(map[string]bool, len(initial))
+	for _, item := range initial {
+		known[item.ID] = true
+	}
+	hint := mustJSON(protocol.Envelope{Type: protocol.TypeServerMessage, ClientID: d.client,
+		Message: mustJSON(map[string]string{"method": protocol.PhoneTransferPrefix + "changed"})})
+	tick := time.NewTicker(400 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-tick.C:
+		}
+		entries, err := os.ReadDir(base)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		current := make(map[string]bool)
+		for _, entry := range entries {
+			if entry.IsDir() && canonicalTransferID(entry.Name()) {
+				current[entry.Name()] = true
+			}
+		}
+		if !maps.Equal(known, current) {
+			// An optional hint must never disconnect a busy control stream.
+			select {
+			case d.out <- hint:
+				known = current
+			default:
+			}
+		}
+	}
+}
+
 func (a *Agent) phoneTransferRPC(ctx context.Context, owner, method string, params map[string]any, d *directSession) (any, error) {
 	if owner == "" {
 		return nil, errors.New("需要已配对的手机")
@@ -188,7 +228,12 @@ func (a *Agent) phoneTransferRPC(ctx context.Context, owner, method string, para
 	switch method {
 	case protocol.PhoneTransferPrefix + "list":
 		list, err := listPhoneTransfers(base)
-		return map[string]any{"files": list}, err
+		result := map[string]any{"files": list}
+		if watch, _ := params["watch"].(bool); watch && err == nil && d != nil && d.client == owner && d.ctx.Err() == nil {
+			d.phoneWatch.Do(func() { go d.watchPhoneTransfers(base, list) })
+			result["watching"] = true
+		}
+		return result, err
 	}
 	if d == nil || d.client != owner || d.ctx.Err() != nil {
 		return nil, errors.New(protocol.FileTransferDirectRequired)

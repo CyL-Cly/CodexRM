@@ -241,7 +241,8 @@ internal class MiuixDialog private constructor(
         }
     }
 
-    internal class Action(val label: String, private var onClick: () -> Unit) {
+    internal class Action(label: String, private var onClick: () -> Unit) {
+        var label by mutableStateOf(label)
         var isEnabled by mutableStateOf(true)
         var visible by mutableStateOf(true)
 
