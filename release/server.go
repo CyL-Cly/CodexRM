@@ -1,8 +1,8 @@
 package release
 
 // Server releases have their own monotonically increasing code, independent of the clients.
-const ServerVersionCode int64 = 9
-const ServerVersionName = "1.7.8"
+const ServerVersionCode int64 = 10
+const ServerVersionName = "1.7.9"
 
 const ServerManifestName = "server-update.json"
 
