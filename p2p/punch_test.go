@@ -71,6 +71,23 @@ func TestExpandedTargetsReachesWidePortsEarly(t *testing.T) {
 	}
 }
 
+func TestExpandedTargetsRestoresModerateDrift(t *testing.T) {
+	anchor := netip.MustParseAddrPort("203.0.113.8:30000")
+	extra := expandedTargets([]netip.AddrPort{anchor}, 0, maxProbeTargets, nil)
+	if len(extra) != maxProbeTargets-1 {
+		t.Fatalf("changed budget: %d", len(extra))
+	}
+	for d := 1; d <= 64; d++ {
+		for _, delta := range []int{d, -d} {
+			target := netip.AddrPortFrom(anchor.Addr(), uint16(30000+delta))
+			i := slices.Index(extra, target)
+			if i < 0 || i >= 224 || (d <= 16 && i >= 32) {
+				t.Fatalf("offset %+d has index %d", delta, i)
+			}
+		}
+	}
+}
+
 func TestDualNATProbeBudget(t *testing.T) {
 	exact := []netip.AddrPort{netip.MustParseAddrPort("203.0.113.8:20000"), netip.MustParseAddrPort("192.168.1.8:20000")}
 	extra := expandedTargets(exact, 0, dualNATProbeTargets, nil)
@@ -365,6 +382,36 @@ func TestObservedPoolReordersWithinExistingProbeBudget(t *testing.T) {
 			t.Fatalf("unexpected address: %v", a)
 		}
 		seen[a] = true
+	}
+}
+
+func TestPunchLANWinsDuringStalledPreflight(t *testing.T) {
+	mobile, mobileAddr := loopbackUDP(t)
+	peer, peerAddr := loopbackUDP(t)
+	checked := make(chan struct{})
+	s := &Session{id: "preflight", key: bytes.Repeat([]byte{3}, 32), sockets: []*net.UDPConn{mobile},
+		preflight: func(ctx context.Context) bool {
+			<-ctx.Done()
+			close(checked)
+			return true
+		}}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	go func() {
+		var buf [64]byte
+		if n, from, err := peer.ReadFromUDPAddrPort(buf[:]); err == nil && from == mobileAddr && bytes.Equal(buf[:n], s.packet(1, punchPing)) {
+			_, _ = peer.WriteToUDPAddrPort(s.packet(2, punchSelected), from)
+		}
+	}()
+	public := []netip.AddrPort{netip.MustParseAddrPort("203.0.113.8:40000")}
+	_, addr, err := s.punchPaths(ctx, public, []netip.AddrPort{peerAddr}, nil, 0, false)
+	if err != nil || addr != peerAddr {
+		t.Fatalf("LAN blocked by preflight: %v, %v", addr, err)
+	}
+	select {
+	case <-checked:
+	case <-ctx.Done():
+		t.Fatal("outstanding preflight was not canceled after LAN selection")
 	}
 }
 

@@ -32,6 +32,7 @@ func TestAndroidP2PFailureReasonDistinguishesCanceled(t *testing.T) {
 		{"before punching canceled", context.Canceled, p2p.AttemptReport{Stage: p2p.ConnExchanging}, false, "negotiate_canceled"},
 		{"deadline no udp", context.DeadlineExceeded, p2p.AttemptReport{Stage: p2p.ConnPunching, Cause: "context deadline exceeded"}, false, "punch_no_udp"},
 		{"passive deadline", context.DeadlineExceeded, p2p.AttemptReport{Stage: p2p.ConnPunching, Passive: true, Cause: "context deadline exceeded"}, false, "passive_timeout"},
+		{"passive after punch", context.DeadlineExceeded, p2p.AttemptReport{Stage: p2p.ConnTransport, Passive: true}, false, "quic_handshake"},
 		{"dual nat", p2p.ErrDualUnpredictableNAT, p2p.AttemptReport{Stage: p2p.ConnPunching}, false, protocol.P2PReasonDualUnpredictableNAT},
 		{"no peer candidate", p2p.ErrNoPeerCandidate, p2p.AttemptReport{Stage: p2p.ConnExchanging}, false, "no_peer_candidate"},
 	}

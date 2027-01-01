@@ -44,7 +44,7 @@ type Session struct {
 	dualNATPunch     bool
 	ipv6             bool
 	disableFullPunch bool
-	preflight        bool
+	preflight        func(context.Context) bool
 
 	clientInitiated bool
 
@@ -132,7 +132,9 @@ func PrepareWithSources(ctx context.Context, agent bool, start protocol.P2PSigna
 	s.setState(ConnPreparing)
 	s.dualNATPunch, s.ipv6 = start.DualNATPunch, start.IPv6
 	s.disableFullPunch = start.DisableFullPunch
-	s.preflight = !start.DisableFullPunch
+	if !start.DisableFullPunch {
+		s.preflight = outboundBlocked
+	}
 	s.clientInitiated = start.ClientInitiated
 	if start.LAN {
 		for _, src := range sources {
@@ -439,6 +441,12 @@ func (s *Session) packet(role, kind byte) []byte {
 // Connect keeps the winning UDP socket across the authenticated probe and TLS handshake.
 // ready is the peer's authenticated RM signal. The Agent listens before sending its own.
 func (s *Session) Connect(ctx context.Context, offer protocol.P2PSignal, ready <-chan struct{}, signalReady func() error) (*Link, error) {
+	return s.ConnectWithPassiveTimeout(ctx, offer, ready, signalReady, 0)
+}
+
+// ConnectWithPassiveTimeout bounds only the pin-only Agent's UDP punch.
+// Once a path is confirmed, QUIC and control use the original attempt deadline.
+func (s *Session) ConnectWithPassiveTimeout(ctx context.Context, offer protocol.P2PSignal, ready <-chan struct{}, signalReady func() error, passiveTimeout time.Duration) (*Link, error) {
 	s.stateMu.Lock()
 	s.report = AttemptReport{}
 	s.state = ConnExchanging
@@ -501,7 +509,11 @@ func (s *Session) Connect(ctx context.Context, offer protocol.P2PSignal, ready <
 	s.report.DualNAT = publicDualPunch
 	s.stateMu.Unlock()
 	punchCtx := ctx
-	if dualUnpredictable && !passive {
+	if passive && passiveTimeout > 0 {
+		var cancel context.CancelFunc
+		punchCtx, cancel = context.WithTimeout(ctx, passiveTimeout)
+		defer cancel()
+	} else if dualUnpredictable && !passive {
 		limit := dualNATPunchTimeout
 		if !publicDualPunch {
 			if len(local) == 0 {

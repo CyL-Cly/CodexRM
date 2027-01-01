@@ -136,6 +136,7 @@ func TestDirectFailureReasonClassification(t *testing.T) {
 		{"local candidate only", directFailureConnect, context.DeadlineExceeded, p2p.AttemptReport{Stage: p2p.ConnPunching, OfferedLocal: 1, Local: 1}, false, "punch_no_udp"},
 		{"passive timeout", directFailureConnect, context.DeadlineExceeded, p2p.AttemptReport{Stage: p2p.ConnPunching, Passive: true, Cause: "context deadline exceeded"}, false, "passive_timeout"},
 		{"passive short budget timeout", directFailureConnect, context.DeadlineExceeded, p2p.AttemptReport{Stage: p2p.ConnPunching, Passive: true}, false, "passive_timeout"},
+		{"passive after punch", directFailureConnect, context.DeadlineExceeded, p2p.AttemptReport{Stage: p2p.ConnTransport, Passive: true}, false, "quic_handshake"},
 		{"dual nat", directFailureConnect, p2p.ErrDualUnpredictableNAT, p2p.AttemptReport{Stage: p2p.ConnPunching}, false, protocol.P2PReasonDualUnpredictableNAT},
 		{"no peer candidate", directFailureConnect, p2p.ErrNoPeerCandidate, p2p.AttemptReport{Stage: p2p.ConnExchanging}, false, "no_peer_candidate"},
 		{"activation timeout", directFailureActivate, context.DeadlineExceeded, p2p.AttemptReport{Stage: p2p.ConnConnected}, false, "activation_timeout"},

@@ -101,11 +101,25 @@ func TestDirectRacesCandidatesAndUsesAlternateSocketForQUIC(t *testing.T) {
 	offerAgent.Candidates = []string{dead.String(), alt.LocalAddr().String()}
 	// The client initiates because its advertised mapping is unreachable.
 	offerClient.Candidates = nil
+	// Neither side needs speculative public probes. Even a stalled preflight
+	// must not interfere with the exact and passive paths.
+	for _, side := range []*Session{agent, client} {
+		side.preflight = func(context.Context) bool {
+			t.Error("unexpected preflight on exact or passive path")
+			return true
+		}
+	}
 	ready := make(chan struct{})
 	clientReady := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		link, err := agent.Connect(ctx, *offerClient, clientReady, func() error { close(ready); return nil })
+		const passiveTimeout = 300 * time.Millisecond
+		link, err := agent.ConnectWithPassiveTimeout(ctx, *offerClient, clientReady, func() error {
+			// Simulate a delayed RM ready frame after the UDP path is confirmed.
+			time.Sleep(passiveTimeout + 20*time.Millisecond)
+			close(ready)
+			return nil
+		}, passiveTimeout)
 		if err == nil {
 			defer link.Close()
 			if !link.UsesBoundSource() {

@@ -48,7 +48,7 @@ class DirectRetryTest {
         val retry = DirectRetry { it.first }
         var now = 100_000L
         val progression = listOf(
-            12_000L, 24_000L, 48_000L, 96_000L, 192_000L, 280_000L, 280_000L,
+            4_000L, 8_000L, 16_000L, 32_000L, 64_000L, 128_000L, 256_000L, 280_000L, 280_000L,
         )
         for ((index, delay) in progression.withIndex()) {
             retry.requested(now)
@@ -66,7 +66,7 @@ class DirectRetryTest {
         retry.requested(now + 1_000)
         now += 22_000
         retry.failed(now, wasConnected = false)
-        assertEquals(12_000L, retry.delay(now))
+        assertEquals(4_000L, retry.delay(now))
     }
 
     @Test
@@ -77,7 +77,7 @@ class DirectRetryTest {
             retry.requested(now)
             now += 21_000
             retry.failed(now, wasConnected = false)
-            val expected = if (index < 5) 15_000L shl index else 300_000L
+            val expected = if (index < 6) 5_000L shl index else 300_000L
             assertEquals(expected, retry.delay(now))
             now += retry.delay(now)!!
         }
@@ -103,7 +103,7 @@ class DirectRetryTest {
         assertEquals(0, retry.consecutiveFailures)
         // Only RM's per-WebSocket relay window remains (21s from requested()).
         assertEquals(19_000L, retry.delay(now + 2_000))
-        assertEquals(12_000L, retry.failed(now + 31_000, wasConnected = false).let { retry.delay(now + 31_000) })
+        assertEquals(4_000L, retry.failed(now + 31_000, wasConnected = false).let { retry.delay(now + 31_000) })
     }
 
     @Test
@@ -121,7 +121,7 @@ class DirectRetryTest {
         assertEquals(0, retry.consecutiveFailures)
         assertEquals(0L, retry.delay(checkAt))
         retry.failed(checkAt, wasConnected = false)
-        assertEquals(12_000L, retry.delay(checkAt))
+        assertEquals(4_000L, retry.delay(checkAt))
 
         val relayBound = DirectRetry()
         relayBound.requested(start)
@@ -210,13 +210,13 @@ class DirectRetryTest {
         retry.onRelayReplaced()
         assertNull(retry.delay(1_000))
         retry.onAgentAvailable()
-        assertEquals(23_000L, retry.delay(1_000))
+        assertEquals(21_000L, retry.delay(1_000))
 
         retry.requested(24_000)
         retry.suspendForMapping(25_000)
         retry.onRelayReplaced()
         retry.onAgentAvailable()
-        assertEquals(30_000L, retry.delay(25_000))
+        assertEquals(22_000L, retry.delay(25_000))
         retry.onManualRetry()
         assertEquals(0L, retry.delay(25_000))
     }
@@ -237,9 +237,9 @@ class DirectRetryTest {
         retry.requested(0)
         retry.failed(500, wasConnected = false) // No usable candidate.
 
-        assertEquals(3_000L, retry.delay(21_000))
-        assertEquals(1L, retry.delay(23_999))
-        assertEquals(0L, retry.delay(24_000))
+        assertEquals(1_000L, retry.delay(21_000))
+        assertEquals(1L, retry.delay(21_999))
+        assertEquals(0L, retry.delay(22_000))
         assertEquals(1, samples)
     }
 
@@ -250,13 +250,13 @@ class DirectRetryTest {
         retry.failed(9_400, wasConnected = false)
         retry.onRelayReplaced()
         retry.onAgentAvailable()
-        assertEquals(15_000L, retry.delay(9_400))
+        assertEquals(12_600L, retry.delay(9_400))
 
         retry.requested(24_400)
         retry.failed(44_400, wasConnected = false)
         retry.onRelayReplaced()
         assertEquals(2, retry.consecutiveFailures)
-        assertEquals(26_000L, retry.delay(48_400))
+        assertEquals(6_000L, retry.delay(48_400))
         retry.onNetworkChanged()
         assertEquals(0L, retry.delay(48_400))
     }

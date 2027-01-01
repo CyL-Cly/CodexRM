@@ -230,7 +230,7 @@ func directFailureReason(stage directFailureStage, err error, report p2p.Attempt
 		return "no_peer_candidate"
 	}
 	code := report.FailureCode()
-	if report.Passive && (errors.Is(err, context.DeadlineExceeded) || report.Cause == "context deadline exceeded" || code == "punch_no_udp") {
+	if report.Passive && report.Stage == p2p.ConnPunching && (errors.Is(err, context.DeadlineExceeded) || report.Cause == "context deadline exceeded" || code == "punch_no_udp") {
 		return "passive_timeout"
 	}
 	// With no peer endpoint and no probes sent, silence is not packet loss.
@@ -820,16 +820,9 @@ func (a *Agent) runDirectAttempt(relayCtx context.Context, app *appserver.Client
 		fail(directFailureOfferWait, err, report)
 		return
 	}
-	connectCtx := attempt
-	connectCancel := func() {}
-	if start.ClientInitiated && passiveTimeout > 0 && len(remote.Candidates) == 0 && len(remote.Local) == 0 {
-		// Pin-only mode waits for peer probes without sending its own. Once the
-		// peer has already sent its offer it should be probing immediately, so
-		// bound a silent peer stall instead of holding the pair for P2PAttempt.
-		connectCtx, connectCancel = context.WithTimeout(attempt, passiveTimeout)
-	}
-	link, err := prepared.Connect(connectCtx, remote, d.ready, func() error { return signal(protocol.P2P(protocol.P2PKindReady, d.id)) })
-	connectCancel()
+	link, err := prepared.ConnectWithPassiveTimeout(attempt, remote, d.ready, func() error {
+		return signal(protocol.P2P(protocol.P2PKindReady, d.id))
+	}, passiveTimeout)
 	if err != nil {
 		report := prepared.AttemptReport()
 		fail(directFailureConnect, err, report)

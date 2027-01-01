@@ -259,7 +259,8 @@ func TestDirectDiagStopLogFieldsAndPrivacy(t *testing.T) {
 	diagRequireFields(t, lines[0],
 		"outcome=stopped", "phase=exchanging", "by=client", "reason=user_cancelled",
 		"lan=false", "ipv6=true", "dualNAT=true",
-		"agent_cands=1", "client_cands=1", "agent_map=stable", "client_map=varies")
+		"agent_cands=1", "client_cands=1", "agent_map=stable", "client_map=varies",
+		"agent_forwarded=1", "client_forwarded=1", "passive=false")
 	durStr := diagFieldValue(t, lines[0], "dur_ms")
 	dur, err := strconv.ParseInt(durStr, 10, 64)
 	if err != nil || dur < 0 {
@@ -787,8 +788,23 @@ func TestCloseSocketsKeepsStoreOpen(t *testing.T) {
 	s.Close()
 }
 
+func TestPersistentDetachRecordsSuccessOnce(t *testing.T) {
+	buf := captureDiagLogs(t)
+	s, agent, client := diagPairFixture(t)
+	pair := diagBeginPair(t, s, agent, client)
+	pair.persistent = true
+	diagAdvanceToActive(t, s, agent, client, pair)
+	s.detachDirect(client)
+	s.detachDirect(client)
+	lines := diagEndLines(buf.String(), pair.id)
+	if len(lines) != 1 || len(agent.send)+len(client.send) != 0 {
+		t.Fatalf("expected one local completion and no stops: %v", lines)
+	}
+	diagRequireFields(t, lines[0], "outcome=active", "reason=relay_detached")
+}
+
 func TestDirectPassiveOfferDeadline(t *testing.T) {
-	for _, name := range []string{"empty", "filtered", "earlier", "public", "local"} {
+	for _, name := range []string{"empty", "filtered", "earlier", "public", "local", "agent-first"} {
 		t.Run(name, func(t *testing.T) {
 			s, agent, client := diagPairFixture(t)
 			pair := diagBeginPair(t, s, agent, client)
@@ -803,20 +819,42 @@ func TestDirectPassiveOfferDeadline(t *testing.T) {
 			case "earlier":
 				pair.deadline = time.Now().Add(3 * time.Second)
 				offer.Candidates = nil
-			case "empty":
+			case "empty", "agent-first":
 				offer.Candidates = nil
 			}
 			original := pair.deadline
+			agentOffer := diagValidOffer(agent, pair.id, protocol.P2PMappingStable)
+			if name == "agent-first" {
+				diagSend(s, agent, client.clientID, agentOffer)
+			}
 			before := time.Now()
 			diagSend(s, client, "", offer)
+			if name != "agent-first" {
+				if !pair.deadline.Equal(original) {
+					t.Fatal("passive timer started before Agent supplied a probe target")
+				}
+				diagSend(s, agent, client.clientID, agentOffer)
+			}
 			after := time.Now()
 			diagFindSignal(t, diagDrain(agent), protocol.P2PKindOffer)
-			if name == "empty" || name == "filtered" {
+			if name == "empty" || name == "filtered" || name == "agent-first" {
 				if pair.deadline.Before(before.Add(12*time.Second)) || pair.deadline.After(after.Add(12*time.Second)) {
 					t.Fatalf("passive window = %v, want 12s", pair.deadline.Sub(before))
 				}
+				short := pair.deadline
+				diagSend(s, client, "", protocol.P2P(protocol.P2PKindReady, pair.id))
+				if !pair.deadline.Equal(short) {
+					t.Fatal("client alone released passive limit")
+				}
 			} else if !pair.deadline.Equal(original) {
 				t.Fatalf("deadline changed by %v", pair.deadline.Sub(original))
+			}
+			diagSend(s, agent, client.clientID, protocol.P2P(protocol.P2PKindReady, pair.id))
+			if !pair.deadline.Equal(original) {
+				t.Fatal("confirmed path did not retain the original attempt deadline")
+			}
+			if name == "filtered" && (pair.clientCands != 1 || pair.clientForwarded != 0 || !pair.passive) {
+				t.Fatal("filtered peer was not recorded as passive")
 			}
 		})
 	}

@@ -79,10 +79,12 @@ internal class DirectRetry(private val pickJitter: (LongRange) -> Long = { it.ra
 
     private companion object {
         const val RELAY_WINDOW_MS = 20_000L
-        const val INITIAL_BACKOFF_MS = 12_000L
+        // Give transient failures two early retries. RM's begin window
+        // still applies, and sustained failures back off to five minutes.
+        const val INITIAL_BACKOFF_MS = 4_000L
         const val MAX_BASE_BACKOFF_MS = 280_000L // Leave room for jitter even at the cap.
         const val MAX_BACKOFF_MS = 300_000L
-        const val MAX_BACKOFF_SHIFT = 5
+        const val MAX_BACKOFF_SHIFT = 7
         const val MAX_TRACKED_FAILURES = 30
     }
 }

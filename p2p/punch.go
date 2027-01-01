@@ -135,10 +135,11 @@ func expandedTargets(exact []netip.AddrPort, step, budget int, hints map[netip.A
 			}
 		}
 	}
-	// Keep small port drifts ahead of random draws without letting many
-	// candidates multiply the delay. Pool and step guesses keep their priority.
-	nearLimit = min(nearLimit, len(seen)+min(64*len(ips), 128))
-	for d := 1; d <= 16 && len(seen) < nearLimit; d++ {
+	// Keep the short head start for small drifts. Interleave the remaining
+	// neighborhood with random draws so offsets 17..64 still get a turn.
+	headLimit := min(nearLimit, len(seen)+min(64*len(ips), 128))
+	tail := len(out)
+	for d := 1; d <= 64 && len(seen) < nearLimit; d++ {
 		for _, a := range exact {
 			if !canExpand(a.Addr()) {
 				continue
@@ -146,17 +147,27 @@ func expandedTargets(exact []netip.AddrPort, step, budget int, hints map[netip.A
 			for _, port := range [...]int{int(a.Port()) + d, int(a.Port()) - d} {
 				if port >= minPort && port <= 65535 && len(seen) < nearLimit {
 					add(netip.AddrPortFrom(a.Addr(), uint16(port)))
+					if d <= 16 && len(seen) <= headLimit {
+						tail = len(out)
+					}
 				}
 			}
 		}
 	}
+	// Reserve the neighbors in seen so random draws cannot duplicate them.
+	neighbors := slices.Clone(out[tail:])
+	out = out[:tail]
 	for len(seen) < budget {
 		p := uint16(minPort + rand.IntN(65536-minPort))
+		before := len(out)
 		for _, ip := range ips {
 			add(netip.AddrPortFrom(ip, p))
 		}
+		n := min(len(out)-before, len(neighbors))
+		out = append(out, neighbors[:n]...)
+		neighbors = neighbors[n:]
 	}
-	return out
+	return append(out, neighbors...)
 }
 
 type probe struct {
@@ -396,7 +407,7 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 			}
 		}()
 	}
-	// Start readers before any blocking preflight so early peer probes are drained and counted.
+	// Drain early peer probes while building the plans.
 	order := s.rankedPaths()
 	pathSockets := len(order)
 	for _, i := range order {
@@ -404,16 +415,6 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 			listen(i, s.sockets[i])
 		}
 	}
-	blockedOutbound := false
-	if s.preflight && !s.disableFullPunch && ctx.Err() == nil {
-		blockedOutbound = outboundBlocked(ctx)
-		if blockedOutbound {
-			s.disableFullPunch = true
-		}
-	}
-	s.stateMu.Lock()
-	s.report.OutboundBlocked = blockedOutbound
-	s.stateMu.Unlock()
 	send := func(socket int, kind byte, dst netip.AddrPort) {
 		if socket < 0 || socket >= len(s.sockets) || s.sockets[socket] == nil {
 			writeErrs++
@@ -492,6 +493,16 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 	if exactFor > 0 {
 		growAfter = publicAfter.Add(exactFor)
 	}
+	// Preflight gates only speculative probes and additional source ports.
+	// Never hold up exact, LAN or authenticated inbound traffic on TCP DNS.
+	var preflight <-chan bool
+	if s.preflight != nil && (len(plans) > 0 || (len(growPaths) > 0 && len(growTargets) > 0)) {
+		checkCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		result := make(chan bool, 1)
+		preflight = result
+		go func() { result <- s.preflight(checkCtx) }()
+	}
 	nextGrow := 0
 	// A candidate is only nominated after a confirm from that endpoint. Keep
 	// probing meanwhile so a half-open pair cannot starve the other candidates.
@@ -501,6 +512,15 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 		select {
 		case <-ctx.Done():
 			return -1, netip.AddrPort{}, fmt.Errorf("%w (sockets=%d): %w", ErrUDPPunch, len(s.sockets), ctx.Err())
+		case blocked := <-preflight:
+			preflight = nil
+			if blocked {
+				plans, growPaths = nil, nil
+				perSourceReplies = false
+				s.stateMu.Lock()
+				s.report.OutboundBlocked = true
+				s.stateMu.Unlock()
+			}
 		case e := <-events:
 			now := time.Now()
 			// LAN head start delays new public pings only; never drop an
@@ -576,6 +596,9 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 					}
 				}
 				nextPrimary = now.Add(publicRetry)
+			}
+			if preflight != nil {
+				continue
 			}
 			probePlans(plans, &nextPlan, now, send)
 			if len(growTargets) == 0 || now.Before(growAfter) {

@@ -164,7 +164,7 @@ func nativeConnectFailureReason(err error, report p2p.AttemptReport, canceled bo
 	if errors.Is(err, p2p.ErrNoPeerCandidate) {
 		return "no_peer_candidate"
 	}
-	if report.Passive && (errors.Is(err, context.DeadlineExceeded) || report.Cause == "context deadline exceeded" || report.FailureCode() == "punch_no_udp") {
+	if report.Passive && report.Stage == p2p.ConnPunching && (errors.Is(err, context.DeadlineExceeded) || report.Cause == "context deadline exceeded" || report.FailureCode() == "punch_no_udp") {
 		return "passive_timeout"
 	}
 	if code := sanitizeNativeReason(report.FailureCode()); code != "" {

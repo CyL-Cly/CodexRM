@@ -31,10 +31,13 @@ type directPair struct {
 	id                                                                  string
 	agent                                                               *peer
 	startedAt, deadline                                                 time.Time
+	attemptDeadline                                                     time.Time // saved only while the passive probe cap applies
 	agentTicket, clientTicket                                           string
 	lan, ipv6, clientInitiated, persistent, dualNATPunch                bool
 	agentOffer, clientOffer, agentReady, clientReady, requested, active bool
 	agentCands, clientCands, agentLocal, clientLocal                    int
+	agentForwarded, clientForwarded                                     int
+	passive                                                             bool
 	agentMapping, clientMapping                                         string
 }
 
@@ -121,7 +124,7 @@ func p2pMappingLabel(mapping string) string {
 // codes, since arbitrary alphanumeric identifiers pass sanitizeP2PReason.
 func p2pStatsReason(reason string) string {
 	switch reason {
-	case "agent_stop", "client_stop", "server_stop", "agent_disconnect", "client_disconnect", "expired",
+	case "agent_stop", "client_stop", "server_stop", "agent_disconnect", "client_disconnect", "expired", "relay_detached",
 		"invalid_offer", "agent_candidate_unverified", "client_candidate_unverified", "no_peer_candidate",
 		"prepare", "prepare_failed", "offer_send_failed", "offer_send_timeout", "offer_timeout", "peer_offer_timeout",
 		"negotiate_failed", "negotiate_canceled", "superseded_by_start", "pin_verify_failed", "signal_send_failed",
@@ -301,6 +304,9 @@ func (s *Server) detachDirect(client *peer) {
 	}
 	if pair.independent() {
 		client.direct = nil
+		// A persistent link outlives RM. Count the successful negotiation
+		// without sending either endpoint a stop.
+		pair.recordEnd(time.Now(), "active", "server", "relay_detached")
 		return
 	}
 	now := time.Now()
@@ -396,21 +402,26 @@ func (s *Server) endDirect(client *peer, by, reason, wireReason string) {
 		}
 	}
 
-	durMs := int64(0)
-	if !pair.startedAt.IsZero() && now.After(pair.startedAt) {
-		durMs = now.Sub(pair.startedAt).Milliseconds()
-	}
-	log.Printf("p2p end id=%s outcome=%s phase=%s by=%s reason=%s dur_ms=%d lan=%t ipv6=%t dualNAT=%t agent_cands=%d client_cands=%d agent_map=%s client_map=%s",
-		pair.id, outcome, pair.phase(), logBy, logReason, durMs, pair.lan, pair.ipv6, pair.dualNATPunch,
-		pair.agentCands, pair.clientCands, p2pMappingLabel(pair.agentMapping), p2pMappingLabel(pair.clientMapping))
-	if summary, ok := directStats.recordEnd(outcome, logReason, pair.agentMapping, pair.clientMapping); ok {
-		log.Print(summary)
-	}
+	pair.recordEnd(now, outcome, logBy, logReason)
 
 	stop := protocol.P2P(protocol.P2PKindStop, pair.id)
 	stop.Reason = wireReason
 	s.sendDirect(pair.agent, client, stop)
 	s.sendDirect(client, client, stop)
+}
+
+func (pair *directPair) recordEnd(now time.Time, outcome, logBy, logReason string) {
+	durMs := int64(0)
+	if !pair.startedAt.IsZero() && now.After(pair.startedAt) {
+		durMs = now.Sub(pair.startedAt).Milliseconds()
+	}
+	log.Printf("p2p end id=%s outcome=%s phase=%s by=%s reason=%s dur_ms=%d lan=%t ipv6=%t dualNAT=%t agent_cands=%d client_cands=%d agent_map=%s client_map=%s agent_forwarded=%d client_forwarded=%d passive=%t",
+		pair.id, outcome, pair.phase(), logBy, logReason, durMs, pair.lan, pair.ipv6, pair.dualNATPunch,
+		pair.agentCands, pair.clientCands, p2pMappingLabel(pair.agentMapping), p2pMappingLabel(pair.clientMapping),
+		pair.agentForwarded, pair.clientForwarded, pair.passive)
+	if summary, ok := directStats.recordEnd(outcome, logReason, pair.agentMapping, pair.clientMapping); ok {
+		log.Print(summary)
+	}
 }
 
 func directAlive(p *peer, now time.Time) bool {
@@ -688,16 +699,21 @@ func (s *Server) handleDirect(p *peer, env protocol.Envelope) {
 				s.stopDirectWithReason(client, reason)
 				return
 			}
-			// Allow the passive Agent to receive the probe without reserving
-			// a slot for the full attempt if the client never reaches it.
-			if limit := now.Add(12 * time.Second); pair.deadline.After(limit) {
-				pair.deadline = limit
-			}
+			pair.passive = true
 		}
 		if p == agent {
 			pair.agentOffer = true
+			pair.agentForwarded = len(forward.Candidates)
 		} else {
 			pair.clientOffer = true
+			pair.clientForwarded = len(forward.Candidates)
+		}
+		// The client can only probe after receiving the Agent's offer.
+		if pair.passive && pair.agentOffer && pair.clientOffer {
+			if limit := now.Add(12 * time.Second); pair.deadline.After(limit) {
+				pair.attemptDeadline = pair.deadline
+				pair.deadline = limit
+			}
 		}
 	case protocol.P2PKindReady:
 		if !pair.agentOffer || !pair.clientOffer {
@@ -708,6 +724,12 @@ func (s *Server) handleDirect(p *peer, env protocol.Envelope) {
 				return
 			}
 			pair.agentReady = true
+			// The Agent confirmed a UDP path. Give QUIC and activation
+			// the remainder of the original attempt, never a new window.
+			if !pair.attemptDeadline.IsZero() {
+				pair.deadline = pair.attemptDeadline
+				pair.attemptDeadline = time.Time{}
+			}
 		} else {
 			if pair.clientReady {
 				return

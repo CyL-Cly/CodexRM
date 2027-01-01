@@ -19,3 +19,19 @@ Web 从 `web/` 提供，不需要 npm 构建。工作区沿用 Android 端的深
 网页/PWA 的前端更新由用户点击确认。对话生成中也可以更新，更新后会重连并尝试打开原会话，保留文本草稿；只有消息正在发送、尚未确认时需要稍等。这不会重启电脑 Agent。
 
 参见[主仓库构建与发布说明](../README.md#源码与发布)。
+
+## 排查公网直连
+
+在 RM 的 `p2p end` 日志里，`agent_cands` 和 `client_cands` 是两端上报的公网候选数量，`agent_forwarded` 和 `client_forwarded` 是 RM 校验后实际转发的公网候选数量。局域网地址单独处理。已建立的持久直连脱离中继时，RM 记录 `outcome=active reason=relay_detached`，表示协商成功。此时 `dur_ms` 只统计 RM 跟踪这次协商的时长。
+
+如果反复出现 `client_cands` 大于零、`client_forwarded=0` 和 `passive=true`，手机可能通过不同出口访问 WebSocket 和 UDP。此时 Agent 只能等手机主动发来通过会话校验的探测包。先检查 HTTPS 反向代理传递的来源地址，再检查 UDP 验证服务。仅凭 `passive_timeout` 无法判断是哪一段网络丢包。
+
+已配置业务 STUN 的 RM 可以启用 UDP 地址验证。下面的 systemd 示例使用文档保留地址，部署前需把 `203.0.113.10:3479` 换成实际可从公网访问的 UDP 地址和端口。
+
+```ini
+[Service]
+Environment=CODEXRM_P2P_VERIFY_LISTEN=0.0.0.0:3479
+Environment=CODEXRM_P2P_VERIFY_PUBLIC=203.0.113.10:3479
+```
+
+两项地址必须使用同一 IP 协议族。若 RM 位于 NAT 后，公网 UDP 端口需映射到监听端口。单台 RM 可使用进程自动生成的临时密钥。启用后，用不同出口的配对设备复测，检查转发数量和 `active` 记录。验证回执只证明该 UDP 地址属于本次会话，公网直连仍取决于双方的 NAT 和防火墙。
