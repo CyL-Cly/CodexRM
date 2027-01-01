@@ -181,7 +181,7 @@ func staticResponseHeaders(w http.ResponseWriter, r *http.Request) {
 	case path == "/sw.js":
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Service-Worker-Allowed", "/")
-	case path == "/favicon.ico", path == "/robots.txt":
+	case path == "/favicon.ico", path == "/robots.txt", path == "/apple-touch-icon.png":
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 	case path == "/release-history.json":
 		w.Header().Set("Cache-Control", "no-cache")
@@ -228,6 +228,7 @@ func (s *Server) Handler() http.Handler {
 	}
 	mux.HandleFunc("GET /api/v1/health", health)
 	mux.HandleFunc("GET /healthz", health)
+	mux.HandleFunc("GET /health", health)
 	mux.HandleFunc("POST /api/v1/agent/enroll", enroll)
 	mux.HandleFunc("POST /api/v1/agent/pair", pair)
 	mux.HandleFunc("GET /api/v1/agent/pair/status", s.pairStatus)

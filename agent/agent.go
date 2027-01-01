@@ -19,6 +19,7 @@ import (
 	"github.com/gorilla/websocket"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -57,6 +58,13 @@ type httpStatusError struct{ status int }
 
 func (e *httpStatusError) Error() string { return fmt.Sprintf("HTTP %d", e.status) }
 
+func isRelayTLSError(err error) bool {
+	return errors.As(err, new(x509.UnknownAuthorityError)) || errors.As(err, new(*x509.UnknownAuthorityError)) ||
+		errors.As(err, new(x509.CertificateInvalidError)) || errors.As(err, new(*x509.CertificateInvalidError)) ||
+		errors.As(err, new(x509.HostnameError)) || errors.As(err, new(*x509.HostnameError)) ||
+		errors.As(err, new(tls.RecordHeaderError)) || errors.As(err, new(*tls.RecordHeaderError))
+}
+
 func connectionAdvice(err error) string {
 	var codexErr *codexStartupError
 	if errors.As(err, &codexErr) {
@@ -75,11 +83,7 @@ func connectionAdvice(err error) string {
 	if errors.As(err, &dns) {
 		return "无法解析服务器域名；请检查服务器地址、DNS 设置和网络连接"
 	}
-	var unknownAuthority x509.UnknownAuthorityError
-	var certificateInvalid x509.CertificateInvalidError
-	var hostname x509.HostnameError
-	var recordHeader tls.RecordHeaderError
-	if errors.As(err, &unknownAuthority) || errors.As(err, &certificateInvalid) || errors.As(err, &hostname) || errors.As(err, &recordHeader) {
+	if isRelayTLSError(err) {
 		return "服务器 TLS 证书校验失败；请检查证书链、域名和系统时间，不要在公共终端跳过证书校验"
 	}
 	var network net.Error
@@ -125,6 +129,9 @@ type approval struct {
 }
 type Agent struct {
 	cfg            Config
+	httpClientOnce sync.Once
+	httpClient     *http.Client
+	relayRetry     relayBackoff // owned by the Run goroutine
 	desktopCloseMu sync.Mutex
 	mentionedFiles mentionedFileIndex
 	creds          creds
@@ -296,6 +303,20 @@ func (a *Agent) request(ctx context.Context, path string, input, output any) err
 	return a.requestMethod(ctx, "POST", path, input, output)
 }
 
+func (a *Agent) serverClient() *http.Client {
+	a.httpClientOnce.Do(func() {
+		transport := http.DefaultTransport
+		if t, ok := transport.(*http.Transport); ok {
+			t = t.Clone()
+			t.MaxIdleConnsPerHost = 4
+			t.DisableKeepAlives = false
+			transport = t
+		}
+		a.httpClient = &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	})
+	return a.httpClient
+}
+
 func (a *Agent) requestMethod(ctx context.Context, method, path string, input, output any) error {
 	raw, e := json.Marshal(input)
 	if e != nil {
@@ -311,7 +332,7 @@ func (a *Agent) requestMethod(ctx context.Context, method, path string, input, o
 	if path == "/api/v1/agent/enroll" {
 		req.Header.Set("X-Enrollment-Key", a.cfg.EnrollmentKey)
 	}
-	resp, e := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	resp, e := a.serverClient().Do(req)
 	if e != nil {
 		return e
 	}
@@ -400,7 +421,7 @@ func (a *Agent) ListDevices(ctx context.Context) ([]protocol.ClientInfo, error) 
 			req.Header.Set("If-None-Match", etag)
 			req.Header.Set(protocol.ClientsIfNoneMatchHeader, etag)
 		}
-		resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+		resp, err := a.serverClient().Do(req)
 		if err != nil {
 			return nil, err
 		}
@@ -467,25 +488,88 @@ func (a *Agent) RemoveDevice(ctx context.Context, clientID string) error {
 	return a.requestMethod(ctx, "DELETE", "/api/v1/agent/clients/"+url.PathEscape(clientID), nil, nil)
 }
 
+type relayBackoff struct {
+	base     time.Duration
+	failures int
+	lastErr  string
+	lastLog  time.Time
+}
+
+// Short-lived connections end a run of failed attempts, but only a stable
+// session resets the retry delay.
+func (b *relayBackoff) sessionEnded(uptime time.Duration) {
+	if uptime >= 30*time.Second {
+		*b = relayBackoff{}
+	}
+}
+
+func (b *relayBackoff) recovered() string {
+	if b.failures == 0 {
+		return ""
+	}
+	line := fmt.Sprintf("relay reconnected (failed attempts: %d)", b.failures)
+	*b = relayBackoff{base: b.base}
+	return line
+}
+
+func (b *relayBackoff) recordFailure(reason string, err error, now time.Time, sample float64) (time.Duration, string) {
+	b.failures++
+	b.base = min(time.Minute, max(3*time.Second, 2*b.base))
+	var floor time.Duration
+	if isRelayTLSError(err) {
+		floor = 30 * time.Second
+		b.base = max(b.base, floor)
+	}
+	// Apply ±20% jitter without crossing the TLS floor or the hard cap.
+	delay := b.base + time.Duration((2*sample-1)*float64(b.base/5))
+	delay = min(time.Minute, max(floor, delay))
+
+	message := fmt.Sprintf("%s: %v", reason, err)
+	if message == b.lastErr && now.Sub(b.lastLog) < time.Minute {
+		return delay, ""
+	}
+	b.lastErr, b.lastLog = message, now
+	return delay, fmt.Sprintf("%s; retry in %s (attempt %d)", message, delay.Round(time.Millisecond), b.failures)
+}
+
+func (a *Agent) waitRelayRetry(ctx context.Context, reason string, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	now := time.Now()
+	delay, line := a.relayRetry.recordFailure(reason, err, now, rand.Float64())
+	a.setConnection(Retrying, err, now.Add(delay))
+	if line != "" {
+		log.Print(line)
+	}
+	return sleepContext(ctx, delay)
+}
+
+func retryableEnrollmentError(err error) bool {
+	var status *httpStatusError
+	if errors.As(err, &status) {
+		return status.status >= 500 || status.status == http.StatusRequestTimeout || status.status == http.StatusTooManyRequests
+	}
+	var network net.Error
+	return errors.As(err, &network) || isRelayTLSError(err)
+}
+
 func (a *Agent) Run(ctx context.Context) error {
 	if err := a.migrateReplyPrompts(); err != nil {
 		log.Printf("clean up legacy reply prompts: %v", err)
 	}
+	a.relayRetry = relayBackoff{}
 	a.setConnection(Connecting, nil, time.Time{})
 	for {
 		e := a.ensureEnrolled(ctx)
 		if e == nil {
 			break
 		}
-		if _, dirty := a.credentials(); !dirty {
+		if _, dirty := a.credentials(); !dirty && !retryableEnrollmentError(e) {
 			return e
 		}
-		log.Printf("save renewed agent credentials: %v; retrying", e)
-		a.setConnection(Retrying, e, time.Now().Add(3*time.Second))
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(3 * time.Second):
+		if err := a.waitRelayRetry(ctx, "enroll agent", e); err != nil {
+			return err
 		}
 	}
 	if !a.cfg.NoAutoPair {
@@ -551,12 +635,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}()
 		for appCtx.Err() == nil {
 			if e = a.ensureEnrolled(appCtx); e != nil {
-				log.Printf("renew agent registration: %v", e)
-				a.setConnection(Retrying, e, time.Now().Add(3*time.Second))
-				select {
-				case <-appCtx.Done():
-				case <-time.After(3 * time.Second):
-				}
+				a.waitRelayRetry(appCtx, "renew agent registration", e)
 				continue
 			}
 			credential, _ := a.credentials()
@@ -570,17 +649,12 @@ func (a *Agent) Run(ctx context.Context) error {
 				current, _ := a.credentials()
 				if current.Token == credential.Token {
 					if enrollErr := a.enrollLocked(appCtx, current, true); enrollErr != nil {
-						log.Printf("recover agent registration: %v", enrollErr)
+						e = fmt.Errorf("%w; recover agent registration: %w", e, enrollErr)
 					}
 				}
 				a.enrollMu.Unlock()
 			}
-			log.Printf("relay disconnected: %v; retry in 3s", e)
-			a.setConnection(Retrying, e, time.Now().Add(3*time.Second))
-			select {
-			case <-appCtx.Done():
-			case <-time.After(3 * time.Second):
-			}
+			a.waitRelayRetry(appCtx, "relay disconnected", e)
 		}
 		a.providerApp.Store(nil)
 		stop()
@@ -711,12 +785,18 @@ func (a *Agent) write(conn *websocket.Conn, env protocol.Envelope) error {
 	return a.writeRelayFrame(conn, frame)
 }
 
+func isClosedRelayWrite(err error) bool {
+	return errors.Is(err, net.ErrClosed) || (err != nil && strings.Contains(err.Error(), "use of closed network connection"))
+}
+
 func (a *Agent) writeRelayFrame(conn *websocket.Conn, frame []byte) error {
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
 	_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	if err := conn.WriteMessage(websocket.TextMessage, frame); err != nil {
-		log.Printf("relay write: %v", err)
+		if !isClosedRelayWrite(err) {
+			log.Printf("relay write: %v", err)
+		}
 		_ = conn.Close()
 		return err
 	}
@@ -859,6 +939,8 @@ func (a *Agent) session(appCtx context.Context, app *appserver.Client) error {
 		wsMode = lanWSPushCapable
 	}
 	a.wsPushState.Store(wsMode)
+	connectedAt := time.Now()
+	defer func() { a.relayRetry.sessionEnded(time.Since(connectedAt)) }()
 	a.setConnection(Connected, nil, time.Time{})
 	a.refreshLANAuthorization()
 	defer func() {
@@ -886,7 +968,11 @@ func (a *Agent) session(appCtx context.Context, app *appserver.Client) error {
 		secured = newEncryptedRelay(a, conn)
 	}
 	go a.writeEncryptedRelayEvents(ctx, events, secured)
-	log.Printf("relay connected as %s (%s)", credentials.AgentID, a.cfg.Name)
+	if line := a.relayRetry.recovered(); line != "" {
+		log.Print(line)
+	} else {
+		log.Printf("relay connected as %s (%s)", credentials.AgentID, a.cfg.Name)
+	}
 	hello := protocol.P2P(protocol.P2PKindHello, "")
 	hello.LAN = true
 	hello.DualNATPunch = true
