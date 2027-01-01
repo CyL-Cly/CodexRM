@@ -365,6 +365,9 @@ func (h *Host) setEndpoint(input agentcontrol.Endpoint, allowFileManagement *boo
 		return err
 	}
 	h.mu.Lock()
+	if cfg.Server != h.config.Server {
+		h.lastConnectedAt = nil
+	}
 	h.config = cfg
 	if h.generationCancel != nil {
 		h.generationCancel() // Revoke the previous policy and close its direct sessions.

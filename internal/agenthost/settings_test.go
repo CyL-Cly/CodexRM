@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/CyL-Cly/CodexRM/agent"
+	"github.com/CyL-Cly/CodexRM/internal/agentcontrol"
 	"github.com/CyL-Cly/CodexRM/internal/clientconfig"
 	"github.com/CyL-Cly/CodexRM/internal/release"
 	"github.com/CyL-Cly/CodexRM/protocol"
@@ -248,6 +249,29 @@ func TestSettingsSaveFailureDoesNotApplyAndServerChangeClearsOldKey(t *testing.T
 	cfg, err = clientconfig.Load(h.path)
 	if err != nil || cfg.EnrollmentKey != "new-secret" {
 		t.Fatal("blank form erased the saved key")
+	}
+}
+
+func TestSettingsLastConnectedAtBelongsToCurrentServer(t *testing.T) {
+	const server = "http://127.0.0.1:1"
+	h, err := New(filepath.Join(t.TempDir(), "connection.json"), "", clientconfig.Connection{Server: server}, agent.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.ctx = t.Context()
+	last := time.Unix(123, 0).UTC()
+	h.lastConnectedAt = &last
+	if err := h.setEndpoint(agentcontrol.Endpoint{Server: server}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.Status().LastConnectedAt; got == nil || !got.Equal(last) {
+		t.Fatal("saving the same server discarded its connection history")
+	}
+	if err := h.setEndpoint(agentcontrol.Endpoint{Server: "http://127.0.0.1:2"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if h.Status().LastConnectedAt != nil {
+		t.Fatal("new server inherited the previous server's connection time")
 	}
 }
 

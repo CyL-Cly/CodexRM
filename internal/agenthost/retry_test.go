@@ -51,7 +51,7 @@ func TestConnectionRetryTrackerScheduleDedupReminderAndRecovery(t *testing.T) {
 	}
 
 	line, ok := tr.recovered()
-	if !ok || !strings.Contains(line, "recovered after 12 failed attempts") || !strings.Contains(line, "duplicate errors suppressed") {
+	if !ok || line != "recovered after 12 failed attempts (7 duplicate errors suppressed)" {
 		t.Fatalf("unexpected recovery message: %q ok=%v", line, ok)
 	}
 	if _, ok := tr.recovered(); ok {
@@ -269,7 +269,9 @@ func newFailingOrRelayServer(t *testing.T, healthy *atomic.Bool) *httptest.Serve
 	h := s.Handler()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !healthy.Load() {
-			http.Error(w, "relay offline for test", http.StatusServiceUnavailable)
+			// Agent.Run retries 5xx internally. A rejected request reaches
+			// the host retry loop and its injected clock.
+			http.Error(w, "enrollment rejected for test", http.StatusBadRequest)
 			return
 		}
 		h.ServeHTTP(w, r)
@@ -381,7 +383,7 @@ func TestRunConnectionBackoffNextRetryAtDedupRecoveryAndReconfigure(t *testing.T
 			recoveries++
 		case strings.Contains(l, "still failing after 6 attempts"):
 			reminders++
-		case strings.Contains(l, "agent connection: ") && strings.Contains(l, "503"):
+		case strings.Contains(l, "agent connection: ") && strings.Contains(l, "400"):
 			plainLogs++
 		default:
 			t.Errorf("unexpected log line: %q", l)
@@ -394,7 +396,7 @@ func TestRunConnectionBackoffNextRetryAtDedupRecoveryAndReconfigure(t *testing.T
 
 func TestRunConnectionRealTimerCancelAndReconfigureResets(t *testing.T) {
 	t.Run("real 3s timer cancelled immediately", func(t *testing.T) {
-		var healthy atomic.Bool // stays false: server always returns 503
+		var healthy atomic.Bool // stays false: enrollment is always rejected
 		ts := newFailingOrRelayServer(t, &healthy)
 		base := agent.Config{Mock: true, Cwd: t.TempDir(), DataDir: t.TempDir()}
 		h, err := New(filepath.Join(t.TempDir(), "connection.json"), "", clientconfig.Connection{Server: ts.URL}, base)
@@ -487,7 +489,7 @@ func TestRunConnectionRealTimerCancelAndReconfigureResets(t *testing.T) {
 			return delays, logs
 		}
 
-		ctx1, cancel1 := context.WithCancel(context.Background())
+		ctx1, cancel1 := context.WithTimeout(context.Background(), 10*time.Second)
 		d1, l1 := runGeneration(ctx1, 7, 3)
 		cancel1()
 		if fmt.Sprint(d1) != fmt.Sprint([]time.Duration{3 * time.Second, 3 * time.Second, 6 * time.Second}) {
@@ -505,7 +507,7 @@ func TestRunConnectionRealTimerCancelAndReconfigureResets(t *testing.T) {
 		h.generationCancel = nil
 		h.mu.Unlock()
 
-		ctx2, cancel2 := context.WithCancel(context.Background())
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel2()
 		d2, l2 := runGeneration(ctx2, 8, 1)
 		cancel2()

@@ -474,12 +474,12 @@ func (t *connectionRetryTracker) recordFailure(key string, now time.Time) (delay
 		return delay, true, false
 	}
 	t.sinceLog++
-	t.totalSuppressed++
 	if t.sinceLog >= connectionRetryLogEvery || now.Sub(t.lastLogAt) >= connectionRetryLogInterval {
 		t.sinceLog = 0
 		t.lastLogAt = now
 		return delay, true, true
 	}
+	t.totalSuppressed++
 	return delay, false, false
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"github.com/CyL-Cly/CodexRM/internal/appserver"
@@ -12,16 +13,77 @@ import (
 
 const workspaceDiffLimit = 512 << 10
 
+var errWorkspaceDiffTooLarge = errors.New("改动内容超过 512 KiB，请在电脑端查看")
+
+type workspaceDiffFile struct {
+	Path    string `json:"path"`
+	Added   int    `json:"added"`
+	Deleted int    `json:"deleted"`
+	Binary  bool   `json:"binary"`
+}
+
+type workspaceDiffSummary struct {
+	Files     int `json:"files"`
+	Added     int `json:"added"`
+	Deleted   int `json:"deleted"`
+	Untracked int `json:"untracked"`
+}
+
+// Git terminates paths with NUL under -z. Only the first two tabs are
+// separators; tabs and newlines in the path are literal.
+func parseWorkspaceNumstat(raw string) ([]workspaceDiffFile, error) {
+	invalid := errors.New("无法解析 Git 改动统计")
+	files := make([]workspaceDiffFile, 0)
+	for raw != "" {
+		record, rest, ok := strings.Cut(raw, "\x00")
+		added, tail, hasAdded := strings.Cut(record, "\t")
+		deleted, path, hasDeleted := strings.Cut(tail, "\t")
+		if !ok || !hasAdded || !hasDeleted {
+			return nil, invalid
+		}
+		raw = rest
+		if path == "" {
+			// Renames and copies carry two more paths. Show the destination.
+			source, rest, ok := strings.Cut(raw, "\x00")
+			if !ok || source == "" {
+				return nil, invalid
+			}
+			path, raw, ok = strings.Cut(rest, "\x00")
+			if !ok || path == "" {
+				return nil, invalid
+			}
+		}
+		file := workspaceDiffFile{Path: path, Binary: added == "-" && deleted == "-"}
+		if !file.Binary {
+			var err error
+			if file.Added, err = strconv.Atoi(added); err != nil || file.Added < 0 {
+				return nil, invalid
+			}
+			if file.Deleted, err = strconv.Atoi(deleted); err != nil || file.Deleted < 0 {
+				return nil, invalid
+			}
+		}
+		files = append(files, file)
+	}
+	return files, nil
+}
+
 type workspaceDiffBuffer struct {
-	buffer   bytes.Buffer
-	overflow bool
+	buffer         bytes.Buffer
+	overflow       bool
+	allowTruncated bool
 }
 
 func (b *workspaceDiffBuffer) Write(p []byte) (int, error) {
 	remaining := workspaceDiffLimit - b.buffer.Len()
 	if len(p) > remaining {
 		b.overflow = true
-		return 0, errors.New("改动内容超过 512 KiB，请在电脑端查看")
+		if !b.allowTruncated {
+			return 0, errWorkspaceDiffTooLarge
+		}
+		// Drain the rest without retaining it so Git can report real errors.
+		b.buffer.Write(p[:remaining])
+		return len(p), nil
 	}
 	return b.buffer.Write(p)
 }
@@ -39,39 +101,77 @@ func (a *Agent) workspaceDiff(ctx context.Context, app *appserver.Client, params
 		cmd.Dir = path
 		return cmd
 	}
-	diffArgs := []string{"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--relative"}
-	if run("rev-parse", "--verify", "HEAD").Run() == nil {
-		diffArgs = append(diffArgs, "HEAD")
-	} else {
-		// Hash without writing any object. Git recognizes its empty tree for
-		// either the SHA-1 or SHA-256 object format.
-		empty, err := run("hash-object", "-t", "tree", "--stdin").Output()
-		if err != nil {
-			return nil, errors.New("无法读取 Git 空树")
-		}
-		diffArgs = append(diffArgs, strings.TrimSpace(string(empty)))
-	}
-	var output workspaceDiffBuffer
-	cmd := run(append(diffArgs, "--", ".")...)
-	cmd.Stdout = &output
-	if err := cmd.Run(); err != nil {
-		if output.overflow {
-			return nil, errors.New("改动内容超过 512 KiB，请在电脑端查看")
-		}
+	base, err := run("rev-parse", "--verify", "HEAD").Output()
+	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("无法读取 Git 改动，请检查此工作区及电脑上的 Git")
+		// Hash without writing any object. Git recognizes its empty tree for
+		// either the SHA-1 or SHA-256 object format.
+		base, err = run("hash-object", "-t", "tree", "--stdin").Output()
+		if err != nil {
+			return nil, errors.New("无法读取 Git 空树")
+		}
+	}
+	diff := func(flags ...string) *exec.Cmd {
+		args := []string{"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--relative"}
+		args = append(args, flags...)
+		return run(append(args, strings.TrimSpace(string(base)), "--", ".")...)
+	}
+	result := make(map[string]any)
+	summaryOnly, _ := params["summaryOnly"].(bool)
+	if !summaryOnly {
+		allowTruncated, _ := params["allowTruncated"].(bool)
+		output := workspaceDiffBuffer{allowTruncated: allowTruncated}
+		cmd := diff()
+		cmd.Stdout = &output
+		if err := cmd.Run(); err != nil {
+			if output.overflow && !allowTruncated {
+				return nil, errWorkspaceDiffTooLarge
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, errors.New("无法读取 Git 改动，请检查此工作区及电脑上的 Git")
+		}
+		patch := output.buffer.String()
+		if output.overflow {
+			patch = strings.ToValidUTF8(patch[:strings.LastIndexByte(patch, '\n')+1], "?")
+			result["truncated"] = true
+		}
+		result["diff"] = patch
+	}
+	stats, err := diff("--numstat", "-z").Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("无法读取 Git 改动统计，请检查此工作区及电脑上的 Git")
+	}
+	files, err := parseWorkspaceNumstat(string(stats))
+	if err != nil {
+		return nil, err
 	}
 	var untracked workspaceDiffBuffer
-	cmd = run("ls-files", "--others", "--exclude-standard", "-z", "--", ".")
+	cmd := run("ls-files", "--others", "--exclude-standard", "-z", "--", ".")
 	cmd.Stdout = &untracked
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, errors.New("无法读取未跟踪文件，或文件列表过大")
 	}
 	names := strings.Split(strings.TrimSuffix(untracked.buffer.String(), "\x00"), "\x00")
 	if len(names) == 1 && names[0] == "" {
 		names = nil
 	}
-	return map[string]any{"diff": output.buffer.String(), "untracked": names}, nil
+	summary := workspaceDiffSummary{Files: len(files), Untracked: len(names)}
+	for _, file := range files {
+		summary.Added += file.Added
+		summary.Deleted += file.Deleted
+	}
+	result["summary"] = summary
+	result["files"] = files
+	result["untracked"] = names
+	return result, nil
 }
