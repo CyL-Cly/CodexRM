@@ -19,33 +19,13 @@ const (
 	sandboxImageRoot        = "/mnt/data"
 )
 
-// Relayed previews never inherit the unrestricted, direct-only file management
-// permission. The file must be referenced by Codex in this thread and stay
-// inside its real workspace or the fixed local sandbox output directory.
+// Relayed previews never inherit the direct-only file management permission.
 func (a *Agent) readRelayHistoryImage(ctx context.Context, app *appserver.Client, params map[string]any, artifacts string) (any, error) {
-	thread, _ := params["threadId"].(string)
-	path, _ := params["path"].(string)
-	path = mentionedPathKey(path)
-	if app == nil || !a.supportsDirectFiles() || params["scope"] == "computer" || path == "" || !a.mentionedFiles.containsImage(thread, path) {
+	result, err := a.readMentionedImage(ctx, app, params, artifacts)
+	if err == errFileNotMentioned {
 		return nil, fmt.Errorf("只能预览当前会话中 Codex 引用的图片")
 	}
-	if filepath.IsAbs(artifacts) && filepath.IsAbs(path) && pathInside(artifacts, path) {
-		// Do not let a symlink reconfigure the allowed output root.
-		base, err := filepath.EvalSymlinks(artifacts)
-		if err != nil || base != artifacts {
-			return nil, fmt.Errorf("无法打开图片输出目录")
-		}
-		rel, err := localDirectFilePath(base, path)
-		if err != nil || rel == "." {
-			return nil, fmt.Errorf("无效的图片路径")
-		}
-		return a.readRootedImage(base, rel, params)
-	}
-	base, rel, err := threadWorkspaceFile(ctx, app, thread, path)
-	if err != nil {
-		return nil, fmt.Errorf("图片不在会话工作目录或图片输出目录内")
-	}
-	return a.readRootedImage(base, rel, params)
+	return result, err
 }
 
 func (a *Agent) remoteImage(ctx context.Context, app *appserver.Client, params map[string]any) (any, error) {
@@ -59,8 +39,23 @@ func (a *Agent) readMentionedImage(ctx context.Context, app *appserver.Client, p
 	thread, _ := params["threadId"].(string)
 	path, _ := params["path"].(string)
 	path = mentionedPathKey(path)
-	if app == nil || !a.supportsDirectFiles() || params["scope"] == "computer" || path == "" || !a.mentionedFiles.containsImage(thread, path) {
+	mentioned, toolPath := a.mentionedFiles.imageReferences(thread, path)
+	if app == nil || !a.supportsDirectFiles() || params["scope"] == "computer" || path == "" || !mentioned {
 		return nil, errFileNotMentioned
+	}
+	// Native Codex generation stores outputs separately from the workspace.
+	// Open from CODEX_HOME so that the output and thread directories are both
+	// checked for links. Never build a filesystem path from the peer's thread ID.
+	if home := localCodexHome(); home != "" && filepath.IsAbs(path) {
+		outputs := filepath.Join(home, "generated_images")
+		if pathInside(outputs, path) {
+			rel, err := localDirectFilePath(outputs, path)
+			id, _, ok := strings.Cut(rel, string(filepath.Separator))
+			if err != nil || !ok || id != thread {
+				return nil, errFileNotMentioned
+			}
+			return a.readRootedImage(home, filepath.Join("generated_images", rel), params)
+		}
 	}
 	if filepath.IsAbs(artifacts) && filepath.IsAbs(path) && pathInside(artifacts, path) {
 		// Do not let a symlink reconfigure the allowed output root.
@@ -74,9 +69,21 @@ func (a *Agent) readMentionedImage(ctx context.Context, app *appserver.Client, p
 		}
 		return a.readRootedImage(base, rel, params)
 	}
-	base, rel, err := threadWorkspaceFile(ctx, app, thread, path)
+	cwd, err := threadWorkspaceCwd(ctx, app, thread)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("无法确认会话工作目录，请重试")
+	}
+	var base, rel string
+	if toolPath && !pathInside(cwd, path) {
+		// A completed imageView or imageGeneration can point to a temporary
+		// file outside the workspace. Only the exact tool path is indexed.
+		// Walk from the volume root to check every parent, including links.
+		base, rel, err = computerDirectFilePath(path)
+	} else {
+		base, rel, err = workspaceFile(cwd, path)
+	}
+	if err != nil || rel == "." {
+		return nil, fmt.Errorf("图片不在会话工作目录或图片输出目录内")
 	}
 	return a.readRootedImage(base, rel, params)
 }

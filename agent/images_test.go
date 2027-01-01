@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -172,6 +173,113 @@ func TestRelayHistoryImageScope(t *testing.T) {
 			t.Fatal("relayed a symlink")
 		}
 	})
+}
+
+func TestHistoryImageToolPathsAndGeneratedOutputs(t *testing.T) {
+	a, app, _ := queueTestAgent(t)
+	ctx := t.Context()
+	workspace, outside, home := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	a.cfg.DataDir = t.TempDir()
+	thread := queueCall(t, app, "thread/start", map[string]any{"cwd": workspace})["thread"].(map[string]any)["id"].(string)
+	const png64 = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAANUlEQVR4nO3RQQ0AAAjDwIFypCOhr/16AkZSJpeq7c7HA8wfIBMhEyETIRMhEyETIRMhE4U8n4kAwL5zJ1AAAAAASUVORK5CYII="
+	png, _ := base64.StdEncoding.DecodeString(png64)
+	write := func(dir, name string) string {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, png, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	viewed := write(outside, "截图 1.png")
+	saved := write(outside, "render.png")
+	literal := write(outside, "截图%201.png")
+	failed := write(outside, "failed.png")
+	urlOnly := write(outside, "url.png")
+	other := write(outside, "other.png")
+	generated := write(filepath.Join(home, "generated_images", thread), "output.png")
+	foreign := write(filepath.Join(home, "generated_images", "another-thread"), "output.png")
+	private := write(a.cfg.DataDir, "private.png")
+	markdown := func(path string) string { return "![preview](<" + filepath.ToSlash(path) + ">)" }
+	// Cover a live view_image notification and a history page after reconnect.
+	a.forward(mustJSON(map[string]any{"method": "item/completed", "params": map[string]any{
+		"threadId": thread, "item": map[string]string{"type": "imageView", "path": viewed},
+	}}))
+	a.mentionedFiles.addHistory("thread/turns/list", map[string]any{"threadId": thread}, mustJSON(map[string]any{
+		"data": []any{map[string]any{"items": []any{
+			map[string]string{"type": "imageGeneration", "savedPath": saved, "status": "completed"},
+			map[string]string{"type": "imageGeneration", "savedPath": failed, "status": "failed"},
+			map[string]string{"type": "imageView", "url": filepath.ToSlash(urlOnly)},
+			map[string]string{"type": "imageView", "path": literal},
+			map[string]string{"type": "agentMessage", "text": markdown(generated) + "\n" + markdown(foreign) + "\n" + markdown(other)},
+			map[string]string{"type": "imageView", "path": foreign},
+			map[string]string{"type": "imageView", "path": private},
+		}}},
+	}))
+	for _, mode := range []string{"relay", "direct"} {
+		t.Run(mode, func(t *testing.T) {
+			read := func(id, path string) (any, error) {
+				params := map[string]any{"threadId": id, "path": path, "offset": float64(0), "cwd": outside}
+				if mode == "relay" {
+					return a.readRelayHistoryImage(ctx, app, params, sandboxImageRoot)
+				}
+				return a.remoteImage(ctx, app, params)
+			}
+			for _, path := range []string{viewed, literal, saved, generated} {
+				got, err := read(thread, path)
+				if err != nil || got.(map[string]any)["data"] != png64 {
+					t.Errorf("preview %s = %v, %v", path, got, err)
+				}
+				if _, err := read("other", path); err == nil {
+					t.Errorf("another thread could read %s", path)
+				}
+			}
+			for _, path := range []string{other, foreign, private, failed, urlOnly} {
+				if _, err := read(thread, path); err == nil {
+					t.Errorf("unexpected access to %s", path)
+				}
+			}
+		})
+	}
+	if a.mentionedFiles.contains(thread, viewed) || a.mentionedFiles.contains(thread, saved) {
+		t.Fatal("tool preview granted ordinary file download access")
+	}
+	a.mentionedFiles.addItem("unknown", assistantFileItem{Type: "imageView", Path: viewed})
+	if _, err := a.readRelayHistoryImage(ctx, app, map[string]any{"threadId": "unknown", "path": viewed, "offset": float64(0)}, sandboxImageRoot); err == nil {
+		t.Fatal("read an external file after thread lookup failed")
+	}
+	t.Run("tool path cannot follow a directory link", func(t *testing.T) {
+		link := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(outside, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		alias := filepath.Join(link, filepath.Base(other))
+		a.mentionedFiles.addItem(thread, assistantFileItem{Type: "imageView", Path: alias})
+		if _, err := a.readRelayHistoryImage(ctx, app, map[string]any{"threadId": thread, "path": alias, "offset": float64(0)}, sandboxImageRoot); err == nil {
+			t.Fatal("followed an external symlink")
+		}
+	})
+}
+
+func TestHistoryImageWindowsExtendedWorkspace(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows local drive paths only")
+	}
+	a, app, _ := queueTestAgent(t)
+	workspace := t.TempDir()
+	path := filepath.Join(workspace, "preview.png")
+	if err := os.WriteFile(path, []byte("\x89PNG\r\n\x1a\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	thread := queueCall(t, app, "thread/start", map[string]any{"cwd": `\\?\` + workspace})["thread"].(map[string]any)["id"].(string)
+	a.mentionedFiles.addItem(thread, assistantFileItem{Type: "agentMessage", Text: "![preview](<" + filepath.ToSlash(path) + ">)"})
+	if _, err := a.readRelayHistoryImage(t.Context(), app, map[string]any{"threadId": thread, "path": path, "offset": float64(0)}, sandboxImageRoot); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestRemoteImageAllowsStructuredAndSandboxImagesWithoutFileManagement(t *testing.T) {

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -61,11 +62,19 @@ type mentionedFileIndex struct {
 type mentionedFile struct {
 	thread, path  string
 	visualization bool
-	imageOnly     bool
+	image         imageMention
 }
+
+type imageMention uint8
+
+const (
+	imageReference imageMention = iota + 1
+	imageToolPath
+)
 
 type assistantFileItem struct {
 	Type, Text, Path, SavedPath, OutputPath, ImageURL, URL string
+	Status                                                 json.RawMessage
 }
 
 type assistantFileTurn struct{ Items []assistantFileItem }
@@ -161,13 +170,22 @@ func (s *mentionedFileIndex) addItem(thread string, item assistantFileItem) {
 		return
 	}
 	if item.Type == "imageView" || item.Type == "imageGeneration" {
-		for _, src := range []string{item.Path, item.SavedPath, item.OutputPath, item.ImageURL, item.URL} {
-			if src != "" {
-				if p := localMentionDestination([]byte(src)); p != "" {
-					s.addPaths([]mentionedFile{{thread: thread, path: p, imageOnly: true}})
-				}
-				break // Use the same first path as the Web renderer.
+		// Match the first source used by the clients. Only native absolute
+		// paths can authorize an external file, never a decoded URL.
+		path := cmp.Or(item.Path, item.SavedPath, item.OutputPath)
+		kind := imageReference
+		if filepath.IsAbs(path) {
+			path = mentionedPathKey(path)
+			// imageView has no status. A history page can also include
+			// an in-progress or failed imageGeneration.
+			if len(item.Status) == 0 || string(item.Status) == `"completed"` {
+				kind = imageToolPath
 			}
+		} else {
+			path = localMentionDestination([]byte(cmp.Or(path, item.ImageURL, item.URL)))
+		}
+		if path != "" && path != "." {
+			s.addPaths([]mentionedFile{{thread: thread, path: path, image: kind}})
 		}
 		return
 	}
@@ -244,14 +262,16 @@ func (s *mentionedFileIndex) containsKind(thread, path string, visualization boo
 	return ok
 }
 
-func (s *mentionedFileIndex) containsImage(thread, path string) bool {
+func (s *mentionedFileIndex) imageReferences(thread, path string) (mentioned, toolPath bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	key := mentionedFile{thread: thread, path: mentionedPathKey(path)}
+	key := mentionedFile{thread: thread, path: path}
 	_, linked := s.seen[key]
-	key.imageOnly = true
-	_, rendered := s.seen[key]
-	return linked || rendered
+	key.image = imageReference
+	_, referenced := s.seen[key]
+	key.image = imageToolPath
+	_, toolPath = s.seen[key]
+	return linked || referenced || toolPath, toolPath
 }
 
 func (a *Agent) mentionedFileLocation(ctx context.Context, app *appserver.Client, params map[string]any) (base, rel string, err error) {
@@ -265,19 +285,44 @@ func (a *Agent) mentionedFileLocation(ctx context.Context, app *appserver.Client
 }
 
 func threadWorkspaceFile(ctx context.Context, app *appserver.Client, thread, path string) (base, rel string, err error) {
+	cwd, err := threadWorkspaceCwd(ctx, app, thread)
+	if err != nil {
+		return "", "", err
+	}
+	return workspaceFile(cwd, path)
+}
+
+func threadWorkspaceCwd(ctx context.Context, app *appserver.Client, thread string) (string, error) {
 	callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	raw, err := app.Call(callCtx, "thread/read", map[string]any{"threadId": thread, "includeTurns": false})
 	var result struct{ Thread struct{ ID, Cwd string } }
-	if err != nil || json.Unmarshal(raw, &result) != nil || result.Thread.ID != thread || !filepath.IsAbs(result.Thread.Cwd) ||
-		strings.HasPrefix(result.Thread.Cwd, `\\`) || strings.HasPrefix(result.Thread.Cwd, "//") {
-		return "", "", errFileNotMentioned
+	if err != nil || json.Unmarshal(raw, &result) != nil || result.Thread.ID != thread {
+		return "", errFileNotMentioned
 	}
-	rel, err = localDirectFilePath(result.Thread.Cwd, path)
+	cwd := filepath.FromSlash(result.Thread.Cwd)
+	if runtime.GOOS == "windows" {
+		// Codex can store a verbatim local drive path. Do not accept UNC or
+		// device namespaces as a local workspace.
+		if drive, ok := strings.CutPrefix(cwd, `\\?\`); ok {
+			if _, _, err := computerDirectFilePath(drive); err != nil {
+				return "", errFileNotMentioned
+			}
+			cwd = drive
+		}
+	}
+	if !filepath.IsAbs(cwd) || strings.HasPrefix(cwd, `\\`) || strings.HasPrefix(cwd, "//") {
+		return "", errFileNotMentioned
+	}
+	return cwd, nil
+}
+
+func workspaceFile(cwd, path string) (base, rel string, err error) {
+	rel, err = localDirectFilePath(cwd, path)
 	if err != nil || rel == "." {
 		return "", "", errFileNotMentioned
 	}
-	base, err = filepath.EvalSymlinks(result.Thread.Cwd)
+	base, err = filepath.EvalSymlinks(cwd)
 	if err != nil || strings.HasPrefix(base, `\\`) || strings.HasPrefix(base, "//") {
 		return "", "", errFileNotMentioned
 	}
