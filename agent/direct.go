@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -197,7 +199,7 @@ func directAttemptCanceled(attempt, session context.Context, err error) bool {
 // stalls, and punch/transport failures. Canceled contexts must never be reported
 // as punch_no_udp just because zero UDP datagrams arrived before cancellation.
 func directFailureReason(stage directFailureStage, err error, report p2p.AttemptReport, canceled bool) string {
-	if canceled || errors.Is(err, context.Canceled) {
+	if canceled || errors.Is(err, context.Canceled) || report.Cause == "context canceled" {
 		if stage == directFailureConnect {
 			switch report.Stage {
 			case p2p.ConnPreparing, p2p.ConnOffering, p2p.ConnExchanging:
@@ -224,14 +226,20 @@ func directFailureReason(stage directFailureStage, err error, report p2p.Attempt
 	if errors.Is(err, p2p.ErrDualUnpredictableNAT) {
 		return protocol.P2PReasonDualUnpredictableNAT
 	}
-	if errors.Is(err, p2p.ErrNoPeerCandidate) {
+	if errors.Is(err, p2p.ErrNoPeerCandidate) || report.Cause == "no_peer_candidate" {
 		return "no_peer_candidate"
 	}
-	if report.Passive && (errors.Is(err, context.DeadlineExceeded) || report.Cause == "context deadline exceeded" || report.FailureCode() == "punch_no_udp") {
+	code := report.FailureCode()
+	if report.Passive && (errors.Is(err, context.DeadlineExceeded) || report.Cause == "context deadline exceeded" || code == "punch_no_udp") {
 		return "passive_timeout"
 	}
-	if code := sanitizeDirectReason(report.FailureCode()); code != "" {
-		return code
+	// With no peer endpoint and no probes sent, silence is not packet loss.
+	if code == "punch_no_udp" && report.Punch.Sent == 0 && report.OfferedCands == 0 &&
+		report.OfferedLocal == 0 && report.Targets == 0 && report.Local == 0 {
+		return "no_peer_candidate"
+	}
+	if clean := sanitizeDirectReason(code); clean != "" {
+		return clean
 	}
 	return "negotiate_failed"
 }
@@ -248,6 +256,12 @@ func formatDirectFailureLog(reason string, report p2p.AttemptReport, elapsedMs i
 	}
 	if report.Stage == "" {
 		report.Stage = p2p.ConnExchanging
+	}
+	if report.Cause == "" || report.Cause == "punch_no_udp" {
+		switch reason {
+		case "passive_timeout", "no_peer_candidate", "punch_canceled":
+			report.Cause = reason
+		}
 	}
 	return fmt.Sprintf("reason=%s detail=%s stage=%s punch_tx=%d punch_rx=%d punch_rejected=%d elapsed_ms=%d stop_received=%t stop_reason=%s",
 		reason, report.Detail(), report.Stage, report.Punch.Sent, report.Punch.Received, report.Punch.Rejected, elapsedMs, stopReceived, stopReason)
@@ -287,20 +301,38 @@ const (
 	relayEventQueueBytes = 2 * protocol.MaxEnvelopeSize
 	// Leave room for authoritative item/turn events and approval requests
 	// even when the live stream gets ahead of the WebSocket writer.
-	relayStreamingSlots = relayEventQueueSlots - 64
-	relayStreamingBytes = relayEventQueueBytes - (8 << 20)
+	relayStreamingSlots   = relayEventQueueSlots - 64
+	relayStreamingBytes   = relayEventQueueBytes - (8 << 20)
+	relayMaxPendingDeltas = 16
+	relayMaxDeltaBytes    = 64 << 10
 )
+
+// A run follows exactly 'after' ordinary frames. Separate runs preserve order
+// across other streams, approvals, completions and recovery from backpressure.
+type relayPendingDelta struct {
+	after    uint64
+	template []byte
+	text     []byte
+}
 
 type relayEventQueue struct {
 	conn          *websocket.Conn
 	frames        chan []byte
 	bytes         atomic.Int64
+	mu            sync.Mutex // orders frames and pending deltas with the writer
+	ready         chan struct{}
+	dequeued      uint64
+	pendingDeltas []relayPendingDelta
 	droppedStream bool
 	overflowed    bool
 }
 
 func newRelayEventQueue(conn *websocket.Conn) *relayEventQueue {
-	return &relayEventQueue{conn: conn, frames: make(chan []byte, relayEventQueueSlots)}
+	return &relayEventQueue{
+		conn:   conn,
+		frames: make(chan []byte, relayEventQueueSlots),
+		ready:  make(chan struct{}, 1),
+	}
 }
 
 // These are incremental previews; item/completed contains the authoritative
@@ -323,6 +355,57 @@ func relayStreamingPreview(env protocol.Envelope) bool {
 	default:
 		return false
 	}
+}
+
+// Compare the complete envelope with only delta blanked. This includes the
+// client, method, thread, item and turn as well as reasoning indexes and
+// SkipDirect routing. RawMessage keeps unknown fields and integer precision.
+func replaceRelayDelta(env protocol.Envelope, text string) ([]byte, string) {
+	var message, params map[string]json.RawMessage
+	var delta *string
+	if json.Unmarshal(env.Message, &message) != nil || json.Unmarshal(message["params"], &params) != nil ||
+		json.Unmarshal(params["delta"], &delta) != nil || delta == nil {
+		return nil, ""
+	}
+	// Both inputs are already valid JSON, and only a string is replaced.
+	params["delta"], _ = json.Marshal(text)
+	message["params"], _ = json.Marshal(params)
+	env.Message, _ = json.Marshal(message)
+	frame, _ := json.Marshal(env)
+	return frame, *delta
+}
+
+// Called with mu held. Bound both the number of runs and the total text for
+// a stream, even if intervening events split it into several ordered runs.
+func (q *relayEventQueue) coalesce(template []byte, delta string) {
+	after := q.dequeued + uint64(len(q.frames))
+	remaining := relayMaxDeltaBytes
+	var tail *relayPendingDelta
+	for i := range q.pendingDeltas {
+		p := &q.pendingDeltas[i]
+		if bytes.Equal(p.template, template) {
+			remaining -= len(p.text)
+			if i == len(q.pendingDeltas)-1 && p.after == after {
+				tail = p
+			}
+		}
+	}
+	if len(template) > relayMaxDeltaBytes || len(delta) > remaining || (tail == nil && len(q.pendingDeltas) >= relayMaxPendingDeltas) {
+		if !q.droppedStream {
+			q.droppedStream = true
+			log.Print("relay streaming buffer full: dropping excess previews; preserving the connection")
+		}
+		return
+	}
+	if tail == nil {
+		q.pendingDeltas = append(q.pendingDeltas, relayPendingDelta{after: after, template: template})
+		tail = &q.pendingDeltas[len(q.pendingDeltas)-1]
+	}
+	tail.text = append(tail.text, delta...)
+}
+
+func (q *relayEventQueue) streamingPressure(size int64) bool {
+	return len(q.frames) >= relayStreamingSlots || q.bytes.Load()+size > relayStreamingBytes
 }
 
 // Called under Agent.eventMu so producers cannot consume each other's reserve.
@@ -361,12 +444,29 @@ func (q *relayEventQueue) enqueue(env protocol.Envelope) {
 		return
 	}
 	size := int64(len(frame))
-	// Check the method only under pressure, not for every streamed token.
-	if (len(q.frames) >= relayStreamingSlots || q.bytes.Load()+size > relayStreamingBytes) && relayStreamingPreview(env) {
-		if !q.droppedStream {
-			q.droppedStream = true
-			log.Print("relay event queue busy: dropping excess streaming previews; preserving the connection")
+	// Do the extra JSON work only under pressure and outside the writer lock.
+	// Agent.eventMu serializes producers, so pressure can only ease meanwhile.
+	var template []byte
+	var delta string
+	if q.streamingPressure(size) && relayStreamingPreview(env) {
+		// The skip list comes from map iteration. Its order isn't significant.
+		if len(env.SkipDirect) > 1 {
+			env.SkipDirect = slices.Clone(env.SkipDirect)
+			slices.Sort(env.SkipDirect)
 		}
+		template, delta = replaceRelayDelta(env, "")
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.frames) == 0 && len(q.pendingDeltas) == 0 {
+		// The writer checks both queues under mu before waiting.
+		select {
+		case q.ready <- struct{}{}:
+		default:
+		}
+	}
+	if template != nil && q.streamingPressure(size) {
+		q.coalesce(template, delta)
 		return
 	}
 	if q.bytes.Add(size) <= relayEventQueueBytes {
@@ -381,7 +481,33 @@ func (q *relayEventQueue) enqueue(env protocol.Envelope) {
 	// their state rather than silently miss the event.
 	q.overflowed = true
 	log.Print("relay event queue full: reconnecting to resync critical events")
-	_ = q.conn.Close()
+	if q.conn != nil {
+		_ = q.conn.Close()
+	}
+}
+
+// Pending runs have their own bounded storage and never debit the reserve.
+// The second result is the number of ordinary queue bytes to release after I/O.
+func (q *relayEventQueue) nextFrame() ([]byte, int64) {
+	q.mu.Lock()
+	if len(q.pendingDeltas) > 0 && q.pendingDeltas[0].after == q.dequeued {
+		p := q.pendingDeltas[0]
+		q.pendingDeltas[0] = relayPendingDelta{}
+		q.pendingDeltas = q.pendingDeltas[1:]
+		q.mu.Unlock()
+		var env protocol.Envelope
+		_ = json.Unmarshal(p.template, &env)
+		frame, _ := replaceRelayDelta(env, string(p.text))
+		return frame, 0
+	}
+	defer q.mu.Unlock()
+	select {
+	case frame := <-q.frames:
+		q.dequeued++
+		return frame, int64(len(frame))
+	default:
+		return nil, 0
+	}
 }
 
 func (a *Agent) writeRelayEvents(ctx context.Context, queue *relayEventQueue) {
@@ -390,25 +516,29 @@ func (a *Agent) writeRelayEvents(ctx context.Context, queue *relayEventQueue) {
 
 func (a *Agent) writeEncryptedRelayEvents(ctx context.Context, queue *relayEventQueue, secured *encryptedRelay) {
 	for ctx.Err() == nil {
-		select {
-		case <-ctx.Done():
-			return
-		case frame := <-queue.frames:
-			var err error
-			if secured != nil {
-				err = secured.publish(frame)
-			} else {
-				err = a.writeRelayFrame(queue.conn, frame)
-			}
-			queue.bytes.Add(-int64(len(frame)))
-			if err != nil {
-				// A critical event may not fit the secure channel. Force the RM
-				// session to reconnect so clients recover from a fresh snapshot.
-				if queue.conn != nil {
-					_ = queue.conn.Close()
-				}
+		frame, size := queue.nextFrame()
+		if frame == nil {
+			select {
+			case <-ctx.Done():
 				return
+			case <-queue.ready:
+				continue
 			}
+		}
+		var err error
+		if secured != nil {
+			err = secured.publish(frame)
+		} else {
+			err = a.writeRelayFrame(queue.conn, frame)
+		}
+		queue.bytes.Add(-size)
+		if err != nil {
+			// A critical event may not fit the secure channel. Force the RM
+			// session to reconnect so clients recover from a fresh snapshot.
+			if queue.conn != nil {
+				_ = queue.conn.Close()
+			}
+			return
 		}
 	}
 }

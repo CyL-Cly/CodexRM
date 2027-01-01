@@ -13,9 +13,8 @@ import (
 )
 
 const (
-	threadConflictMessage    = "该会话正被电脑端 Codex 桌面应用占用（存在活跃写入者）。请先在桌面端关闭或切换该会话后重试，或新建会话继续。"
-	threadConflictRetryDelay = 250 * time.Millisecond
-	threadConflictMaxDetail  = 180
+	threadConflictMessage   = "该会话正被电脑端 Codex 桌面应用占用（存在活跃写入者）。请先在桌面端关闭或切换该会话后重试，或新建会话继续。"
+	threadConflictMaxDetail = 180
 )
 
 // isThreadStoreConflict reports explicit writer-lock rejections from Codex.
@@ -61,9 +60,14 @@ func threadConflictRPCError(err error) *appserver.RPCError {
 	}
 	detail := strings.Join(strings.Fields(err.Error()), " ")
 	if runes := []rune(detail); len(runes) > threadConflictMaxDetail {
-		detail = string(runes[:threadConflictMaxDetail]) + "…"
+		const marker = "active writer"
+		short := string(runes[:threadConflictMaxDetail]) + "…"
+		if strings.Contains(strings.ToLower(detail), marker) && !strings.Contains(strings.ToLower(short), marker) {
+			short = string(runes[:threadConflictMaxDetail-len(marker)]) + "…" + marker
+		}
+		detail = short
 	}
-	message := threadConflictMessage
+	message := threadConflictMessage + "如需退出整个应用，可点击「关闭桌面 Codex」。"
 	if detail != "" {
 		message += "（原始错误：" + detail + "）"
 	}
@@ -84,17 +88,24 @@ func asThreadConflictError(err error) error {
 
 func callWithThreadConflictRetry(ctx context.Context, method string, call func(context.Context) (json.RawMessage, error)) (json.RawMessage, error) {
 	raw, err := call(ctx)
-	if err == nil {
-		return raw, nil
+	if !canRetryThreadConflict(method) {
+		return raw, asThreadConflictError(err)
 	}
-	if isThreadStoreConflict(err) && canRetryThreadConflict(method) {
-		log.Printf("thread-store conflict on %s, retrying once after %s", method, threadConflictRetryDelay)
-		timer := time.NewTimer(threadConflictRetryDelay)
+	delays := [...]time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second}
+	for i, delay := range delays {
+		if !isThreadStoreConflict(err) {
+			return raw, err
+		}
+		log.Printf("thread-store conflict on %s, retry %d/%d after %s", method, i+1, len(delays), delay)
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return nil, ctx.Err()
 		case <-timer.C:
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		raw, err = call(ctx)
 	}

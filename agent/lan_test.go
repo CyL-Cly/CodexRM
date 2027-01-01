@@ -267,13 +267,13 @@ func TestLANPollPolicyIntervalsTTLAndJitter(t *testing.T) {
 	}
 	a.wsPushState.Store(lanWSPushCapable)
 	interval, ttl := a.lanPollPolicy()
-	if interval != 120*time.Second || ttl != 300*time.Second {
-		t.Fatalf("push-capable policy: interval=%v ttl=%v, want 120s/300s", interval, ttl)
+	if interval != 300*time.Second || ttl != 660*time.Second {
+		t.Fatalf("push-capable policy: interval=%v ttl=%v, want 300s/660s", interval, ttl)
 	}
 	seen := map[time.Duration]bool{}
 	for i := 0; i < 200; i++ {
 		j := lanRefreshJitter(lanAuthorizationRefreshConnected)
-		if j < 108*time.Second || j > 132*time.Second {
+		if j < 270*time.Second || j > 330*time.Second {
 			t.Fatalf("push jitter out of bounds: %v", j)
 		}
 		seen[j] = true
@@ -329,8 +329,8 @@ func TestPollLANAuthorizationPushTTLAndImmediateRefresh(t *testing.T) {
 		r := auth.roster.Load()
 		return r != nil && r.clients[keepID] && r.clients[dropID]
 	})
-	if until := auth.roster.Load().until.Sub(time.Now()); until < 280*time.Second || until > 301*time.Second {
-		t.Fatalf("push-capable roster TTL %v, want ~300s", until)
+	if until := auth.roster.Load().until.Sub(time.Now()); until < 640*time.Second || until > 661*time.Second {
+		t.Fatalf("push-capable roster TTL %v, want ~660s", until)
 	}
 	// Push-capable connection must not poll again on a 15s cadence (nor busy-loop).
 	select {
@@ -345,7 +345,7 @@ func TestPollLANAuthorizationPushTTLAndImmediateRefresh(t *testing.T) {
 	}
 
 	// Simulate a clients.changed hint after a revocation: refreshLANAuthorization
-	// must fetch immediately, apply a short TTL (WS still push-capable -> push TTL),
+	// must fetch immediately, retain the push-capable TTL,
 	// and cancel the persistent direct session for the removed client.
 	backend.set(200, `"r2"`, []protocol.ClientInfo{{ClientID: keepID}})
 	a.refreshLANAuthorization()

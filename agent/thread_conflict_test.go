@@ -100,8 +100,9 @@ func assertFriendlyConflictError(t *testing.T, err error) *appserver.RPCError {
 	if rpcErr.Code == protocol.RPCOutcomeUnknownCode {
 		t.Fatalf("conflict error must not use RPCOutcomeUnknownCode: %+v", rpcErr)
 	}
-	if !strings.Contains(rpcErr.Message, "该会话正被电脑端 Codex 桌面应用占用") ||
-		!strings.Contains(rpcErr.Message, "请先在桌面端关闭或切换该会话后重试") {
+	if !strings.HasPrefix(rpcErr.Message, "该会话正被电脑端 Codex 桌面应用占用") ||
+		!strings.Contains(rpcErr.Message, "请先在桌面端关闭或切换该会话后重试") ||
+		!strings.Contains(rpcErr.Message, "「关闭桌面 Codex」") {
 		t.Fatalf("missing friendly Chinese guidance: %s", rpcErr.Message)
 	}
 	// Web and Android match "active writer" to fall back to read-only view or offer desktop close.
@@ -157,6 +158,8 @@ func TestThreadConflictErrorShapeAndRetryPolicy(t *testing.T) {
 	if again := asThreadConflictError(rpcErr); again != rpcErr {
 		t.Fatalf("asThreadConflictError must be idempotent, got %+v", again)
 	}
+	long := errors.New("thread-store conflict: " + strings.Repeat("x", threadConflictMaxDetail) + " active writer")
+	assertFriendlyConflictError(t, asThreadConflictError(long))
 
 	sentinel := errors.New("some other failure")
 	if got := asThreadConflictError(sentinel); got != sentinel {
@@ -168,9 +171,9 @@ func TestThreadConflictErrorShapeAndRetryPolicy(t *testing.T) {
 			t.Errorf("method %s must never be auto-retried on conflict", method)
 		}
 	}
-	for _, method := range []string{"thread/resume", "thread/read"} {
+	for _, method := range []string{"thread/resume", "thread/read", "thread/turns/list", "thread/list", "thread/loaded/list"} {
 		if !canRetryThreadConflict(method) {
-			t.Errorf("method %s should allow a single conflict retry", method)
+			t.Errorf("method %s should allow bounded conflict retries", method)
 		}
 	}
 
@@ -203,7 +206,44 @@ func TestThreadConflictErrorShapeAndRetryPolicy(t *testing.T) {
 	}
 }
 
-func TestCallThreadResumeConflictSingleRetry(t *testing.T) {
+func TestThreadConflictRecoversOnThirdRetry(t *testing.T) {
+	var attempts []time.Time
+	raw, err := callWithThreadConflictRetry(t.Context(), "thread/read", func(context.Context) (json.RawMessage, error) {
+		attempts = append(attempts, time.Now())
+		if len(attempts) < 4 {
+			return nil, conflictAppServerError()
+		}
+		return json.RawMessage(`{"ok":true}`), nil
+	})
+	if err != nil || string(raw) != `{"ok":true}` || len(attempts) != 4 {
+		t.Fatalf("attempts=%d result=%s err=%v", len(attempts), raw, err)
+	}
+	for i, want := range []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second} {
+		if got := attempts[i+1].Sub(attempts[i]); got < want {
+			t.Fatalf("retry %d after %v, want at least %v", i+1, got, want)
+		}
+	}
+}
+
+func TestThreadConflictCancellationDuringBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var last time.Time
+	calls := 0
+	_, err := callWithThreadConflictRetry(ctx, "thread/resume", func(context.Context) (json.RawMessage, error) {
+		calls++
+		if calls == 3 {
+			last = time.Now()
+			time.AfterFunc(20*time.Millisecond, cancel)
+		}
+		return nil, conflictAppServerError()
+	})
+	if !errors.Is(err, context.Canceled) || calls != 3 || time.Since(last) >= time.Second {
+		t.Fatalf("cancellation during final wait: calls=%d err=%v elapsed=%v", calls, err, time.Since(last))
+	}
+}
+
+func TestThreadConflictResumeRetries(t *testing.T) {
 	t.Run("transient conflict recovers on retry", func(t *testing.T) {
 		app, counts := newThreadConflictApp(t, func(method string, attempt int, params map[string]any) (any, *appserver.RPCError) {
 			if method == "thread/resume" && attempt == 1 {
@@ -234,7 +274,7 @@ func TestCallThreadResumeConflictSingleRetry(t *testing.T) {
 		}
 	})
 
-	t.Run("persistent conflict retries exactly once then formats", func(t *testing.T) {
+	t.Run("persistent conflict exhausts three retries then formats", func(t *testing.T) {
 		app, counts := newThreadConflictApp(t, func(method string, attempt int, params map[string]any) (any, *appserver.RPCError) {
 			return nil, conflictAppServerError()
 		})
@@ -243,13 +283,13 @@ func TestCallThreadResumeConflictSingleRetry(t *testing.T) {
 		defer cancel()
 		_, err := a.callThread(ctx, app, "owner", "thread/resume", map[string]any{"threadId": "t-resume", "excludeTurns": true})
 		assertFriendlyConflictError(t, err)
-		if counts()["thread/resume"] != 2 {
-			t.Fatalf("resume calls = %d, want exactly 2 (initial + 1 retry)", counts()["thread/resume"])
+		if counts()["thread/resume"] != 4 {
+			t.Fatalf("resume calls = %d, want exactly 4 (initial + 3 retries)", counts()["thread/resume"])
 		}
 	})
 }
 
-func TestCallThreadTurnStartNeverDoubleSubmitsOnConflict(t *testing.T) {
+func TestThreadConflictTurnStartNeverDoubleSubmits(t *testing.T) {
 	turnResult := map[string]any{"turn": map[string]any{"id": "turn-1", "status": "inProgress"}}
 	resumeResult := map[string]any{"thread": map[string]any{"id": "t1", "status": map[string]any{"type": "idle"}, "turns": []any{}}}
 
@@ -292,8 +332,8 @@ func TestCallThreadTurnStartNeverDoubleSubmitsOnConflict(t *testing.T) {
 		q.Loaded, q.Detached, q.ResumeParams = true, true, map[string]any{}
 		_, err := a.callThread(context.Background(), app, "owner", "turn/start", queueInput("t1", "must not send"))
 		assertFriendlyConflictError(t, err)
-		if counts()["thread/resume"] != 2 {
-			t.Fatalf("pre-turn thread/resume calls = %d, want 2", counts()["thread/resume"])
+		if counts()["thread/resume"] != 4 {
+			t.Fatalf("pre-turn thread/resume calls = %d, want 4", counts()["thread/resume"])
 		}
 		if counts()["turn/start"] != 0 {
 			t.Fatalf("turn/start must not be submitted when resume conflicts, got %d calls", counts()["turn/start"])
@@ -344,7 +384,7 @@ func TestListConversationsThreadConflictFriendlyError(t *testing.T) {
 	})
 	_, _, err := listConversations(context.Background(), app, false, "")
 	assertFriendlyConflictError(t, err)
-	if counts()["thread/list"] != 2 {
-		t.Fatalf("thread/list calls = %d, want 2", counts()["thread/list"])
+	if counts()["thread/list"] != 4 {
+		t.Fatalf("thread/list calls = %d, want 4", counts()["thread/list"])
 	}
 }

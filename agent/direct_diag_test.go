@@ -132,7 +132,8 @@ func TestDirectFailureReasonClassification(t *testing.T) {
 		{"prepare canceled", directFailurePrepare, context.Canceled, p2p.AttemptReport{}, true, "negotiate_canceled"},
 		{"prepare failure", directFailurePrepare, errors.New("no UDP candidates"), p2p.AttemptReport{}, false, "prepare_failed"},
 		{"offer timeout", directFailureOfferWait, context.DeadlineExceeded, p2p.AttemptReport{Stage: p2p.ConnOffering}, false, "offer_timeout"},
-		{"punch no udp deadline", directFailureConnect, context.DeadlineExceeded, p2p.AttemptReport{Stage: p2p.ConnPunching, Cause: "context deadline exceeded"}, false, "punch_no_udp"},
+		{"punch no udp deadline", directFailureConnect, context.DeadlineExceeded, p2p.AttemptReport{Stage: p2p.ConnPunching, OfferedCands: 1, Targets: 1, Punch: p2p.PunchCounts{Sent: 1}}, false, "punch_no_udp"},
+		{"local candidate only", directFailureConnect, context.DeadlineExceeded, p2p.AttemptReport{Stage: p2p.ConnPunching, OfferedLocal: 1, Local: 1}, false, "punch_no_udp"},
 		{"passive timeout", directFailureConnect, context.DeadlineExceeded, p2p.AttemptReport{Stage: p2p.ConnPunching, Passive: true, Cause: "context deadline exceeded"}, false, "passive_timeout"},
 		{"passive short budget timeout", directFailureConnect, context.DeadlineExceeded, p2p.AttemptReport{Stage: p2p.ConnPunching, Passive: true}, false, "passive_timeout"},
 		{"dual nat", directFailureConnect, p2p.ErrDualUnpredictableNAT, p2p.AttemptReport{Stage: p2p.ConnPunching}, false, protocol.P2PReasonDualUnpredictableNAT},
@@ -159,6 +160,26 @@ func TestDirectFailureReasonClassification(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 	if directAttemptCanceled(dctx, context.Background(), nil) {
 		t.Fatal("deadline exceeded must not be treated as context canceled")
+	}
+}
+
+func TestDirectZeroCandidateFailureLog(t *testing.T) {
+	for _, tc := range []struct {
+		passive bool
+		err     error
+		want    string
+	}{
+		{false, context.DeadlineExceeded, "no_peer_candidate"},
+		{true, context.DeadlineExceeded, "passive_timeout"},
+		{true, context.Canceled, "punch_canceled"},
+	} {
+		report := p2p.AttemptReport{Stage: p2p.ConnPunching, Passive: tc.passive, Cause: "punch_no_udp"}
+		reason := directFailureReason(directFailureConnect, tc.err, report, false)
+		line := formatDirectFailureLog(reason, report, 9440, false, "")
+		if !strings.HasPrefix(line, "reason="+tc.want+" detail=") || strings.Contains(line, "punch_no_udp") ||
+			!strings.Contains(line, "offered_cands=0 offered_local=0") || !strings.Contains(line, "punch_tx=0") {
+			t.Errorf("expected %s with zero candidates: %s", tc.want, line)
+		}
 	}
 }
 
@@ -521,7 +542,7 @@ func TestDirectPassivePinOnlyTimeoutReportsPassiveTimeout(t *testing.T) {
 			t.Fatalf("passive timeout log missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "reason=punch_no_udp") {
+	if strings.Contains(out, "punch_no_udp") {
 		t.Fatalf("passive pin-only timeout mislabeled punch_no_udp:\n%s", out)
 	}
 }

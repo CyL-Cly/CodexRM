@@ -21,8 +21,8 @@ const lanAuthorizationRefresh = 15 * time.Second
 
 // When the WebSocket is connected to a push-capable server, clients.changed
 // hints deliver prompt updates and periodic polls only reconcile missed hints.
-const lanAuthorizationTTLConnected = 300 * time.Second
-const lanAuthorizationRefreshConnected = 120 * time.Second
+const lanAuthorizationTTLConnected = 660 * time.Second
+const lanAuthorizationRefreshConnected = 300 * time.Second
 
 const (
 	lanWSOffline int32 = iota
