@@ -1,4 +1,4 @@
-import { renderChatMarkdown } from "./chat-markdown.js?v=20261227-2";
+import { renderChatMarkdown } from "./chat-markdown.js?v=20270101-1";
 
 const $ = (id) => document.getElementById(id);
 const paths = {
@@ -134,6 +134,7 @@ const state = {
   archivedThreads: new Set(),
   snapshotTimer: null,
   directory: null,
+  directoryAdding: false,
   directoryVersion: 0,
   refreshTimer: null,
   toastTimer: null,
@@ -159,7 +160,7 @@ function workspaceView() {
   return view;
 }
 function windowsWorkspace() {
-  return (state.info?.os || currentDevice()?.agent?.os) === "windows";
+  return (state.info?.os || currentDevice()?.agent?.os || "").toLowerCase() === "windows";
 }
 function pathKey(path = "") {
   let value = windowsWorkspace() ? path.replaceAll("\\", "/").toLowerCase() : path;
@@ -836,21 +837,15 @@ function renderHomeContext() {
   const deviceName = device.agent.serverName || "你的电脑";
   description.textContent = path
     ? `在 ${folderName(path)} 中开始，任务由 ${deviceName} 执行。`
-    : `在 ${deviceName} 上选择工作区，开始下一个任务。`;
+    : `在 ${deviceName} 上选择工作目录，开始下一个任务。`;
 }
 function renderWorkspacePath() {
   const path = state.current?.cwd || selectedCwd();
-  const select = $("workspace-select");
-  select.replaceChildren();
-  const list = workspaceGroups().filter((w) => w.path);
-  if (path && !list.some((w) => pathKey(w.path) === pathKey(path)))
-    list.push({ name: folderName(path), path });
-  if (!list.length) select.append(new Option("选择工作区文件夹", ""));
-  for (const w of list) select.append(new Option(w.path, w.path));
-  select.value =
-    list.find((w) => pathKey(w.path) === pathKey(path))?.path || "";
-  select.title = path ? `${path} · 切换后新建会话` : "选择工作区";
-  select.disabled = state.sending || state.loading || !state.online;
+  const button = $("workspace-select");
+  $("workspace-label").textContent = path || "选择工作目录";
+  button.title = path ? `${path} · 切换后新建会话` : "选择工作目录";
+  button.setAttribute("aria-label", path ? `选择工作目录，当前目录：${path}` : "选择工作目录");
+  button.disabled = state.sending || state.loading || !state.online;
   renderHomeContext();
 }
 async function loadWorkspaces() {
@@ -930,88 +925,119 @@ async function removeWorkspace(path) {
 function canBrowseComputer() {
   return state.info?.directFiles === true;
 }
+function directoryStart() {
+  return windowsWorkspace() ? "" : "/";
+}
+function directoryInput() {
+  const value = $("directory-path").value;
+  return value === state.directory?.path ? value : value.trim();
+}
+function updateDirectoryControls() {
+  const path = directoryInput();
+  const showingDirectory = path === state.directory?.path;
+  $("directory-path").title = path;
+  $("directory-list").hidden = !showingDirectory;
+  $("directory-up").hidden = !showingDirectory || path === directoryStart();
+  $("directory-hidden-row").hidden = !showingDirectory || !path;
+  $("select-directory").disabled = !path;
+}
 async function browseDirectory(path) {
-  if (!canBrowseComputer()) return;
+  if (!canBrowseComputer() || state.directoryAdding) return;
   const generation = state.generation;
   const version = ++state.directoryVersion;
+  const drives = windowsWorkspace() && !path;
+  const list = $("directory-list");
   $("directory-error").textContent = "";
   $("select-directory").disabled = true;
-  $("directory-list").setAttribute("aria-busy", "true");
+  list.setAttribute("aria-busy", "true");
   try {
     const result = await rpc("codexrm/fs/list", {
-      path,
+      // Older Agents return drive metadata alongside a normal home listing.
+      ...(drives ? { rootsOnly: true, path: "~" } : { path }),
       showHidden: $("directory-hidden").checked,
     });
-    if (generation !== state.generation || version !== state.directoryVersion)
+    if (generation !== state.generation || version !== state.directoryVersion || !$("workspace-dialog").open)
       return;
-    state.directory = result;
-    $("directory-path").value = result.path;
-    $("directory-path").title = result.path;
-    const shortcuts = $("directory-shortcuts");
-    shortcuts.replaceChildren();
-    for (const w of [
-      { name: "上一级", path: result.parent },
-      { name: "主目录", path: result.home },
-      ...(result.roots || []),
-    ]) {
-      if (!w.path) continue;
-      const b = document.createElement("button");
-      b.type = "button";
-      b.textContent = w.name;
-      b.title = w.path;
-      b.onclick = () => browseDirectory(w.path);
-      shortcuts.append(b);
-    }
-    const list = $("directory-list");
+    const current = drives ? "" : result.path;
+    state.directory = { path: current, parent: result.parent, home: result.home };
+    $("directory-path").value = current;
+    $("directory-path").scrollLeft = $("directory-path").scrollWidth;
+    $("directory-up").title = result.parent || $("directory-root").textContent;
+    $("directory-home").title = result.home || "~";
     list.replaceChildren();
-    for (const w of result.directories || []) {
+    list.scrollTop = 0;
+    const entries = (drives ? result.roots : result.directories) || [];
+    for (const w of entries) {
       const b = document.createElement("button");
       b.type = "button";
       b.className = "directory-entry";
-      b.innerHTML = `${icon("folder")}<span>${escapeHTML(w.name)}</span>${icon("arrow-right")}`;
+      b.innerHTML = `${icon(drives ? "monitor" : "folder")}<span>${escapeHTML(w.name)}</span>${icon("arrow-right")}`;
       b.title = w.path;
       b.onclick = () => browseDirectory(w.path);
       list.append(b);
     }
-    if (!result.directories?.length) {
+    if (!entries.length) {
       const empty = document.createElement("p");
       empty.className = "empty-hint";
-      empty.textContent = "此目录没有可显示的子文件夹，可以直接添加。";
+      empty.textContent = drives ? "没有可用盘符，可直接输入完整路径。" : "此目录没有可显示的子文件夹。";
       list.append(empty);
     }
-    if (result.truncated)
-      $("directory-error").textContent =
-        "仅显示前 500 个子目录，也可以输入完整路径。";
-    $("select-directory").disabled = false;
+    if (!drives && result.truncated)
+      $("directory-error").textContent = "仅显示前 500 个子目录，也可以输入完整路径。";
+    updateDirectoryControls();
   } catch (e) {
     if (generation !== state.generation || version !== state.directoryVersion)
       return;
-    state.directory = null;
     $("directory-error").textContent = e.message;
+    updateDirectoryControls();
   } finally {
     if (version === state.directoryVersion)
-      $("directory-list").setAttribute("aria-busy", "false");
+      list.setAttribute("aria-busy", "false");
   }
 }
-function openWorkspacePicker() {
+function openWorkspacePicker(choosing = false) {
   if (!state.online) return toast("先连接设备，再添加这台设备上的工作区");
-  if (!state.info?.workspaces)
+  const supported = !!state.info?.workspaces;
+  if (!supported && !choosing)
     return toast("请更新本地连接器，以使用多工作区和目录浏览功能");
+  state.directoryVersion++;
   state.directory = null;
-  const canBrowse = canBrowseComputer();
-  $("directory-device").textContent = canBrowse ? `浏览 ${state.info.name} 上的文件夹` : "请输入电脑上的工作区绝对路径。";
+  state.directoryAdding = false;
+  const canBrowse = supported && canBrowseComputer();
+  $("workspace-dialog-title").textContent = choosing ? "选择工作目录" : "添加工作区";
+  $("directory-device").textContent = !supported ? "选择最近使用的目录" : canBrowse
+    ? `浏览${state.info.name || "电脑"}，或输入完整路径。` : "电脑未开放目录浏览，可直接输入完整路径。";
+  const recent = $("recent-directories");
+  recent.replaceChildren(new Option("最近目录", ""));
+  if (choosing) {
+    const paths = workspaceGroups().map((w) => w.path).filter(Boolean);
+    const current = state.current?.cwd || selectedCwd();
+    if (current && !paths.some((p) => pathKey(p) === pathKey(current))) paths.push(current);
+    for (const path of paths) recent.append(new Option(path, path));
+  }
+  recent.hidden = recent.options.length <= 1;
+  recent.value = "";
+  recent.disabled = false;
+  $("directory-path-form").hidden = !supported;
+  $("directory-footer").hidden = !supported;
+  $("directory-note").hidden = !supported;
   $("browse-directory").hidden = !canBrowse;
-  $("directory-hidden-row").hidden = !canBrowse;
+  $("directory-hidden-row").hidden = true;
   $("directory-list").hidden = !canBrowse;
   $("directory-shortcuts").hidden = !canBrowse;
+  $("directory-up").hidden = true;
+  $("directory-root").textContent = windowsWorkspace() ? "此电脑" : "根目录";
+  $("directory-home").title = "~";
   $("directory-error").textContent = "";
-  $("directory-path").value = selectedCwd() || state.info.cwd || "";
-  $("select-directory").disabled = canBrowse || !$("directory-path").value.trim();
+  $("directory-path").value = $("directory-path").title = "";
+  $("directory-path").disabled = false;
+  $("select-directory").textContent = choosing ? "选择此目录" : "添加此文件夹";
+  $("select-directory").disabled = true;
   $("directory-list").replaceChildren();
-  $("directory-shortcuts").replaceChildren();
+  $("directory-list").setAttribute("aria-busy", "false");
   $("directory-hidden").checked = false;
   $("workspace-dialog").showModal();
-  browseDirectory(selectedCwd() || state.info.cwd);
+  if (canBrowse) return browseDirectory(directoryStart());
 }
 function captureFocus(root) {
   const active = document.activeElement;
@@ -1426,7 +1452,7 @@ function handleClientUnauthorized(device, code) {
   renderConnection();
   toast(state.pairingNoticeMessage);
 }
-const secureRelayModule = () => import("./secure-relay.js?v=20261227-2");
+const secureRelayModule = () => import("./secure-relay.js?v=20270101-1");
 function connect({ reconnect = false } = {}) {
   if (state.backgroundSuspended && document.visibilityState === "hidden") return;
   if (reconnect && state.pairingExpired) return;
@@ -4998,39 +5024,68 @@ $("device-pair").onclick = () => {
   openPair();
 };
 $("open-settings").onclick = settings;
-$("add-workspace").onclick = openWorkspacePicker;
-$("workspace-select").onchange = () =>
-  selectWorkspace($("workspace-select").value).catch(showError);
+$("add-workspace").onclick = () => openWorkspacePicker();
+$("workspace-select").onclick = () => openWorkspacePicker(true);
+$("recent-directories").onchange = () => {
+  const path = $("recent-directories").value;
+  if (!path || state.directoryAdding) return;
+  $("workspace-dialog").close();
+  const current = state.current?.cwd || selectedCwd();
+  if (!current || pathKey(path) !== pathKey(current))
+    return selectWorkspace(path).catch(showError);
+};
 $("directory-path-form").onsubmit = (event) => {
   event.preventDefault();
-  if (canBrowseComputer()) browseDirectory($("directory-path").value.trim());
-  else $("select-directory").click();
+  if (canBrowseComputer()) return browseDirectory(directoryInput() || directoryStart());
+  $("select-directory").click();
 };
+$("directory-root").onclick = () => browseDirectory(directoryStart());
+$("directory-home").onclick = () => browseDirectory(state.directory?.home || "~");
+$("directory-up").onclick = () => browseDirectory(state.directory?.parent || directoryStart());
 $("directory-path").oninput = () => {
-  $("select-directory").disabled = canBrowseComputer() || !$("directory-path").value.trim();
+  state.directoryVersion++;
+  $("directory-list").setAttribute("aria-busy", "false");
+  $("directory-error").textContent = "";
+  updateDirectoryControls();
 };
 $("directory-hidden").onchange = () =>
-  browseDirectory($("directory-path").value.trim());
+  browseDirectory(state.directory?.path);
 $("workspace-dialog").addEventListener("close", () => {
+  if ($("workspace-dialog").open) return;
   state.directoryVersion++;
   state.directory = null;
+  state.directoryAdding = false;
 });
 $("select-directory").onclick = async () => {
-  const path = canBrowseComputer() ? state.directory?.path : $("directory-path").value.trim();
-  if (!path) return;
+  const path = directoryInput();
+  if (!path || state.directoryAdding || $("select-directory").disabled) return;
   const generation = state.generation;
+  const version = ++state.directoryVersion;
+  state.directoryAdding = true;
+  $("directory-path").disabled = true;
+  $("recent-directories").disabled = true;
   $("select-directory").disabled = true;
   try {
     const result = await rpc("codexrm/workspace/add", { path });
     if (generation !== state.generation) return;
+    if (version !== state.directoryVersion || !$("workspace-dialog").open) return;
     state.workspaces = result.workspaces || [];
     $("workspace-dialog").close();
-    await selectWorkspace(path);
-    toast(`已添加工作区 ${folderName(path)}`);
+    const selected = result.path || path;
+    const current = state.current?.cwd || selectedCwd();
+    if (current && pathKey(selected) === pathKey(current)) renderWorkspaces();
+    else await selectWorkspace(selected);
+    toast(`已选择工作目录 ${folderName(selected)}`);
   } catch (e) {
-    if (generation === state.generation) {
+    if (generation === state.generation && version === state.directoryVersion) {
       $("directory-error").textContent = e.message;
       $("select-directory").disabled = false;
+    }
+  } finally {
+    if (version === state.directoryVersion) {
+      state.directoryAdding = false;
+      $("directory-path").disabled = false;
+      $("recent-directories").disabled = false;
     }
   }
 };

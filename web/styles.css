@@ -995,7 +995,7 @@ svg {
   background: var(--surface-hover);
   color: var(--text);
 }
-.home #workspace-select {
+.home #workspace-label {
   flex: 0 1 auto;
   width: auto;
   max-width: min(430px, 60vw);
@@ -1270,6 +1270,9 @@ svg {
 }
 .workspace-path {
   display: flex;
+  background: transparent;
+  padding: 2px 0;
+  text-align: left;
   flex: 1;
   gap: 6px;
   align-items: center;
@@ -1281,15 +1284,9 @@ svg {
   width: 16px;
   height: 16px;
 }
-#workspace-select {
+#workspace-label {
   flex: 1;
   min-width: 0;
-  width: 100%;
-  border: none;
-  background: transparent;
-  padding: 2px 0;
-  appearance: none;
-  cursor: pointer;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -1297,10 +1294,6 @@ svg {
 #workspace-select:disabled {
   cursor: default;
   opacity: 0.6;
-}
-#workspace-select option {
-  background: var(--surface);
-  color: var(--text);
 }
 #composer-hint {
   white-space: nowrap;
@@ -1888,6 +1881,24 @@ html[data-theme="light"] .markdown {
 .directory-dialog {
   width: min(590px, calc(100% - 24px));
 }
+.directory-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.directory-dialog > :not(.directory-list) {
+  flex-shrink: 0;
+}
+.directory-dialog .dialog-header,
+#directory-device {
+  margin-bottom: 12px;
+}
+#directory-device,
+#directory-error {
+  overflow-wrap: anywhere;
+}
+#directory-error:empty {
+  display: none;
+}
 .directory-path-form {
   display: flex;
   gap: 8px;
@@ -1903,23 +1914,31 @@ html[data-theme="light"] .markdown {
   padding: 11px 14px;
   white-space: nowrap;
 }
-.directory-shortcuts {
+.directory-shortcuts,
+#directory-shortcuts {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin: 13px 0;
 }
-.directory-shortcuts button {
+.directory-shortcuts {
+  margin: 10px 0;
+}
+#recent-directories {
+  width: 96px;
+}
+.directory-shortcuts button,
+#recent-directories {
   color: var(--muted);
-  font-size: 11px;
-  padding: 6px 10px;
-  background: var(--surface);
-  border-radius: 6px;
+  font-size: 12px;
+  padding: 7px 9px;
+  background: var(--surface-raised);
+  border-radius: 10px;
 }
 .directory-list {
-  min-height: 160px;
+  min-height: min(140px, 22dvh);
   max-height: 36dvh;
   overflow-y: auto;
+  overscroll-behavior: contain;
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
   padding: 7px 0;
@@ -1927,6 +1946,12 @@ html[data-theme="light"] .markdown {
 .directory-list[aria-busy="true"] {
   opacity: 0.45;
   pointer-events: none;
+}
+.directory-list[aria-busy="true"]:empty::before {
+  content: "正在读取…";
+  display: block;
+  text-align: center;
+  padding: 16px;
 }
 .directory-entry {
   display: flex;
@@ -1943,8 +1968,10 @@ html[data-theme="light"] .markdown {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.directory-shortcuts button:hover,
 .directory-entry:hover {
-  background: var(--surface);
+  background: var(--surface-hover);
+  color: var(--text);
 }
 .directory-entry svg {
   width: 17px;
@@ -1959,11 +1986,11 @@ html[data-theme="light"] .markdown {
   justify-content: space-between;
   align-items: center;
   gap: 10px;
-  margin-top: 20px;
+  margin-top: 14px;
 }
-.directory-footer label {
+.directory-dialog .directory-footer label {
   display: flex;
-  gap: 7px;
+  gap: 8px;
   align-items: center;
   margin: 0;
 }
@@ -1973,12 +2000,12 @@ html[data-theme="light"] .markdown {
 }
 .directory-footer .primary-button {
   width: auto;
-  margin: 0;
+  margin: 0 0 0 auto;
   padding: 11px 16px;
 }
 .dialog .directory-note {
   font-size: 11px;
-  margin: 16px 0 0;
+  margin: 10px 0 0;
 }
 .dialog-header {
   display: flex;
@@ -2447,6 +2474,12 @@ html[data-theme="light"] .markdown {
   }
   .directory-footer {
     flex-wrap: wrap;
+  }
+  .directory-dialog .directory-path-form input {
+    font-size: 16px;
+  }
+  .directory-dialog .directory-shortcuts button {
+    padding-inline: 7px;
   }
   .setup-guide summary {
     display: flex;

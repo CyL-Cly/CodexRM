@@ -13,16 +13,16 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="CodexRM" />
     <title>CodexRM · 远程工作区</title>
-    <link rel="icon" href="/icons/icon.svg?v=20261227-2" type="image/svg+xml" />
-    <link rel="apple-touch-icon" href="/icons/icon-192.png?v=20261227-2" />
-    <link rel="manifest" href="/manifest.webmanifest?v=20261227-2" />
-    <link rel="modulepreload" href="/app.js?v=20261227-2" />
-    <link rel="modulepreload" href="/chat-markdown.js?v=20261227-2" />
-    <script src="/theme.js?v=20261227-2"></script>
-    <link rel="stylesheet" href="/dsh-theme.css?v=20261227-2" />
-    <link rel="stylesheet" href="/styles.css?v=20261227-2" />
-    <script src="/pwa.js?v=20261227-2" defer></script>
-    <script src="/app.js?v=20261227-2" type="module"></script>
+    <link rel="icon" href="/icons/icon.svg?v=20270101-1" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icons/icon-192.png?v=20270101-1" />
+    <link rel="manifest" href="/manifest.webmanifest?v=20270101-1" />
+    <link rel="modulepreload" href="/app.js?v=20270101-1" />
+    <link rel="modulepreload" href="/chat-markdown.js?v=20270101-1" />
+    <script src="/theme.js?v=20270101-1"></script>
+    <link rel="stylesheet" href="/dsh-theme.css?v=20270101-1" />
+    <link rel="stylesheet" href="/styles.css?v=20270101-1" />
+    <script src="/pwa.js?v=20270101-1" defer></script>
+    <script src="/app.js?v=20270101-1" type="module"></script>
   </head>
   <body>
     <div id="app">
@@ -248,16 +248,11 @@
               </div>
             </form>
             <div class="composer-meta">
-              <label class="workspace-path"
+              <button class="workspace-path" id="workspace-select" type="button"
+                aria-haspopup="dialog" aria-controls="workspace-dialog" disabled
                 ><span data-icon="folder"></span
-                ><select
-                  id="workspace-select"
-                  aria-label="当前工作区"
-                  title="切换工作区并新建会话"
-                  disabled
-                >
-                  <option value="">选择工作区文件夹</option></select
-                ><span data-icon="chevron"></span></label
+                ><span id="workspace-label">选择工作目录</span
+                ><span data-icon="chevron"></span></button
               ><span id="composer-hint">Enter 发送 · Shift Enter 换行</span>
             </div>
             <p class="footnote">任务在你的电脑上运行</p>
@@ -383,7 +378,7 @@
       </div>
       <form id="settings-form">
         <p class="field-help">
-          在左侧“工作区”添加或切换文件夹。同一台设备可以管理多个目录。
+          点击输入框旁的目录路径，可以浏览电脑上的文件夹或输入完整路径。
         </p>
         <label for="sandbox">文件访问</label
         ><select id="sandbox">
@@ -437,11 +432,19 @@
         ><input
           id="directory-path"
           autocomplete="off"
-          placeholder="输入设备上的绝对目录路径"
-          required
+          autocapitalize="none"
+          spellcheck="false"
+          placeholder="输入电脑上的完整路径"
         /><button id="browse-directory" class="secondary-button" type="submit">前往</button>
       </form>
-      <div id="directory-shortcuts" class="directory-shortcuts"></div>
+      <div class="directory-shortcuts">
+        <select id="recent-directories" aria-label="最近目录" hidden></select>
+        <div id="directory-shortcuts">
+          <button id="directory-up" type="button" hidden>上一级</button>
+          <button id="directory-root" type="button">根目录</button>
+          <button id="directory-home" type="button">主目录</button>
+        </div>
+      </div>
       <div id="directory-error" class="form-error" role="alert"></div>
       <div
         id="directory-list"
@@ -449,7 +452,7 @@
         role="list"
         aria-label="设备文件夹"
       ></div>
-      <div class="directory-footer">
+      <div id="directory-footer" class="directory-footer">
         <label id="directory-hidden-row"
           ><input id="directory-hidden" type="checkbox" />显示隐藏目录</label
         ><button
@@ -461,8 +464,8 @@
           添加此文件夹
         </button>
       </div>
-      <p class="directory-note">
-        添加后可在同一台设备上切换多个工作区。移出列表只删除记录，保留文件和会话。
+      <p id="directory-note" class="directory-note">
+        确认后会固定此目录，切换目录会新建会话。
       </p>
     </dialog>
     <div id="thread-menu" class="thread-menu" role="menu" aria-label="对话操作" tabindex="-1" hidden>

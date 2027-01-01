@@ -4,9 +4,37 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 )
+
+func TestDirectoryPickerStartsAtComputer(t *testing.T) {
+	a := &Agent{cfg: Config{Cwd: filepath.Join(t.TempDir(), "missing"), AllowFileManagement: true, DataDir: t.TempDir()}}
+	for _, params := range []map[string]any{nil, {"rootsOnly": true, "path": "~"}} {
+		result, err := a.workspaceRPC("codexrm/fs/list", params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list := result.(*directoryListing)
+		if list.Parent != "" || len(list.Roots) == 0 || !filepath.IsAbs(list.Roots[0].Path) {
+			t.Fatalf("missing filesystem roots: %+v", list)
+		}
+		if runtime.GOOS == "windows" {
+			if list.Path != "" || len(list.Directories) != 0 {
+				t.Fatalf("drive picker exposed a selected directory: %+v", list)
+			}
+		} else if list.Path != "/" || list.Roots[0].Path != "/" {
+			t.Fatalf("expected filesystem root: %+v", list)
+		}
+	}
+	outside := t.TempDir()
+	input := outside + string(filepath.Separator) + "."
+	result, err := a.workspaceRPC("codexrm/workspace/add", map[string]any{"path": input})
+	if err != nil || result.(map[string]any)["path"] != outside {
+		t.Fatalf("expected resolved path outside the default workspace, got %#v, %v", result, err)
+	}
+}
 
 func TestWorkspacesPersistAndConcurrentUpdates(t *testing.T) {
 	root := t.TempDir()

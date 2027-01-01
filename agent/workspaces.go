@@ -65,8 +65,8 @@ func (a *Agent) workspaceRPC(method string, params map[string]any) (any, error) 
 		if !a.allowsFileManagement() {
 			return nil, errFileManagementDisabled
 		}
-		if path == "" {
-			path = a.cfg.Cwd
+		if rootsOnly, _ := params["rootsOnly"].(bool); rootsOnly {
+			path = ""
 		}
 		hidden, _ := params["showHidden"].(bool)
 		return listDirectories(path, hidden)
@@ -120,7 +120,11 @@ func (a *Agent) workspaceRPC(method string, params map[string]any) (any, error) 
 			return nil, err
 		}
 	}
-	return map[string]any{"workspaces": workspaces}, nil
+	result := map[string]any{"workspaces": workspaces}
+	if method == "codexrm/workspace/add" {
+		result["path"] = path
+	}
+	return result, nil
 }
 
 func saveWorkspaceList(file string, workspaces []workspace) error {
@@ -135,7 +139,23 @@ func saveWorkspaceList(file string, workspaces []workspace) error {
 }
 
 func listDirectories(path string, showHidden bool) (*directoryListing, error) {
-	path, err := directoryPath(path)
+	home, _ := os.UserHomeDir()
+	out := &directoryListing{Home: home, Roots: []workspace{}, Directories: []workspace{}}
+	roots, err := directFileRoots()
+	if err != nil && path == "" {
+		return nil, fmt.Errorf("无法读取电脑盘符: %w", err)
+	}
+	for _, root := range roots {
+		out.Roots = append(out.Roots, workspace{Name: root, Path: root})
+	}
+	if path == "" {
+		// The Windows drive list has no selectable path. Unix has one real root.
+		if runtime.GOOS == "windows" {
+			return out, nil
+		}
+		path = "/"
+	}
+	path, err = directoryPath(path)
 	if err != nil {
 		return nil, err
 	}
@@ -143,20 +163,9 @@ func listDirectories(path string, showHidden bool) (*directoryListing, error) {
 	if err != nil {
 		return nil, fmt.Errorf("无法读取目录: %w", err)
 	}
-	home, _ := os.UserHomeDir()
-	out := &directoryListing{Path: path, Home: home, Parent: filepath.Dir(path), Roots: []workspace{}, Directories: []workspace{}}
+	out.Path, out.Parent = path, filepath.Dir(path)
 	if samePath(out.Parent, path) {
 		out.Parent = ""
-	}
-	if runtime.GOOS == "windows" {
-		for letter := 'A'; letter <= 'Z'; letter++ {
-			root := fmt.Sprintf("%c:\\", letter)
-			if info, err := os.Stat(root); err == nil && info.IsDir() {
-				out.Roots = append(out.Roots, workspace{Name: root, Path: root})
-			}
-		}
-	} else {
-		out.Roots = append(out.Roots, workspace{Name: "/", Path: "/"})
 	}
 	for _, entry := range entries {
 		if !showHidden && strings.HasPrefix(entry.Name(), ".") {

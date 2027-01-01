@@ -1992,7 +1992,8 @@ internal class MainActivity : ComponentActivity() {
             val blocked = InteractionCopy.modelBlockReason(online, readOnly, running, sending, loading)
             if (blocked == null) showEffortChoices() else toast(blocked)
         }
-        row("工作区", folderName(currentCwd).ifBlank { "选择" } + "  ⌄") { sheet.dismiss(); showWorkspaceChoices() }
+        row("工作目录", currentCwd.ifBlank { "选择" } + "  ⌄") { sheet.dismiss(); showWorkspaceChoices() }
+            .ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
         panel.addView(card, matchWidth())
         if (info.optBoolean("computerFiles") || info.optBoolean("directFiles")) {
             panel.addView(Ui.button(this, "电脑文件管理") { sheet.dismiss(); openWorkspaceFiles(currentCwd, currentThreadId, startAtComputer = true) }, matchWidth(top = 8))
@@ -2129,25 +2130,26 @@ internal class MainActivity : ComponentActivity() {
         if (mainBuilt) refreshModelChoices()
     }
 
+    private fun recentWorkspacePaths(): List<String> =
+        (sequenceOf(currentCwd) + threads.asSequence().sortedByDescending { it.lastActivityAt }.map { it.cwd } +
+            workspaces.asSequence().map { it.path }).filter { it.isNotBlank() }.distinctBy(::pathKey).toList()
+
     private fun showWorkspaceChoices() {
         if (sending || loading) return
-        val currentKey = pathKey(currentCwd)
-        val paths = (sequenceOf(currentCwd) + workspaces.asSequence().map { it.path } +
-            threads.asSequence().sortedByDescending { it.lastActivityAt }.map { it.cwd })
-            .filter { it.isNotBlank() }.distinctBy(::pathKey).toList()
-        val pickerGeneration = generation
-        val picker = MiuixDialog.Builder(this)
-            .setTitle("选择工作目录")
-            .setSingleChoiceItems(paths.toTypedArray(), paths.indexOfFirst { pathKey(it) == currentKey }) { dialog, index ->
-                dialog.dismiss()
-                val path = paths[index]
-                if (generation == pickerGeneration && pathKey(path) != pathKey(currentCwd)) selectWorkspace(path)
-            }
-            .setNegativeButton("取消", null)
-        if (online) picker.setNeutralButton("浏览其他目录") { _, _ ->
-            if (active(pickerGeneration) && online) openWorkspacePicker()
+        if (online && info.optBoolean("workspaces")) {
+            openWorkspacePicker(choosing = true)
+            return
         }
-        styledDialog(picker)
+        // Cached workspaces are still usable offline or with older connectors.
+        val paths = recentWorkspacePaths()
+        val pickerGeneration = generation
+        styledDialog(MiuixDialog.Builder(this)
+            .setTitle("选择工作目录")
+            .setSingleChoiceItems(paths.toTypedArray(), paths.indexOf(currentCwd)) { dialog, index ->
+                dialog.dismiss()
+                if (generation == pickerGeneration && paths[index] != currentCwd) selectWorkspace(paths[index])
+            }
+            .setNegativeButton("取消", null))
     }
 
     private fun selectedModel(): ModelOption? = selectedModelOption
@@ -4552,95 +4554,21 @@ internal class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun openWorkspacePicker() {
+    private fun openWorkspacePicker(choosing: Boolean = false) {
         if (!online) { toast("先连接设备，再添加工作区"); return }
         if (!info.optBoolean("workspaces")) { toast("请更新本地连接器，以使用目录浏览"); return }
-        val scroll = ScrollView(this); val column = Ui.column(this).apply { setPadding(Ui.dp(context, 20), 0, Ui.dp(context, 20), Ui.dp(context, 10)) }
-        // Baseline alignment probes weighted Compose views with an unspecified width.
-        val pathRow = Ui.column(this, false).apply { isBaselineAligned = false }
-        val pathInput = MiuixFieldView(this, "输入设备上的绝对目录路径")
-        pathRow.addView(pathInput, LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1f))
-        lateinit var browseDirectory: (String) -> Unit
-        val canBrowse = info.optBoolean("directFiles")
-        val go = Ui.button(this, "前往") { browseDirectory(pathInput.text) }; pathRow.addView(go)
-        go.visibility = if (canBrowse) View.VISIBLE else View.GONE
-        column.addView(pathRow, matchWidth())
-        val shortcuts = Ui.column(this, false); column.addView(shortcuts, matchWidth(top = 10))
-        val errorText = Ui.text(this, "", 12f, Ui.DANGER); column.addView(errorText, matchWidth())
-        val list = Ui.column(this); column.addView(list, matchWidth())
-        val hidden = MiuixCheckboxView(this, "显示隐藏目录").apply { visibility = if (canBrowse) View.VISIBLE else View.GONE }
-        val add = Ui.button(this, "添加此文件夹", primary = true) { }
-        add.isEnabled = false
-        // Give the checkbox the full row, including on narrow screens or at large font sizes.
-        column.addView(hidden, matchWidth(top = 14))
-        column.addView(add, matchWidth(top = 8))
-        column.addView(Ui.text(this, "添加后可切换多个工作区。移出列表只删除记录，保留文件和会话。", 12f, Ui.DIM), matchWidth(top = 10))
-        scroll.addView(column)
-        val dialog = styledDialog(MiuixDialog.Builder(this).setTitle("添加工作区").setView(scroll).setNegativeButton("取消", null))
-        val pickerGeneration = generation
-        var version = 0; var selectedPath = ""
-        var adding = false
-        fun render(result: JSONObject) {
-            selectedPath = result.string("path"); pathInput.text = selectedPath
-            errorText.text = ""; add.isEnabled = selectedPath.isNotEmpty(); shortcuts.removeAllViews(); list.removeAllViews()
-            val links = ArrayList<Workspace>()
-            result.string("parent").takeIf { it.isNotEmpty() }?.let { links += Workspace("上一级", it) }
-            result.string("home").takeIf { it.isNotEmpty() }?.let { links += Workspace("主目录", it) }
-            val roots = result.arrayAt("roots"); for (index in 0 until roots.length()) roots.optJSONObject(index)?.let { links += Workspace(it.string("name"), it.string("path")) }
-            links.forEach { link -> shortcuts.addView(Ui.text(this, link.name, 12f, Ui.MUTED).apply {
-                background = Ui.ripple(Ui.SURFACE, Ui.dp(context, 6).toFloat()); gravity = Gravity.CENTER
-                setOnClickListener { browseDirectory(link.path) }
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 48)).apply { rightMargin = Ui.dp(this@MainActivity, 6) }) }
-            val directories = result.arrayAt("directories")
-            for (index in 0 until directories.length()) {
-                val directory = directories.optJSONObject(index) ?: continue
-                val row = Ui.column(this, false).apply {
-                    gravity = Gravity.CENTER_VERTICAL; setPadding(Ui.dp(context, 8), 0, 0, 0)
-                    addView(IconView(context, "folder", Ui.MUTED), LinearLayout.LayoutParams(Ui.dp(context, 18), Ui.dp(context, 18)))
-                    addView(Ui.text(context, directory.string("name"), 13f).apply { setPadding(Ui.dp(context, 12), 0, 0, 0) }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                    addView(IconView(context, "right", Ui.MUTED), LinearLayout.LayoutParams(Ui.dp(context, 16), Ui.dp(context, 16)))
-                    setOnClickListener { browseDirectory(directory.string("path")) }
-                }
-                list.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 48)))
-            }
-            if (directories.length() == 0) list.addView(Ui.text(this, "此目录没有可显示的子文件夹，可以直接添加。", 12f, Ui.DIM), matchWidth())
-            if (result.optBoolean("truncated")) errorText.text = "仅显示前 500 个子目录，也可以输入完整路径。"
-        }
-        browseDirectory = fun(path: String) {
-            if (adding || !active(pickerGeneration)) return
-            val requestVersion = ++version; add.isEnabled = false; errorText.text = "正在读取…"
-            rpc("codexrm/fs/list", JSONObject().put("path", path).put("showHidden", hidden.checked)) { result, error ->
-                if (!active(pickerGeneration) || requestVersion != version || !dialog.isShowing) return@rpc
-                if (result != null) render(result) else { errorText.text = error?.message; add.isEnabled = false }
-            }
-        }
-        go.setOnClickListener { browseDirectory(pathInput.text) }
-        hidden.onChanged = { if (selectedPath.isNotEmpty()) browseDirectory(selectedPath) }
-        add.setOnClickListener {
-            if (adding || !active(pickerGeneration) || sending || loading) return@setOnClickListener
-            val path = if (canBrowse) selectedPath else pathInput.text.trim()
-            if (path.isEmpty()) { errorText.text = "请输入电脑上的工作区绝对路径。"; return@setOnClickListener }
-            adding = true
-            add.isEnabled = false
-            rpc("codexrm/workspace/add", JSONObject().put("path", path)) { result, error ->
-                if (!active(pickerGeneration)) return@rpc
-                adding = false
-                if (result != null) {
-                    if (dialog.isShowing && pathKey(path) != pathKey(currentCwd)) selectWorkspace(path)
-                    loadWorkspaces(pickerGeneration) { refreshWorkspaceUsage() }
-                    dialog.dismiss()
-                    toast("工作区已添加")
-                } else {
-                    add.isEnabled = true
-                    errorText.text = error?.message
-                }
-            }
-        }
-        val initialPath = currentCwd.ifEmpty { info.string("cwd") }
-        if (canBrowse) browseDirectory(initialPath) else {
-            pathInput.text = initialPath
-            add.isEnabled = true
-        }
+        if (sending || loading) { toast("请等待当前请求完成"); return }
+        val owner = generation
+        WorkspacePicker(
+            windows = windowsWorkspace(),
+            canBrowse = info.optBoolean("directFiles"),
+            rpc = ::rpc,
+            active = { active(owner) },
+            onSelected = { path ->
+                if (currentCwd.isEmpty() || pathKey(path) != pathKey(currentCwd)) selectWorkspace(path)
+            },
+            onAdded = { loadWorkspaces(owner) { refreshWorkspaceUsage() } },
+        ).show(this, choosing, if (choosing) recentWorkspacePaths() else emptyList())
     }
 
     private fun showDevices(anchor: View) {
@@ -7117,8 +7045,9 @@ internal class MainActivity : ComponentActivity() {
         return true
     }
     private fun requestKey(id: Any?): String = "${id?.javaClass?.simpleName}:${id.toString()}"
+    private fun windowsWorkspace() = info.string("os").ifBlank { device?.os.orEmpty() }.equals("windows", ignoreCase = true)
     private fun pathKey(path: String): String {
-        var value = if (info.string("os") == "windows" || device?.os == "windows") path.replace('\\', '/').lowercase() else path
+        var value = if (windowsWorkspace()) path.replace('\\', '/').lowercase() else path
         value = value.trimEnd('/'); return value.ifEmpty { "/" }
     }
     private fun folderName(path: String): String = path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifEmpty { path }

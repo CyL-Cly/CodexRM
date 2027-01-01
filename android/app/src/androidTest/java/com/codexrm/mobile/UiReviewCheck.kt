@@ -366,14 +366,92 @@ internal object UiReviewCheck {
 
     private fun verifyWorkspacePicker() {
         clickText("选择模型")
-        clickText("工作区")
+        expectText("/workspace/demo")
+        clickText("工作目录")
+        expectText("选择工作目录")
+        expectText("电脑未开放目录浏览")
+        expectAbsent("/workspace/demo")
+        expectAbsent("前往")
+        clickText("最近目录")
         expectText("/workspace/docs")
-        clickText("浏览其他目录")
-        expectText("添加工作区")
-        expectText("显示隐藏目录")
-        expectText("添加此文件夹")
+        clickText("返回")
+        expectText("选择此目录")
+        setSearchText("/external/project")
+        expectText("/external/project")
+        clickText("选择此目录")
         expectText("设备未连接")
         goBack()
+
+        var selected = ""
+        val requests = mutableListOf<String>()
+        onMain {
+            WorkspacePicker(windows = true, canBrowse = true, active = { true },
+                onSelected = { selected = it }, onAdded = {},
+                rpc = { method, params, callback ->
+                    val path = params.string("path")
+                    requests += path
+                    val result = when {
+                        method == "codexrm/workspace/add" -> JSONObject().put("path", path)
+                        params.optBoolean("rootsOnly") -> JSONObject().put("path", "C:\\Home")
+                            .put("roots", JSONArray().put(Workspace("D:\\", "D:\\").toJson()))
+                            .put("directories", JSONArray().put(Workspace("ignored", "C:\\Home\\ignored").toJson()))
+                        else -> JSONObject().put("path", path).put("directories",
+                            JSONArray().put(Workspace("项目", "D:\\项目").toJson()))
+                    }
+                    callback.onComplete(result, null)
+                }).show(screen, choosing = true, paths = listOf("C:\\workspace"))
+        }
+        expectText("D:\\")
+        expectAbsent("ignored")
+        expectAbsent("C:\\workspace")
+        capture("workspace-drives")
+        clickText("D:\\")
+        expectText("项目")
+        expectText("显示隐藏目录")
+        capture("workspace-directories")
+        clickText("上一级")
+        clickText("D:\\")
+        clickText("项目")
+        expectText("D:\\项目")
+        setSearchText("E:\\其他目录")
+        expectText("E:\\其他目录")
+        expectAbsent("项目")
+        expectAbsent("显示隐藏目录")
+        clickText("选择此目录")
+        test.waitForIdleSync()
+        check(selected == "E:\\其他目录" && requests == listOf("~", "D:\\", "~", "D:\\", "D:\\项目", selected)) {
+            "Unexpected picker navigation: $requests, selected $selected"
+        }
+
+        requests.clear()
+        lateinit var pending: RpcCallback
+        onMain {
+            WorkspacePicker(windows = false, canBrowse = true, active = { true },
+                onSelected = { selected = it }, onAdded = {},
+                rpc = { method, params, callback ->
+                    val path = params.string("path")
+                    requests += path
+                    when {
+                        method == "codexrm/workspace/add" -> callback.onComplete(JSONObject().put("path", "/opt/demo"), null)
+                        path == "/" -> callback.onComplete(JSONObject().put("path", "/").put("directories",
+                            JSONArray().put(Workspace("srv", "/srv").toJson())), null)
+                        else -> pending = callback
+                    }
+                }).show(screen, choosing = false, paths = emptyList())
+        }
+        expectText("srv")
+        expectAbsent("上一级")
+        clickText("srv")
+        expectText("正在读取")
+        setSearchText("/opt/demo/.")
+        onMain { pending.onComplete(JSONObject().put("path", "/srv"), null) }
+        expectText("/opt/demo/.")
+        expectAbsent("srv")
+        clickText("添加此文件夹")
+        test.waitForIdleSync()
+        check(requests == listOf("/", "/srv", "/opt/demo/.") && selected == "/opt/demo") {
+            "Unexpected Linux picker navigation: $requests, selected $selected"
+        }
     }
 
     private fun seedMain(online: Boolean) {
@@ -522,17 +600,17 @@ internal object UiReviewCheck {
 
     private fun setSearchText(value: String) {
         test.waitForIdleSync()
-        val root = test.uiAutomation.rootInActiveWindow ?: error("No active model picker")
+        val root = test.uiAutomation.rootInActiveWindow ?: error("No active picker")
         var search: AccessibilityNodeInfo? = null
         fun visit(node: AccessibilityNodeInfo) {
-            if (node.className?.toString() == EditText::class.java.name) search = node
+            if (node.isEditable || node.className?.toString() == EditText::class.java.name) search = node
             for (index in 0 until node.childCount) node.getChild(index)?.let(::visit)
         }
         visit(root)
-        val target = search ?: error("No model search field")
+        val target = search ?: error("No editable field in picker")
         check(target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
-        })) { "Cannot enter model search" }
+        })) { "Cannot enter text in picker" }
         test.waitForIdleSync()
     }
 
@@ -540,6 +618,8 @@ internal object UiReviewCheck {
         val deadline = SystemClock.uptimeMillis() + 5_000
         do {
             test.waitForIdleSync()
+            // Compose can replace a dialog's body without changing the active window.
+            if (android.os.Build.VERSION.SDK_INT >= 33) test.uiAutomation.clearCache()
             val matches = test.uiAutomation.rootInActiveWindow?.matchingTextNodes(text).orEmpty()
             if (matches.isNotEmpty()) return matches
             SystemClock.sleep(80)
@@ -550,6 +630,7 @@ internal object UiReviewCheck {
     private fun clickText(text: String) {
         val deadline = SystemClock.uptimeMillis() + 5_000
         do {
+            if (android.os.Build.VERSION.SDK_INT >= 33) test.uiAutomation.clearCache()
             val candidates = test.uiAutomation.rootInActiveWindow?.matchingTextNodes(text).orEmpty()
                 .sortedByDescending { it.text?.toString() == text || it.contentDescription?.toString() == text }
             for (node in candidates) {

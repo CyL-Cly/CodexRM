@@ -2618,6 +2618,133 @@ test("history images reuse disk bytes and stay scoped to the pairing and message
   await assert.rejects(after.app.readAttachment("image"), /cache miss/);
 });
 
+test("the workspace control starts at drives, goes up to the computer and confirms the edited path", async () => {
+  const { app, context, elements } = newThreadApp();
+  const el = (id) => elements.get(id);
+  app.state.info = { workspaces: true, directFiles: true, os: "windows", cwd: "C:\\old" };
+  app.state.current = { id: "original", cwd: "C:\\old" };
+  el("prompt").value = "draft in the old thread";
+  const calls = [];
+  context.rpc = async (method, params) => {
+    calls.push([method, params.path]);
+    if (method === "codexrm/workspace/add") return { path: "E:\\项目", workspaces: [{ name: "项目", path: "E:\\项目" }] };
+    assert.equal(method, "codexrm/fs/list");
+    if (params.rootsOnly) {
+      // Old agents include the requested directory even when only the drives are needed.
+      return { path: "C:\\Home", roots: [{ name: "D:\\", path: "D:\\" }], directories: [{ name: "ignored" }] };
+    }
+    return { path: params.path, parent: "", directories: [{ name: "Other", path: "D:\\Other" }] };
+  };
+  app.renderWorkspacePath();
+  await el("workspace-select").onclick();
+  assert.equal(el("directory-path").value, "");
+  assert.equal(el("directory-list").childElementCount, 1);
+  assert.equal(el("directory-list").firstElementChild.title, "D:\\");
+  assert.equal(el("select-directory").disabled, true);
+  assert.equal(el("directory-hidden-row").hidden, true);
+  await el("directory-list").firstElementChild.onclick();
+  assert.equal(el("directory-path").value, "D:\\");
+  assert.equal(el("select-directory").disabled, false);
+  assert.equal(el("directory-up").hidden, false);
+  await el("directory-up").onclick();
+  assert.equal(el("directory-path").value, "");
+  assert.equal(el("directory-up").hidden, true);
+  await el("directory-list").firstElementChild.onclick();
+  el("directory-path").value = "E:/项目/.";
+  el("directory-path").oninput();
+  assert.equal(el("directory-list").hidden, true);
+  assert.equal(el("directory-up").hidden, true);
+  await el("select-directory").onclick();
+  assert.deepEqual(calls.map(([, path]) => path), ["~", "D:\\", "~", "D:\\", "E:/项目/."]);
+  assert.equal(el("workspace-label").textContent, "E:\\项目");
+  assert.equal(el("workspace-dialog").open, false);
+  assert.equal(app.state.current, null);
+  assert.equal(app.state.drafts["device:thread:original"], "draft in the old thread");
+  let started;
+  context.rpc = async (method, params) => {
+    if (method === "thread/start") {
+      started = params.cwd;
+      return { thread: { id: "new", cwd: started } };
+    }
+    return { turn: { id: "first", status: "inProgress", items: [] } };
+  };
+  el("prompt").value = "start in the new folder";
+  await app.submit();
+  assert.equal(started, "E:\\项目");
+});
+
+test("Unix starts at / and a pending listing cannot overwrite a typed path", async () => {
+  const { app, context, elements } = newThreadApp();
+  app.state.info = { workspaces: true, directFiles: true, os: "linux", cwd: "/missing" };
+  const pending = deferred();
+  const calls = [];
+  context.rpc = async (method, params) => {
+    calls.push([method, params.path]);
+    if (params.path === "/") return { path: "/", directories: [{ name: "var", path: "/var" }] };
+    return pending.promise;
+  };
+  await elements.get("add-workspace").onclick();
+  const path = elements.get("directory-path");
+  assert.equal(path.value, "/");
+  assert.equal(elements.get("directory-up").hidden, true);
+  assert.equal(elements.get("select-directory").disabled, false);
+  const request = elements.get("directory-list").firstElementChild.onclick();
+  path.value = "/srv/custom";
+  path.oninput();
+  pending.resolve({ path: "/var", directories: [] });
+  await request;
+  assert.deepEqual(calls, [["codexrm/fs/list", "/"], ["codexrm/fs/list", "/var"]]);
+  assert.equal(path.value, "/srv/custom");
+  assert.equal(elements.get("select-directory").disabled, false);
+  assert.equal(elements.get("directory-list")["aria-busy"], "false");
+});
+
+test("root and home stay usable after a failed listing and after manual edits", async () => {
+  const { app, context, elements } = newThreadApp();
+  const el = (id) => elements.get(id);
+  app.state.info = { workspaces: true, directFiles: true, os: "Windows", cwd: "C:\\project" };
+  const calls = [];
+  context.rpc = async (method, params) => {
+    assert.equal(method, "codexrm/fs/list");
+    calls.push([params.path, !!params.rootsOnly, params.showHidden]);
+    if (calls.length === 1) throw new Error("目录不可用");
+    const home = "D:\\Home";
+    if (params.rootsOnly) return { roots: [{ name: "D:\\", path: "D:\\" }], home };
+    return { path: home, home, parent: "D:\\", directories: [] };
+  };
+  await el("workspace-select").onclick();
+  assert.equal(el("directory-error").textContent, "目录不可用");
+  assert.equal(el("select-directory").disabled, true);
+  assert.equal(el("directory-root").textContent, "此电脑");
+  await el("directory-home").onclick();
+  assert.equal(el("directory-path").value, "D:\\Home");
+  assert.equal(el("directory-hidden-row").hidden, false);
+  el("directory-hidden").checked = true;
+  await el("directory-hidden").onchange();
+  el("directory-path").value = "";
+  el("directory-path").oninput();
+  assert.equal(el("select-directory").disabled, true);
+  await el("directory-path-form").requestSubmit();
+  assert.equal(el("directory-list").firstElementChild.title, "D:\\");
+  assert.deepEqual(calls, [["~", true, false], ["~", false, false], ["D:\\Home", false, true], ["~", true, true]]);
+});
+
+test("a recent directory can still be selected without adding it again", async () => {
+  const { app, context, elements } = newThreadApp();
+  app.state.workspaces = [{ path: "/saved", name: "saved" }];
+  app.state.info = { workspaces: true, directFiles: false, cwd: "/old" };
+  const calls = [];
+  context.rpc = async (method) => { calls.push(method); };
+  await elements.get("workspace-select").onclick();
+  const recent = elements.get("recent-directories");
+  assert.equal(recent.hidden, false);
+  assert.ok(recent.options.some((option) => option.value === "/saved"));
+  recent.value = "/saved";
+  await recent.onchange();
+  assert.deepEqual(calls, []);
+  assert.equal(elements.get("workspace-label").textContent, "/saved");
+});
+
 test("a restricted computer accepts a known workspace path without browsing its directory", async () => {
   const { app, context, elements } = newThreadApp();
   app.state.info = { workspaces: true, directFiles: false, cwd: "/root" };
@@ -2633,6 +2760,8 @@ test("a restricted computer accepts a known workspace path without browsing its 
   assert.equal(elements.get("browse-directory").hidden, true);
   assert.deepEqual(calls, []);
   const path = elements.get("directory-path");
+  assert.equal(path.value, "");
+  assert.equal(elements.get("select-directory").disabled, true);
   path.value = "/project";
   path.oninput();
   assert.equal(elements.get("select-directory").disabled, false);
