@@ -285,6 +285,7 @@ l0,-`+(r+144)+`c-2,-159.3,-10,-310.7,-24,-454c-53.3,-528,-210,-949.7,
   const MAX_FORMULA_LENGTH = 4_096;
   const MAX_HIGHLIGHT_LENGTH = 24_000;
   const MAX_LANGUAGE_LENGTH = 48;
+  const COLLAPSE_CODE_LINES = 24;
   const MAX_CACHEABLE_SOURCE_LENGTH = 200_000;
   const RENDER_CACHE_LIMIT = 200;
   const HIGHLIGHT_CACHE_LIMIT = 200;
@@ -526,9 +527,20 @@ l0,-`+(r+144)+`c-2,-159.3,-10,-310.7,-24,-454c-53.3,-528,-210,-949.7,
     const language = String(token.info || "").trim().split(/\s+/, 1)[0].slice(0, MAX_LANGUAGE_LENGTH);
     const id = escapeAttribute(`code:${env?.itemId ?? ""}:${index}`);
     const body = highlightCode(content, language);
+    // The final newline terminates the last line. Avoid splitting large log dumps.
+    let lines = content && !content.endsWith("\n") ? 1 : 0;
+    for (let i = content.indexOf("\n"); i !== -1; i = content.indexOf("\n", i + 1)) lines++;
+    const count = lines >= 2 ? `<span class="code-lines">${lines} 行</span>` : "";
+    const expand = lines >= COLLAPSE_CODE_LINES
+      ? `<button type="button" class="code-expand" data-toggle-code-expand="${lines}" data-focus-id="${id}:expand" aria-expanded="false">展开全部 ${lines} 行</button>`
+      : "";
     // Slug is restricted to a safe attribute charset; visible label keeps original text.
     const langSlug = language.toLowerCase().replace(/[^a-z0-9+#._-]/g, "").slice(0, 32) || "text";
-    return `<div class="code-block" data-lang="${langSlug}"><div class="code-header"><span class="code-language">${escapeHtml(language || "纯文本")}</span><button type="button" class="code-copy" data-copy-code data-focus-id="${id}" aria-label="复制代码">${copyIcon}复制</button></div><pre tabindex="0" data-focus-id="${id}:body" aria-label="代码内容"><code>${body}</code></pre></div>\n`;
+    return `<div class="code-block${expand ? " is-collapsed" : ""}" data-lang="${langSlug}"><div class="code-header">` +
+      `<span class="code-language">${escapeHtml(language || "纯文本")}</span>${count}` +
+      `<button type="button" class="code-wrap" data-toggle-wrap data-focus-id="${id}:wrap" aria-pressed="false">换行</button>` +
+      `<button type="button" class="code-copy" data-copy-code data-focus-id="${id}" aria-label="复制代码">${copyIcon}复制</button></div>` +
+      `<pre tabindex="0" data-focus-id="${id}:body" aria-label="代码内容"><code>${body}</code></pre>${expand}</div>\n`;
   }
   md.renderer.rules.fence = md.renderer.rules.code_block = renderCode;
 

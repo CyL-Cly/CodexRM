@@ -61,6 +61,8 @@ function loadApp(storage = new Map(), hash = "", { hidden = false, webgl = null,
     querySelector() { return null; }
     getBoundingClientRect() { return { left: 100, top: 500 }; }
     focus() {}
+    click() { return this.onclick?.({ target: this }); }
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
     select() { this.selected = true; }
     requestSubmit() { return this.onsubmit?.({ preventDefault() {} }); }
     close() { this.open = false; this.listeners?.get("close")?.(); }
@@ -202,6 +204,186 @@ test("home uses a task-focused hero and live device/workspace context", () => {
   assert.equal(empty.elements.get("welcome-description").textContent, "连接你的电脑，让 Codex 继续手边的工作。");
 });
 
+function composerApp(harness = newThreadApp()) {
+  const { document, elements, context } = harness;
+  const prompt = elements.get("prompt");
+  const menu = elements.get("slash-menu");
+  menu.hidden = true;
+  prompt.focus = () => { document.activeElement = prompt; };
+  prompt.scrollHeight = 86;
+  const sends = [];
+  context.submit = (...args) => sends.push(args);
+  function type(value, isComposing = false) {
+    prompt.value = value;
+    prompt.oninput({ isComposing });
+  }
+  function key(key, modifiers = {}, listener = prompt.onkeydown) {
+    const event = { key, ...modifiers, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    listener(event);
+    return event.defaultPrevented;
+  }
+  return { ...harness, prompt, menu, type, key, sends };
+}
+
+test("welcome chips set editable, focused workspace drafts without submitting", () => {
+  const { app, elements, prompt, document, sends } = composerApp();
+  const html = readFileSync(new URL("index.html", import.meta.url), "utf8");
+  const welcome = html.match(/<section id="welcome"[\s\S]*?<\/section>/)[0];
+  const chips = [...welcome.matchAll(/<button type="button" data-starter="(\w+)">([^<]+)<\/button>/g)];
+  assert.deepEqual(chips.map(([, , label]) => label), ["审查改动", "定位报错", "解释结构", "补写测试"]);
+  const expected = [
+    "请审查当前工作区改动，指出潜在 bug、边界情况和回归风险。",
+    "请帮我定位最近报错的根因，并给出最小修复方案。",
+    "请简要说明当前项目目录结构、核心入口和运行方式。",
+    "请分析当前未覆盖的关键逻辑，并补充精简的单元测试。",
+  ];
+  for (const [i, [, starter]] of chips.entries()) {
+    const target = { closest: (selector) => selector === "[data-starter]" ? { dataset: { starter } } : null };
+    elements.get("prompt-starters").onclick({ target });
+    assert.equal(prompt.value, expected[i]);
+    assert.equal(app.state.drafts[`${app.state.selected}:workspace:/project`], expected[i]);
+    assert.equal(prompt.style.height, "86px");
+    assert.equal(document.activeElement, prompt);
+    assert.deepEqual([prompt.selectionStart, prompt.selectionEnd], [prompt.value.length, prompt.value.length]);
+  }
+  app.setHome(false);
+  assert.equal(elements.get("welcome").hidden, true);
+  assert.equal(sends.length, 0);
+});
+
+test("slash commands filter, wrap selection and accept with Enter, Tab or click without sending", () => {
+  const { app, prompt, menu, type, key, sends, document } = composerApp();
+  type("/");
+  assert.equal(menu.hidden, false);
+  assert.deepEqual(menu.children.map((button) => button.id), ["slash-review", "slash-plan", "slash-goal", "slash-model", "slash-clear", "slash-new"]);
+  assert.equal(prompt.getAttribute("aria-activedescendant"), "slash-review");
+  assert.ok(key("ArrowUp"));
+  assert.equal(prompt.getAttribute("aria-activedescendant"), "slash-new");
+  assert.ok(key("ArrowDown"));
+  assert.ok(key("ArrowDown"));
+  assert.deepEqual(menu.children.map((b) => b.getAttribute("aria-selected")), ["false", "true", "false", "false", "false", "false"]);
+  assert.ok(key("Enter"));
+  assert.match(prompt.value, /分步实施方案/);
+  assert.equal(menu.hidden, true);
+  assert.equal(prompt.getAttribute("aria-activedescendant"), null);
+  for (const [prefix, expected] of [["/re", /审查当前工作区改动/], ["/pl", /分步实施方案/], ["/go", /目标/]]) {
+    type(prefix);
+    assert.equal(menu.children.length, 1);
+    if (prefix === "/go") menu.children[0].click();
+    else assert.ok(key("Tab"));
+    assert.match(prompt.value, expected);
+    assert.equal(app.state.drafts[`${app.state.selected}:workspace:/project`], prompt.value);
+    assert.equal(document.activeElement, prompt);
+    assert.equal(menu.hidden, true);
+  }
+  assert.equal(sends.length, 0);
+});
+
+test("slash actions open model choices, clear only text and start a new chat without carrying the command over", () => {
+  const { app, elements, menu, type, key, prompt, sends } = composerApp();
+  app.state.current = { id: "old" };
+  const draft = `${app.state.selected}:thread:old`;
+  app.state.attachmentDrafts[draft] = [{ id: "file" }];
+  type("/cl");
+  assert.ok(key("Enter"));
+  assert.equal(prompt.value, "");
+  assert.equal(app.state.drafts[draft], undefined);
+  assert.equal(app.currentAttachments().length, 1);
+  type("/mo");
+  assert.ok(key("Tab"));
+  assert.equal(menu.hidden, true);
+  assert.equal(elements.get("model-menu").hidden, false);
+  assert.equal(elements.get("model-menu").dataset.pane, "models");
+  assert.equal(prompt.value, "");
+  assert.ok(key("Escape", {}, elements.get("model-menu").listeners.get("keydown")));
+  assert.equal(elements.get("model-menu").hidden, true);
+  app.state.drafts[`${app.state.selected}:workspace:/project`] = "原来的草稿";
+  type("/new");
+  assert.ok(key("Enter"));
+  assert.equal(app.state.current, null);
+  assert.equal(app.state.drafts[draft], undefined);
+  assert.equal(prompt.value, "原来的草稿");
+  assert.equal(sends.length, 0);
+});
+
+test("paths, whitespace, IME and dismissal leave normal composer input alone", () => {
+  const { type, key, prompt, menu, sends, documentListeners, document } = composerApp();
+  for (const value of ["看 /review", " /", "/etc/hosts", "/review/file", "/plan ", "/go\n", "/\t", "//", "/other"]) {
+    type("/");
+    type(value);
+    assert.equal(menu.hidden, true, value);
+    assert.equal(key("Tab"), false);
+    assert.equal(prompt.value, value);
+  }
+  type("/etc/hosts");
+  assert.ok(key("Enter"));
+  assert.equal(sends.length, 1);
+  type("/re", true);
+  assert.equal(menu.hidden, true);
+  type("/re");
+  for (const keyName of ["Enter", "Tab", "Escape", "ArrowDown"]) assert.equal(key(keyName, { isComposing: true }), false);
+  assert.equal(key("Enter", { keyCode: 229 }), false);
+  assert.equal(key("Enter", { shiftKey: true }), false);
+  assert.equal(menu.hidden, false);
+  assert.ok(key("Escape"));
+  assert.equal(menu.hidden, true);
+  assert.equal(prompt.value, "/re");
+  type("/go");
+  assert.equal(key("Tab", { shiftKey: true }), false);
+  assert.equal(menu.hidden, true);
+  type("/go");
+  documentListeners.get("pointerdown")({ target: document.body });
+  assert.equal(menu.hidden, true);
+  assert.equal(sends.length, 1);
+});
+
+test("Escape consumes one layer at a time before falling through to other shortcuts", () => {
+  const { app, elements, type, key, menu, documentListeners } = composerApp(deletionApp());
+  app.renderConnection();
+  const row = elements.get("workspaces").children[0].children[1].children.find((row) => row.dataset.threadId === "other");
+  row.onkeydown({ key: "ContextMenu", preventDefault() {} });
+  app.openThreadSearch();
+  elements.get("model-trigger").onclick();
+  type("/");
+  const layers = () => [!menu.hidden, !elements.get("model-menu").hidden, app.state.threadSearch.open, !elements.get("thread-menu").hidden];
+  assert.deepEqual(layers(), [true, true, true, true]);
+  const escape = () => key("Escape", {}, documentListeners.get("keydown"));
+  assert.ok(escape());
+  assert.deepEqual(layers(), [false, true, true, true]);
+  assert.ok(escape());
+  assert.deepEqual(layers(), [false, false, true, true]);
+  assert.ok(escape());
+  assert.deepEqual(layers(), [false, false, false, true]);
+  assert.ok(escape());
+  assert.deepEqual(layers(), [false, false, false, false]);
+  assert.equal(escape(), false);
+});
+
+test("ArrowUp recalls only the latest sent text in this conversation into an empty non-composing prompt", () => {
+  const { app, prompt, key, type, document, sends } = composerApp(messageActionsApp());
+  app.state.turns.at(-1).items.push({ type: "userMessage", content: [{ type: "localImage", path: "/pic" }] });
+  app.state.turns.push({ status: "pending", items: [{ type: "userMessage", content: [{ type: "text", text: "待发送" }] }] });
+  for (const modifiers of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { ctrlKey: true }, { metaKey: true }, { altKey: true }])
+    assert.equal(key("ArrowUp", modifiers), false);
+  assert.equal(prompt.value, "");
+  for (const value of [" ", "已有草稿"]) {
+    type(value);
+    assert.equal(key("ArrowUp"), false);
+    assert.equal(prompt.value, value);
+  }
+  type("");
+  assert.ok(key("ArrowUp"));
+  assert.equal(prompt.value, "新的请求\n第二行");
+  assert.equal(prompt.style.height, "86px");
+  assert.equal(document.activeElement, prompt);
+  assert.deepEqual([prompt.selectionStart, prompt.selectionEnd], [prompt.value.length, prompt.value.length]);
+  assert.equal(app.state.drafts[`${app.state.selected}:thread:thread`], prompt.value);
+  app.newChat();
+  assert.equal(key("ArrowUp"), false);
+  assert.equal(prompt.value, "");
+  assert.equal(sends.length, 0);
+});
+
 test("consecutive operations use one closed card headed by the latest operation", () => {
   const { app } = loadApp();
   const items = [
@@ -286,7 +468,6 @@ function messageActionsApp() {
   const prompt = elements.get("prompt");
   prompt.scrollHeight = 82;
   prompt.focus = () => { document.activeElement = prompt; };
-  prompt.setSelectionRange = (start, end) => { prompt.selectionStart = start; prompt.selectionEnd = end; };
   const copied = [];
   context.navigator.clipboard = { async writeText(text) { copied.push(text); } };
   // Model the nested buttons from the actual transcript markup, including the
@@ -382,6 +563,59 @@ test("reply, code and user copy confirm inline, extend on repeat and restore mar
     assert.ok(!button.classList.contains("is-copied"));
     assert.equal(elements.get("copy-status").textContent, "");
   }
+});
+
+test("code controls keep the full copy source, restore active views on streaming and use updated line counts", async () => {
+  const { app, document, action, copied, context, advance } = messageActionsApp();
+  const source = "long line ".repeat(20) + "\n" + "row\n".repeat(23);
+  const items = app.state.turns.at(-1).items;
+  items[1] = { ...items[1], text: "~~~text\n" + source };
+  app.renderMessages();
+  function controls(lines) {
+    const block = document.createElement("div");
+    block.classList.add("is-collapsed");
+    block.querySelector = (selector) => selector === "pre > code" ? { textContent: source } : null;
+    const wrap = action("toggle-wrap");
+    const expand = action("toggle-code-expand", String(lines));
+    const copy = action("copy-code");
+    for (const button of [wrap, expand, copy]) {
+      const closest = button.closest;
+      button.closest = (selector) => selector === ".code-block" ? block : closest(selector);
+    }
+    return { block, wrap, expand, copy };
+  }
+  const first = controls(24);
+  await first.copy.click();
+  assert.equal(copied.at(-1), source);
+  assert.equal(first.copy.textContent, "已复制");
+  await first.wrap.click();
+  await first.expand.click();
+  assert.ok(first.block.classList.contains("is-wrapped"));
+  assert.ok(!first.block.classList.contains("is-collapsed"));
+  assert.equal(first.wrap.getAttribute("aria-pressed"), "true");
+  assert.equal(first.expand.getAttribute("aria-expanded"), "true");
+  assert.equal(first.wrap.textContent, "不换行");
+  assert.equal(first.expand.textContent, "收起");
+  advance(1800);
+  assert.equal(first.copy.textContent, "复制");
+  items[1] = { ...items[1], text: items[1].text + "new line\n" };
+  app.renderMessages();
+  const next = controls(25);
+  const other = document.createElement("button");
+  other.dataset.focusId = "code:reply:1:wrap";
+  const node = document.createElement("div");
+  node.querySelectorAll = (selector) => selector.includes("aria-pressed") ? [first.wrap, first.expand] : [next.wrap, next.expand, other];
+  context.replaceMessageHTML(node, app.itemHTML(items[1]));
+  assert.ok(next.block.classList.contains("is-wrapped"));
+  assert.ok(!next.block.classList.contains("is-collapsed"));
+  await next.expand.click();
+  await next.wrap.click();
+  assert.equal(next.expand.getAttribute("aria-expanded"), "false");
+  assert.equal(next.expand.textContent, "展开全部 25 行");
+  assert.equal(next.wrap.getAttribute("aria-pressed"), "false");
+  assert.equal(next.wrap.textContent, "换行");
+  assert.ok(next.block.classList.contains("is-collapsed"));
+  assert.ok(!next.block.classList.contains("is-wrapped"));
 });
 
 test("streaming preserves a code confirmation across button replacement without restarting its timer", async () => {

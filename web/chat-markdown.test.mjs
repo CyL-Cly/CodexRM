@@ -68,6 +68,29 @@ test("streaming fences get a language label, copy control and safe highlighting;
   assert.doesNotMatch(render(`~~~js\nconst x = "${"a".repeat(25_000)}"\n~~~`), /hljs-/);
 });
 
+test("line counts and long-block controls follow source lines without changing copy text", () => {
+  for (const count of [0, 1, 2, 23, 24, 25]) {
+    const code = Array.from({ length: count }, (_, i) => `const row${i} = "<&>";\n`).join("");
+    const source = "~~~js\n" + code;
+    const html = render(source, 'stream"1');
+    assert.equal(render(source + "~~~", 'stream"1'), html);
+    assert.equal(html.includes('class="code-lines"'), count >= 2);
+    if (count >= 2) assert.ok(html.includes(`class="code-lines">${count} 行</span>`));
+    assert.match(html, /data-toggle-wrap data-focus-id="code:stream&quot;1:0:wrap" aria-pressed="false">换行/);
+    assert.equal(html.includes('class="code-block is-collapsed"'), count >= 24);
+    assert.equal(html.includes("data-toggle-code-expand"), count >= 24);
+    if (count >= 24) {
+      assert.ok(html.includes(`data-toggle-code-expand="${count}" data-focus-id="code:stream&quot;1:0:expand" aria-expanded="false">展开全部 ${count} 行`));
+    }
+    assert.match(html, /data-copy-code data-focus-id="code:stream&quot;1:0"/);
+    const inner = /<pre[^>]*><code>([\s\S]*?)<\/code><\/pre>/.exec(html)[1];
+    assert.equal(decodeEntities(inner.replace(/<[^>]+>/g, "")), code);
+  }
+  assert.match(render("~~~\r\na\r\n\r\nb"), /class="code-lines">3 行/);
+  assert.match(render("    one\n    two\n"), /class="code-lines">2 行/);
+  assert.match(render("~~~\n" + "x\n".repeat(23) + "last"), /展开全部 24 行/);
+});
+
 test("arbitrary HTML, non-web links and TeX resource commands do not become active HTML", () => {
   const html = render(lines(
     "<b>inline</b><video>", "", "[web](https://example.com/?a=1&b=2)",

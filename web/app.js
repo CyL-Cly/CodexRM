@@ -2869,7 +2869,7 @@ function positionModelMenu() {
   menu.style.bottom = `${window.innerHeight - bottom}px`;
   menu.style.maxHeight = `${Math.max(40, bottom - top - 12)}px`;
 }
-function openModelMenu() {
+function openModelMenu(pane = "root") {
   const menu = $("model-menu");
   if (!menu.hidden) return closeModelMenu(true);
   if ($("model-trigger").disabled) return;
@@ -2878,7 +2878,7 @@ function openModelMenu() {
   menu.showPopover?.();
   positionModelMenu();
   $("model-trigger").setAttribute("aria-expanded", "true");
-  modelMenuPane();
+  modelMenuPane(pane);
 }
 function isRunning() {
   if (state.readOnly) return false;
@@ -3666,6 +3666,30 @@ function toolHTML(id, title, text, status) {
 }
 const dirtyMessageItems = new Set();
 const messageRender = { threadId: null, layout: "", items: new Map(), blocks: new Map() };
+function toggleCodeView(button) {
+  const block = button.closest(".code-block");
+  if (button.dataset.toggleWrap !== undefined) {
+    const wrap = !block.classList.contains("is-wrapped");
+    block.classList.toggle("is-wrapped", wrap);
+    button.setAttribute("aria-pressed", String(wrap));
+    button.textContent = wrap ? "不换行" : "换行";
+  } else {
+    const expand = block.classList.contains("is-collapsed");
+    block.classList.toggle("is-collapsed", !expand);
+    button.setAttribute("aria-expanded", String(expand));
+    button.textContent = expand ? "收起" : `展开全部 ${button.dataset.toggleCodeExpand} 行`;
+  }
+}
+function replaceMessageHTML(node, html) {
+  // Only the item being patched needs its non-default views restored.
+  const toggles = node.querySelectorAll('.code-wrap[aria-pressed="true"], .code-expand[aria-expanded="true"]');
+  node.innerHTML = html;
+  if (!toggles.length) return;
+  const active = new Set([...toggles].map((button) => button.dataset.focusId));
+  for (const button of node.querySelectorAll("[data-toggle-wrap], [data-toggle-code-expand]")) {
+    if (active.has(button.dataset.focusId)) toggleCodeView(button);
+  }
+}
 function syncMessageBlocks(root, blocks, previous) {
   // Keeping unchanged nodes attached also keeps their measured heights and the
   // browser's scroll anchor. Recreating content-visibility nodes loses both.
@@ -3684,7 +3708,7 @@ function syncMessageBlocks(root, blocks, previous) {
       if (old?.node.parentNode === root) {
         if (key.startsWith("item:")) {
           // Keep the message box even when its content is finalized or changes.
-          if (old.node.innerHTML !== block.node.innerHTML) old.node.innerHTML = block.node.innerHTML;
+          if (old.node.innerHTML !== block.node.innerHTML) replaceMessageHTML(old.node, block.node.innerHTML);
           block.node = old.node;
         } else {
           old.node.replaceWith(block.node);
@@ -3743,7 +3767,7 @@ function renderMessages() {
       }
       const details = cached.node.querySelector("details");
       const wasOpen = details?.open;
-      cached.node.innerHTML = itemHTML(item, status, cached.active, item === retryItem);
+      replaceMessageHTML(cached.node, itemHTML(item, status, cached.active, item === retryItem));
       const updated = cached.node.querySelector("details");
       if (updated?.matches(".operation-group, .reasoning")) updated.open = disclosureOpen(updated.dataset.detail, cached.active);
       else if (wasOpen && updated) updated.open = true;
@@ -3934,6 +3958,8 @@ $("messages").addEventListener("click", async (event) => {
     if (item) openAsyncQuestions(item);
     return;
   }
+  const codeToggle = event.target.closest("[data-toggle-wrap], [data-toggle-code-expand]");
+  if (codeToggle) return toggleCodeView(codeToggle);
   const codeButton = event.target.closest("[data-copy-code]");
   if (codeButton) {
     const code = codeButton.closest(".code-block")?.querySelector("pre > code");
@@ -4549,11 +4575,90 @@ async function submit(event, mode = "auto") {
     } else renderPersistentNotice();
   }
 }
-function resizePrompt() {
-  $("prompt").style.height = "auto";
-  $("prompt").style.height = Math.min($("prompt").scrollHeight, 200) + "px";
+const starterPrompts = {
+  review: "请审查当前工作区改动，指出潜在 bug、边界情况和回归风险。",
+  debug: "请帮我定位最近报错的根因，并给出最小修复方案。",
+  explain: "请简要说明当前项目目录结构、核心入口和运行方式。",
+  tests: "请分析当前未覆盖的关键逻辑，并补充精简的单元测试。",
+};
+const slashCommands = [
+  { name: "/review", label: "填入代码审查提示词", text: starterPrompts.review },
+  { name: "/plan", label: "填入分步方案提示词", text: "请先分析需求，给出分步实施方案，说明每一步的风险和验收方式。任务是：" },
+  { name: "/goal", label: "填入目标驱动任务提示词", text: "请围绕以下目标持续推进，完成后验证结果并说明剩余风险。目标是：" },
+  { name: "/model", label: "打开模型选择器" },
+  { name: "/clear", label: "清空当前输入框草稿" },
+  { name: "/new", label: "新建对话" },
+];
+let slashIndex = -1;
+function closeSlashMenu() {
+  if (slashIndex < 0) return;
+  slashIndex = -1;
+  $("slash-menu").hidden = true;
+  $("prompt").removeAttribute("aria-activedescendant");
+}
+function selectSlashCommand(index) {
+  const options = $("slash-menu").children;
+  options[slashIndex]?.setAttribute("aria-selected", "false");
+  slashIndex = (index + options.length) % options.length;
+  const option = options[slashIndex];
+  option.setAttribute("aria-selected", "true");
+  $("prompt").setAttribute("aria-activedescendant", option.id);
+  option.scrollIntoView?.({ block: "nearest" });
+}
+function acceptSlashCommand(command) {
+  fillPrompt(command.text || "");
+  if (command.name === "/model") {
+    if ($("model-trigger").disabled) return toast("当前无法切换模型");
+    openModelMenu("models");
+  } else if (command.name === "/new") newChat();
+}
+function showSlashMenu(value) {
+  const matches = slashCommands.filter(({ name }) => name.startsWith(value));
+  if (!matches.length) return closeSlashMenu();
+  const menu = $("slash-menu");
+  menu.replaceChildren(...matches.map((command) => {
+    const option = document.createElement("button");
+    option.type = "button";
+    option.tabIndex = -1;
+    option.id = "slash-" + command.name.slice(1);
+    option.setAttribute("role", "option");
+    option.setAttribute("aria-selected", "false");
+    option.innerHTML = `<strong>${command.name}</strong><span>${command.label}</span>`;
+    option.onclick = () => acceptSlashCommand(command);
+    return option;
+  }));
+  menu.hidden = false;
+  selectSlashCommand(0);
+}
+function fillPrompt(text) {
+  const prompt = $("prompt");
+  prompt.value = text;
+  resizePrompt();
+  prompt.focus();
+  prompt.setSelectionRange(text.length, text.length);
+}
+function lastUserPrompt() {
+  if (!state.current || state.loading) return "";
+  for (let i = state.turns.length - 1; i >= 0; i--) {
+    const { items, status } = state.turns[i];
+    if (!items || status === "pending") continue;
+    for (let j = items.length - 1; j >= 0; j--) {
+      const item = items[j];
+      if (item.type !== "userMessage" || asyncQuestionReplies(item.content).length) continue;
+      const { text } = userContent(item.content);
+      if (text) return text;
+    }
+  }
+  return "";
+}
+function resizePrompt(typed = false) {
+  const prompt = $("prompt");
+  prompt.style.height = "auto";
+  prompt.style.height = Math.min(prompt.scrollHeight, 200) + "px";
   saveDraft();
   renderComposerControls();
+  if (typed && prompt.value.startsWith("/")) showSlashMenu(prompt.value);
+  else closeSlashMenu();
 }
 function pairCodeFromLink() {
   const params = new URLSearchParams(location.hash.slice(1));
@@ -4676,6 +4781,17 @@ function closeSidebar(restore = true) {
     target.focus();
   }
   sidebarReturnFocus = null;
+}
+function dismissPopover(event) {
+  if (event.isComposing || event.keyCode === 229) return;
+  if (slashIndex >= 0) closeSlashMenu();
+  else if (!$("model-menu").hidden) closeModelMenu(true);
+  else if (state.threadSearch.open) closeThreadSearch(true);
+  else if (threadMenuTarget) closeThreadMenu(true);
+  else return;
+  event.preventDefault();
+  event.stopPropagation?.();
+  return true;
 }
 function sidebarKeydown(event) {
   if (!isMobileLayout() || !document.body.classList.contains("sidebar-open")) return;
@@ -5039,8 +5155,8 @@ $("delete-thread-dialog").addEventListener("close", () => {
   (threadActionButton(target?.id) || threadActionButton(state.current?.id) || $("prompt")).focus();
 });
 $("thread-menu").addEventListener("keydown", (event) => {
-  if (event.key === "Escape" || event.key === "Tab") {
-    if (event.key === "Escape") event.preventDefault();
+  if (event.key === "Escape") return dismissPopover(event);
+  if (event.key === "Tab") {
     event.stopPropagation();
     closeThreadMenu(true);
   } else if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
@@ -5084,11 +5200,8 @@ $("thread-search-next").onclick = () => stepThreadSearch(1);
 $("thread-search-input").oninput = (event) =>
   setThreadSearchQuery(event?.target?.value ?? $("thread-search-input").value);
 $("thread-search-input").onkeydown = (event) => {
-  if (event.key === "Escape") {
-    event.preventDefault();
-    event.stopPropagation?.();
-    closeThreadSearch(true);
-  } else if (event.key === "Enter") {
+  if (event.key === "Escape") return dismissPopover(event);
+  if (event.key === "Enter" && !event.isComposing) {
     event.preventDefault();
     stepThreadSearch(event.shiftKey ? -1 : 1);
   }
@@ -5247,7 +5360,7 @@ $("effort").onchange = () => {
   saveModelPreference();
   renderModelControl();
 };
-$("model-trigger").onclick = openModelMenu;
+$("model-trigger").onclick = () => openModelMenu();
 $("permission-trigger").onclick = settings;
 $("choose-model").onclick = () => modelMenuPane("models");
 $("choose-effort").onclick = () => modelMenuPane("effort");
@@ -5264,7 +5377,8 @@ $("model-menu").addEventListener("toggle", (event) => {
 });
 $("model-menu").addEventListener("keydown", (event) => {
   if (event.isComposing) return;
-  if (event.key === "Escape" || (event.key === "Tab" && event.shiftKey)) {
+  if (event.key === "Escape") return dismissPopover(event);
+  if (event.key === "Tab" && event.shiftKey) {
     event.preventDefault();
     if ($("model-menu").dataset.pane !== "root") modelMenuPane();
     else closeModelMenu(true);
@@ -5286,6 +5400,7 @@ $("model-menu").addEventListener("keydown", (event) => {
   }
 });
 document.addEventListener("pointerdown", (event) => {
+  if (slashIndex >= 0 && event.target !== $("prompt") && !$("slash-menu").contains(event.target)) closeSlashMenu();
   if (threadMenuTarget && !$("thread-menu").contains(event.target) && !threadActionButton(threadMenuTarget.id)?.contains(event.target)) closeThreadMenu();
   if (!$("model-menu").hidden && !$("model-menu").contains(event.target) && !$("model-trigger").contains(event.target)) closeModelMenu();
 });
@@ -5327,9 +5442,34 @@ $("composer").addEventListener("drop", (event) => {
     addAttachments([...event.dataTransfer.files]).catch(showError);
   }
 });
-$("prompt").oninput = resizePrompt;
+$("prompt-starters").onclick = (event) => {
+  const chip = event.target.closest("[data-starter]");
+  if (chip) fillPrompt(starterPrompts[chip.dataset.starter]);
+};
+$("slash-menu").onmousedown = (event) => event.preventDefault();
+$("prompt").oninput = (event) => resizePrompt(!event?.isComposing);
 $("prompt").onkeydown = (e) => {
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === "Escape") return dismissPopover(e);
+  if (e.key === "Tab" && e.shiftKey) return closeSlashMenu();
+  if (slashIndex >= 0 && !e.shiftKey) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      return selectSlashCommand(slashIndex + (e.key === "ArrowDown" ? 1 : -1));
+    }
+    if (e.key === "Enter" || e.key === "Tab") {
+      e.preventDefault();
+      return $("slash-menu").children[slashIndex].click();
+    }
+  }
+  if (e.key === "ArrowUp" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !$("prompt").value) {
+    const text = lastUserPrompt();
+    if (text) {
+      e.preventDefault();
+      fillPrompt(text);
+    }
+  }
+  if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     return submit(null, isRunning() && (e.ctrlKey || e.metaKey) ? "steer" : "auto");
   }
@@ -5380,17 +5520,14 @@ syncReadingControls();
 syncSidebarWidth();
 syncSidebarAccessibility();
 document.addEventListener("keydown", (e) => {
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || document.querySelector("dialog[open]")) return;
+  if (e.key === "Escape" && dismissPopover(e)) return;
   sidebarKeydown(e);
-  if (e.defaultPrevented || document.querySelector("dialog[open]")) return;
+  if (e.defaultPrevented) return;
   const key = e.key.toLowerCase();
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && key === "f") {
     e.preventDefault();
     if (state.current) openThreadSearch();
-    return;
-  }
-  if (e.key === "Escape" && state.threadSearch.open) {
-    e.preventDefault();
-    closeThreadSearch(true);
     return;
   }
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && key === "k") {

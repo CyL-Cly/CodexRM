@@ -184,6 +184,12 @@
               <p id="welcome-description">
                 连接你的电脑，让 Codex 继续手边的工作。
               </p>
+              <div id="prompt-starters" class="prompt-starters" role="group" aria-label="快捷提示词">
+                <button type="button" data-starter="review">审查改动</button>
+                <button type="button" data-starter="debug">定位报错</button>
+                <button type="button" data-starter="explain">解释结构</button>
+                <button type="button" data-starter="tests">补写测试</button>
+              </div>
             </section>
             <div
               id="messages"
@@ -212,6 +218,7 @@
               ><span id="elapsed"></span>
             </div>
             <form id="composer" class="composer">
+              <div id="slash-menu" class="slash-menu" role="listbox" aria-label="快捷命令" hidden></div>
               <div class="composer-toolbar">
                 <div class="composer-options">
                   <button id="permission-trigger" class="permission-trigger" type="button" title="访问权限与审批设置"><span data-icon="lock"></span><span id="permission-label">完整访问</span><span data-icon="chevron"></span></button>
@@ -227,7 +234,8 @@
                 <div id="attachments" class="attachments" aria-label="待发送附件" aria-live="polite" hidden></div>
                 <input id="file-input" type="file" multiple hidden />
                 <div class="composer-input-row">
-                  <textarea id="prompt" rows="1" placeholder="输入消息…" aria-label="消息输入" maxlength="200000"></textarea>
+                  <textarea id="prompt" rows="1" placeholder="输入消息…" aria-label="消息输入" maxlength="200000"
+                    aria-controls="slash-menu" aria-autocomplete="list" aria-haspopup="listbox"></textarea>
                   <button id="attach-files" class="icon-button attach-button" type="button" aria-label="添加文件或图片"
                     title="添加文件或图片" data-icon="attach" disabled></button>
                   <button id="continue-turn" class="send-button" type="button" title="继续中断的任务" aria-label="继续中断的任务" data-icon="play" hidden></button>
