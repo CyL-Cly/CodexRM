@@ -6,7 +6,6 @@
 html {
   --dsw-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
   --dsw-radius-sm: 10px;
-  --dsw-radius-md: 14px;
   --dsw-radius-lg: 18px;
   font-family: var(--dsw-font-family);
   color-scheme: dark;
@@ -84,8 +83,6 @@ select {
 }
 button {
   cursor: pointer;
-}
-button {
   border: 0;
   background: none;
 }
@@ -1232,7 +1229,6 @@ svg {
 }
 @media (max-width: 560px) {
   .model-setting-row, .model-choice { min-height: 44px; }
-  .model-search input { font-size: 16px; }
 }
 .composer-options svg {
   width: 17px;
@@ -1335,7 +1331,8 @@ svg {
 }
 .message.user {
   display: flex;
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: flex-end;
 }
 .user-bubble {
   background: var(--bubble-outgoing);
@@ -1356,8 +1353,6 @@ svg {
   border-end-start-radius: 4px;
   padding: 10px 13px;
 }
-.assistant > .markdown > :first-child { margin-top: 0; }
-.assistant > .markdown > :last-child { margin-bottom: 0; }
 .message-label {
   display: flex;
   align-items: center;
@@ -1500,10 +1495,37 @@ html[data-theme="light"] .markdown {
 .markdown .align-right { text-align: right; }
 .markdown > :first-child { margin-block-start: 0; }
 .markdown > :last-child { margin-block-end: 0; }
+/* Follow the final line of prose. Keep the cursor outside code and tables. */
+.markdown.is-streaming::after,
+.markdown.is-streaming > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+.markdown.is-streaming > :is(ul, ol):last-child > li:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 0.48em;
+  height: 0.88em;
+  margin-inline-start: 0.22em;
+  vertical-align: -0.06em;
+  border-radius: 2px;
+  background: var(--accent-soft);
+  animation: var(--stream-cursor-animation, none);
+}
+.markdown.is-streaming:has(> :is(p, h1, h2, h3, h4, h5, h6, ul, ol):last-child)::after {
+  content: none;
+}
 .message-tools {
   display: flex;
+  flex-wrap: wrap;
   margin-top: 3px;
   gap: 4px;
+}
+.user .message-tools { justify-content: flex-end; }
+@media (hover: hover) and (pointer: fine) and (min-width: 761px) {
+  .user .message-tools {
+    opacity: 0;
+    transition: opacity 140ms ease;
+  }
+  .user:is(:hover, :focus-within) .message-tools { opacity: 1; }
+  .user .message-tools:has(.is-copied) { opacity: 1; }
 }
 .message-tools button {
   font-size: 12px;
@@ -1512,9 +1534,12 @@ html[data-theme="light"] .markdown {
   border-radius: 999px;
   min-height: 32px;
 }
-.message-tools button:hover {
+.message-tools button:is(:hover, :focus-visible) {
+  background: var(--surface-hover);
   color: var(--text);
 }
+.message-tools button.is-copied, .code-copy.is-copied { color: var(--green); }
+.is-copied::before { content: "✓"; margin-inline-end: 0.25em; }
 .tool-card {
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -2403,7 +2428,6 @@ html[data-theme="light"] .markdown {
   .profile {
     min-height: 44px;
   }
-  .search input,
   .dialog input,
   .dialog select,
   .approval-card input {
@@ -2420,7 +2444,6 @@ html[data-theme="light"] .markdown {
     padding: 4px 5px 4px 12px;
   }
   .thread-search-bar .icon-button { width: 40px; height: 40px; }
-  .jump-latest { min-height: 44px; right: 4px; }
   .dialog .pair-code { font-size: 16px; letter-spacing: 0.2px; }
   .topbar, .header-actions { gap: 6px; }
   .header-actions #connection-button, .header-actions #theme-toggle { display: none; }
@@ -2441,16 +2464,11 @@ html[data-theme="light"] .markdown {
   .composer-zone, .home .composer-zone { width: calc(100% - 22px); }
   .messages { width: calc(100% - 16px); }
   .composer { --composer-control-size: 44px; --composer-min-height: 44px; }
-  .composer textarea { font-size: 16px; }
-  .composer-options .model-trigger, .composer-options .permission-trigger { min-height: 44px; }
   .composer-options .model-trigger { flex: 0 1 auto; margin-inline-start: auto; }
-  .permission-trigger { min-width: 44px; justify-content: center; }
-  .message-tools button, .attachment-card .icon-button,
-  .running-actions button, .message-queue button { min-width: 44px; min-height: 44px; }
+  .permission-trigger { justify-content: center; }
   .composer-meta { padding: 6px 4px; font-size: 11px; }
   #composer-hint, .footnote { display: none; }
-  .message { font-size: 15px; }
-  .assistant, .user-bubble { max-width: 94%; }
+  .user-bubble { max-width: 94%; }
   .dialog {
     width: calc(100% - 24px);
     max-height: calc(100dvh - 24px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
@@ -2474,9 +2492,6 @@ html[data-theme="light"] .markdown {
   }
   .directory-footer {
     flex-wrap: wrap;
-  }
-  .directory-dialog .directory-path-form input {
-    font-size: 16px;
   }
   .directory-dialog .directory-shortcuts button {
     padding-inline: 7px;
@@ -2530,6 +2545,26 @@ html[data-theme="light"] .markdown {
 }
 .jump-latest.has-new { border-color: var(--accent); }
 .jump-latest.has-new .jump-latest-dot { display: inline-block; }
+@media (prefers-reduced-motion: no-preference) {
+  .markdown.is-streaming { --stream-cursor-animation: pulse 1.1s ease-in-out infinite; }
+  .jump-latest.has-new .jump-latest-dot { animation: pulse 1.25s ease-in-out 3; }
+}
+@media (max-width: 760px), (pointer: coarse), (any-pointer: coarse) {
+  .user .message-tools { opacity: 1; }
+  #search, #thread-search-input, #model-search, #directory-path, #prompt { font-size: 16px; }
+  .message-tools button, .code-copy, .attachment-card .icon-button,
+  .running-actions button, .message-queue button, .composer-options button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  #header-subtitle {
+    align-self: stretch;
+    padding-block: 8px;
+    margin-block: -8px;
+  }
+  .workspace-path { min-height: 36px; }
+  .jump-latest { min-height: 44px; right: 4px; }
+}
 /* Soft, consistently rounded cards for tool output, activity and sidebar. */
 .device, .workspace-row, .thread-row, .directory-entry { border-radius: 13px; }
 .device.selected, .thread-row.active { background: var(--avatar-fill); }

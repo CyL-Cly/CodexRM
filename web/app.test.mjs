@@ -269,6 +269,279 @@ test("operation groups stay collapsed by default and preserve manual disclosure"
   assert.doesNotMatch(app.operationGroupHTML(items, true), /^<details[^>]*\sopen[\s>]/);
 });
 
+function messageActionsApp() {
+  const harness = newThreadApp();
+  const { app, document, elements, context } = harness;
+  const user = (id, text) => ({ type: "userMessage", id, content: [{ type: "text", text }] });
+  app.state.current = { id: "thread", cwd: "/project" };
+  app.state.turns = [
+    { id: "first", status: "completed", items: [user("old", "先前的消息")] },
+    { id: "last", status: "completed", items: [
+      user("latest", "新的请求\n第二行"),
+      { id: "reply", type: "agentMessage", text: "回答\n\n~~~js\nlet x = 1;\n~~~" },
+    ] },
+  ];
+  app.renderMessages();
+  const root = elements.get("messages");
+  const prompt = elements.get("prompt");
+  prompt.scrollHeight = 82;
+  prompt.focus = () => { document.activeElement = prompt; };
+  prompt.setSelectionRange = (start, end) => { prompt.selectionStart = start; prompt.selectionEnd = end; };
+  const copied = [];
+  context.navigator.clipboard = { async writeText(text) { copied.push(text); } };
+  // Model the nested buttons from the actual transcript markup, including the
+  // SVG inside the Markdown renderer's code-copy button.
+  function action(name, id = "") {
+    const attr = "data-" + name + (id ? '="' + id + '"' : "");
+    const match = [...root.innerHTML.matchAll(/<button ([^>]+)>([\s\S]*?)<\/button>/g)]
+      .find(([, attrs]) => attrs.includes(attr));
+    assert.ok(match, "missing action " + attr);
+    const button = document.createElement("button");
+    button.innerHTML = match[2];
+    Object.defineProperty(button, "textContent", {
+      get: () => button.innerHTML.replace(/<[^>]+>/g, ""),
+      set: (value) => { button.innerHTML = value; },
+    });
+    button.dataset[name.replace(/-(\w)/g, (_, c) => c.toUpperCase())] = id;
+    button.dataset.focusId = match[1].match(/data-focus-id="([^"]+)"/)[1];
+    const label = match[1].match(/aria-label="([^"]+)"/)?.[1];
+    if (label) button.setAttribute("aria-label", label);
+    button.closest = (selector) => {
+      if (selector === ".code-block") return { querySelector: (s) => s === "pre > code" ? { textContent: "let x = 1;\n" } : null };
+      return selector.split(", ").includes("[data-" + name + "]") ? button : null;
+    };
+    button.click = () => root.listeners.get("click")({ target: button });
+    return button;
+  }
+  return { ...harness, root, prompt, copied, action };
+}
+
+test("user messages expose copy and edit, and only the latest idle editable message offers retry", () => {
+  const { app, root } = messageActionsApp();
+  for (const id of ["old", "latest"]) {
+    assert.ok(root.innerHTML.includes('data-copy-user="' + id + '"'));
+    assert.ok(root.innerHTML.includes('data-edit-user="' + id + '"'));
+  }
+  assert.deepEqual(root.innerHTML.match(/data-retry-user="[^"]*"/g), ['data-retry-user="latest"']);
+  const latest = app.state.turns.at(-1);
+  for (const status of ["inProgress", "pending"]) {
+    latest.status = status;
+    app.renderMessages();
+    assert.doesNotMatch(root.innerHTML, /data-retry-user/);
+  }
+  latest.status = "completed";
+  app.state.readOnly = true;
+  app.renderMessages();
+  assert.doesNotMatch(root.innerHTML, /data-retry-user/);
+  assert.match(root.innerHTML, /data-copy-user="latest"/);
+  app.state.readOnly = false;
+  latest.items.push({ id: "photo", type: "userMessage", content: [{ type: "image" }] });
+  app.renderMessages();
+  assert.doesNotMatch(root.innerHTML, /data-retry-user|data-edit-user="photo"|data-copy-user="photo"/);
+});
+
+test("only the active trailing assistant message gets a streaming cursor, removed on completion", () => {
+  const { app, root } = messageActionsApp();
+  const turn = app.state.turns.at(-1);
+  turn.status = "inProgress";
+  turn.items.push({ id: "delta", type: "agentMessage", text: "流式" });
+  app.renderMessages();
+  assert.equal(root.innerHTML.match(/class="markdown is-streaming"/g)?.length, 1);
+  assert.match(root.children.at(-1).innerHTML, /class="markdown is-streaming"><p>流式/);
+  turn.status = "completed";
+  app.renderMessages();
+  assert.doesNotMatch(root.innerHTML, /is-streaming/);
+  assert.match(root.innerHTML, /data-retry-user="latest"/);
+});
+
+test("reply, code and user copy confirm inline, extend on repeat and restore markup and accessible names", async () => {
+  const { app, action, copied, elements, advance } = messageActionsApp();
+  for (const [name, id, expected] of [
+    ["copy", "reply", app.state.turns.at(-1).items[1].text],
+    ["copy-code", "", "let x = 1;\n"],
+    ["copy-user", "latest", "新的请求\n第二行"],
+  ]) {
+    const button = action(name, id);
+    const markup = button.innerHTML;
+    const label = button.getAttribute("aria-label");
+    const dataset = { ...button.dataset };
+    await button.click();
+    assert.equal(copied.at(-1), expected);
+    assert.equal(button.textContent, "已复制");
+    assert.ok(button.classList.contains("is-copied"));
+    assert.equal(button.getAttribute("aria-label"), "已复制");
+    assert.equal(elements.get("copy-status").textContent, "已" + label);
+    advance(1000);
+    await button.click();
+    advance(1799);
+    assert.equal(button.textContent, "已复制");
+    advance(1);
+    assert.equal(button.innerHTML, markup);
+    assert.equal(button.getAttribute("aria-label"), label);
+    assert.deepEqual(button.dataset, dataset);
+    assert.ok(!button.classList.contains("is-copied"));
+    assert.equal(elements.get("copy-status").textContent, "");
+  }
+});
+
+test("streaming preserves a code confirmation across button replacement without restarting its timer", async () => {
+  const { app, action, advance } = messageActionsApp();
+  const turn = app.state.turns.at(-1);
+  turn.status = "inProgress";
+  app.renderMessages();
+  const original = action("copy-code");
+  const markup = original.innerHTML;
+  const replacement = action("copy-code");
+  const item = { isConnected: true, querySelectorAll: () => [action("copy", "reply"), replacement] };
+  const closest = original.closest;
+  original.closest = (selector) => selector === ".message-item" ? item : closest(selector);
+  original.isConnected = true;
+  await original.click();
+  advance(600);
+  original.isConnected = false;
+  replacement.isConnected = true;
+  app.onEvent({ method: "item/agentMessage/delta", params: {
+    threadId: "thread", turnId: turn.id, itemId: "reply", delta: "\n补充",
+  } });
+  app.renderMessages();
+  assert.equal(replacement.textContent, "已复制");
+  advance(1200);
+  assert.equal(replacement.innerHTML, markup);
+  assert.equal(replacement.getAttribute("aria-label"), "复制代码");
+});
+
+test("clipboard rejection leaves copy controls intact and gives a manual fallback", async () => {
+  const { action, context, elements } = messageActionsApp();
+  context.navigator.clipboard.writeText = async () => { throw new Error("denied"); };
+  const button = action("copy-code");
+  const markup = button.innerHTML;
+  await button.click();
+  assert.equal(button.innerHTML, markup);
+  assert.ok(!button.classList.contains("is-copied"));
+  assert.match(elements.get("toast").textContent, /选择文本复制/);
+});
+
+test("edit fills, resizes, saves and focuses the composer without changing history or sending", async () => {
+  const { app, action, context, prompt, document, elements } = messageActionsApp();
+  const history = JSON.stringify(app.state.turns);
+  let sends = 0;
+  context.rpc = async () => { sends++; };
+  await action("edit-user", "latest").click();
+  assert.equal(prompt.value, "新的请求\n第二行");
+  assert.equal(prompt.style.height, "82px");
+  assert.equal(document.activeElement, prompt);
+  assert.deepEqual([prompt.selectionStart, prompt.selectionEnd], [prompt.value.length, prompt.value.length]);
+  assert.equal(app.state.drafts[`${app.state.selected}:thread:thread`], prompt.value);
+  assert.match(elements.get("toast").textContent, /已填入/);
+  assert.equal(JSON.stringify(app.state.turns), history);
+  assert.equal(sends, 0);
+});
+
+test("edit and retry protect unsent text, whitespace, stored drafts and staged files", async () => {
+  const { app, action, context, document, prompt, elements } = messageActionsApp();
+  let sends = 0;
+  context.rpc = async () => { sends++; };
+  const key = `${app.state.selected}:thread:thread`;
+  for (const button of [action("edit-user", "old"), action("retry-user", "latest")]) {
+    for (const value of ["未发送", "  \n"]) {
+      prompt.value = value;
+      await button.click();
+      assert.equal(prompt.value, value);
+      assert.equal(document.activeElement, prompt);
+      assert.match(elements.get("toast").textContent, /已保留/);
+    }
+    prompt.value = "";
+    app.state.drafts[key] = "本地草稿";
+    await button.click();
+    assert.equal(app.state.drafts[key], "本地草稿");
+    delete app.state.drafts[key];
+    app.state.attachmentDrafts[key] = [{ id: "file" }];
+    await button.click();
+    assert.equal(app.state.attachmentDrafts[key].length, 1);
+    assert.equal(prompt.value, "");
+    delete app.state.attachmentDrafts[key];
+  }
+  assert.equal(sends, 0);
+});
+
+test("retry goes through the existing send path once, blocking stale, offline or ambiguous clicks", async () => {
+  const { app, action, context, prompt } = messageActionsApp();
+  const state = app.state;
+  const retry = action("retry-user", "latest");
+  const sent = [];
+  const result = deferred();
+  context.rpc = (method, params) => { sent.push({ method, params }); return result.promise; };
+  for (const [field, blocked] of [["readOnly", true], ["browserOnline", false], ["online", false], ["loading", true], ["sending", true]]) {
+    const previous = state[field];
+    state[field] = blocked;
+    await retry.click();
+    state[field] = previous;
+  }
+  state.turns.at(-1).status = "inProgress";
+  await retry.click();
+  state.turns.at(-1).status = "completed";
+  state.turns.push({ id: "later", items: [{ id: "new", type: "userMessage", content: [] }] });
+  await retry.click();
+  state.turns.pop();
+  state.outbox.push({ agentId: state.selected, threadId: state.current.id });
+  await retry.click();
+  state.outbox.pop();
+  state.messageQueues.set(state.current.id, { entries: [{ id: "queued" }] });
+  await retry.click();
+  state.messageQueues.clear();
+  assert.equal(sent.length, 0);
+  assert.equal(prompt.value, "");
+  const sending = retry.click();
+  await retry.click();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].method, "turn/start");
+  assert.equal(sent[0].params.threadId, "thread");
+  assert.equal(sent[0].params.input[0].text, "新的请求\n第二行");
+  assert.equal(state.outbox.length, 1);
+  result.resolve({ turn: { id: "resent", status: "inProgress", items: [] } });
+  await sending;
+  assert.equal(state.outbox.length, 0);
+  assert.equal(prompt.value, "");
+});
+
+test("retrying a mixed image and text message requests review before sending", async () => {
+  const { app, action, context, document, prompt, elements } = messageActionsApp();
+  app.state.turns.at(-1).items[0].content.push({ type: "localImage", path: "/example.png" });
+  let sends = 0;
+  context.rpc = async () => { sends++; };
+  await action("retry-user", "latest").click();
+  assert.equal(sends, 0);
+  assert.equal(prompt.value, "新的请求\n第二行");
+  assert.equal(document.activeElement, prompt);
+  assert.match(elements.get("toast").textContent, /核对内容和附件/);
+});
+
+test("a failed plain text retry restores the composer and leaves the original turn in place", async () => {
+  const { app, action, context, prompt } = messageActionsApp();
+  const history = JSON.stringify(app.state.turns);
+  context.rpc = async () => { throw new Error("send rejected"); };
+  await action("retry-user", "latest").click();
+  assert.equal(prompt.value, "新的请求\n第二行");
+  assert.equal(JSON.stringify(app.state.turns), history);
+  assert.equal(app.state.sending, false);
+  assert.equal(app.state.outbox.length, 0);
+});
+
+test("touch layouts keep chat actions visible, avoid input zoom and limit animation to motion opt-in", () => {
+  const css = readFileSync(new URL("styles.css", import.meta.url), "utf8");
+  const touch = css.match(/@media \(max-width: 760px\), \(pointer: coarse\)[^{]*\{([\s\S]*?)\n\}/)?.[1] || "";
+  const fonts = touch.match(/([^{}]+)\{\s*font-size: 16px;\s*\}/)?.[1] || "";
+  for (const id of ["search", "thread-search-input", "model-search", "directory-path", "prompt"])
+    assert.ok(fonts.split(",").map((name) => name.trim()).includes("#" + id), id);
+  assert.match(touch, /\.user \.message-tools\s*\{\s*opacity: 1/);
+  assert.match(touch, /\.message-tools button, \.code-copy,[^{}]*\.composer-options button\s*\{[^}]*min-height: 44px/);
+  assert.match(touch, /\.jump-latest\s*\{\s*min-height: 44px/);
+  const motion = css.match(/@media \(prefers-reduced-motion: no-preference\)\s*\{([\s\S]*?)\n\}/)?.[1] || "";
+  assert.match(motion, /\.markdown\.is-streaming\s*\{[^}]*--stream-cursor-animation: pulse/);
+  assert.match(motion, /\.jump-latest\.has-new \.jump-latest-dot\s*\{[^}]*animation: pulse/);
+  assert.match(css, /\.markdown\.is-streaming::after[^{]*\{[^}]*animation: var\(--stream-cursor-animation, none\)/);
+});
+
 test("streaming keeps operation groups collapsed unless the user opened them", () => {
   const { app, elements } = loadApp();
   app.state.current = { id: "thread" };

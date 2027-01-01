@@ -258,6 +258,24 @@ function createHarness({
   };
 }
 
+test("PWA feedback stays inside the bottom and landscape safe areas", async () => {
+  const harness = createHarness({ serviceWorker: true, controller: {}, waiting: createWorker() });
+  await harness.load();
+  const [status] = harness.statusRegions();
+  assert.equal(status.style.bottom, "calc(16px + env(safe-area-inset-bottom, 0px))");
+  assert.equal(status.style.right, "calc(16px + env(safe-area-inset-right, 0px))");
+  assert.match(status.style.maxWidth, /100vw - 32px - env\(safe-area-inset-left, 0px\) - env\(safe-area-inset-right, 0px\)/);
+  assert.equal(harness.updateButton().style.minHeight, "44px");
+});
+
+test("Apple home screens use the versioned 180px PNG", () => {
+  const html = readFileSync(new URL("index.html", import.meta.url), "utf8");
+  const version = html.match(/\/pwa\.js\?v=([\d-]+)/)[1];
+  assert.ok(html.includes(`rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=${version}"`));
+  const png = readFileSync(new URL("apple-touch-icon.png", import.meta.url));
+  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [180, 180]);
+});
+
 test("service-worker registration failure produces non-blocking visible feedback", async () => {
   const harness = createHarness({ serviceWorker: true, registerError: new Error("registration denied") });
   await harness.load();

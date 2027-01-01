@@ -74,10 +74,10 @@
     element.setAttribute("aria-live", "polite");
     Object.assign(element.style, {
       position: "fixed",
-      right: "16px",
-      bottom: "16px",
+      right: "calc(16px + env(safe-area-inset-right, 0px))",
+      bottom: "calc(16px + env(safe-area-inset-bottom, 0px))",
       zIndex: "10000",
-      maxWidth: "min(420px, calc(100vw - 32px))",
+      maxWidth: "min(420px, calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)))",
       padding: "12px",
       border: "1px solid var(--border, #34465a)",
       borderRadius: "16px",
@@ -100,12 +100,14 @@
     updateButton.type = "button";
     updateButton.textContent = "立即更新";
     updateButton.style.marginLeft = "12px";
+    updateButton.style.minHeight = "44px";
     updateSection.append(updateText, updateButton);
 
     const dismiss = document.createElement("button");
     dismiss.type = "button";
     dismiss.textContent = "关闭提示";
     dismiss.style.marginTop = "8px";
+    dismiss.style.minHeight = "44px";
     dismiss.hidden = true;
 
     element.append(feedback, updateSection, dismiss);

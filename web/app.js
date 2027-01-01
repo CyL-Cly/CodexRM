@@ -16,15 +16,12 @@ const paths = {
   settings:
     "m9 3 6 0 1 3 3 1 2 5-2 5-3 1-1 3H9l-1-3-3-1-2-5 2-5 3-1zM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
   close: "m6 6 12 12M6 18 18 6",
-  panel: "M3 4h18v16H3zM9 4v16m-3-12v1m0 3v1",
   sun: "M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0",
   chevron: "m8 10 4 4 4-4",
   more: "M5 12h.01M12 12h.01M19 12h.01",
   folder: "M3 6h7l2 2h9v12H3z",
-  arrow: "M12 20V4m-6 6 6-6 6 6",
   "arrow-right": "M4 12h16m-6-6 6 6-6 6",
   code: "m8 6-6 6 6 6m8-12 6 6-6 6m-3-15-2 18",
-  bug: "M8 8h8v8a4 4 0 0 1-8 0zm2-4h4l2 4M4 8l4 3m8 0 4-3M3 15h5m8 0h5M5 21l4-3m6 0 4 3",
   spark: "m12 2 3 7 7 3-7 3-3 7-3-7-7-3 7-3z",
   lock: "M6 10h12v11H6zM8 10V6a4 4 0 0 1 8 0v4",
   stop: "M7 7h10v10H7z",
@@ -3541,16 +3538,33 @@ function operationGroupHTML(items, active = false) {
   const label = `${open ? "收起" : "展开"}：${title}`;
   return `<details class="operation-group" data-detail="${escapeHTML(id)}" data-active="${active}"${open ? " open" : ""}><summary data-focus-id="detail:${escapeHTML(id)}" data-disclosure-summary aria-expanded="${open}" aria-controls="${escapeHTML(id)}-body" aria-label="${escapeHTML(label)}"><span class="operation-group-title${active ? " thinking-shimmer" : ""}">${escapeHTML(title)}</span><span class="operation-group-meta">${escapeHTML(status)}</span></summary><div id="${escapeHTML(id)}-body" class="operation-group-items">${items.map((item) => messageItemHTML(item, undefined, active && item === latest)).join("")}</div></details>`;
 }
-function messageItemHTML(item, questionStatus, active = false) {
-  return `<div class="message-item" data-item-id="${escapeHTML(item.id)}">${itemHTML(item, questionStatus, active)}</div>`;
+function retryableUserMessage(items) {
+  if (!state.current || state.readOnly || state.detached ||
+      state.turns.some((turn) => turn.status === "inProgress" || turn.status === "pending")) return null;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].type === "userMessage") return items[i];
+  }
+  return null;
 }
 
-function itemHTML(item, questionStatus, active = false) {
+function userMessageTools(item, canRetry) {
+  const id = escapeHTML(item.id);
+  const retry = canRetry
+    ? `<button type="button" data-retry-user="${id}" data-focus-id="retry-user:${id}">重试最后一条</button>` : "";
+  return `<div class="message-tools"><button type="button" data-copy-user="${id}" data-focus-id="copy-user:${id}" aria-label="复制消息">复制消息</button><button type="button" data-edit-user="${id}" data-focus-id="edit-user:${id}">填入输入框</button>${retry}</div>`;
+}
+
+function messageItemHTML(item, questionStatus, active = false, canRetry = false) {
+  return `<div class="message-item" data-item-id="${escapeHTML(item.id)}">${itemHTML(item, questionStatus, active, canRetry)}</div>`;
+}
+
+function itemHTML(item, questionStatus, active = false, canRetry = false) {
   const type = item.type;
   if (type === "userMessage") {
     const content = userContent(item.content);
     const images = historyItemImages(item, content.files.filter((file) => visionMimeTypes.has(file.mimeType)).map((file) => file.path));
-    return `<div class="message user"><div class="user-bubble">${content.text ? `<div>${escapeHTML(content.text)}</div>` : ""}${content.files.length ? `<div class="message-attachments">${content.files.map(attachmentHTML).join("")}</div>` : ""}${images}</div></div>`;
+    const tools = content.text && item.id ? userMessageTools(item, canRetry) : "";
+    return `<div class="message user"><div class="user-bubble">${content.text ? `<div>${escapeHTML(content.text)}</div>` : ""}${content.files.length ? `<div class="message-attachments">${content.files.map(attachmentHTML).join("")}</div>` : ""}${images}</div>${tools}</div>`;
   }
   if (type === "agentMessage") {
     const answer = asyncQuestions(item).length
@@ -3558,7 +3572,7 @@ function itemHTML(item, questionStatus, active = false) {
       : "";
     const fork = state.info?.threadFork && !active && !state.readOnly
       ? `<button type="button" data-fork-item="${escapeHTML(item.id)}" data-focus-id="fork:${escapeHTML(item.id)}">从此处创建分支</button>` : "";
-    return `<article class="message assistant"><div class="message-label"><span class="mini-mark">${icon("terminal")}</span>${state.info?.name === "Antigravity" ? "Antigravity" : "Codex"}</div><div class="markdown"${item.imagePreviewPending ? " data-image-preview-pending" : ""}>${markdown(item.text || "", item.id)}</div><div class="message-tools">${answer}${fork}<button data-copy="${escapeHTML(item.id)}" data-focus-id="copy:${escapeHTML(item.id)}" aria-label="复制回复">复制回复</button></div></article>`;
+    return `<article class="message assistant"><div class="message-label"><span class="mini-mark">${icon("terminal")}</span>${state.info?.name === "Antigravity" ? "Antigravity" : "Codex"}</div><div class="markdown${active ? " is-streaming" : ""}"${item.imagePreviewPending ? " data-image-preview-pending" : ""}>${markdown(item.text || "", item.id)}</div><div class="message-tools">${answer}${fork}<button type="button" data-copy="${escapeHTML(item.id)}" data-focus-id="copy:${escapeHTML(item.id)}" aria-label="复制回复">复制回复</button></div></article>`;
   }
   if (type === "reasoning") {
     const text =
@@ -3682,11 +3696,19 @@ function syncMessageBlocks(root, blocks, previous) {
     cursor = block.node.nextElementSibling;
   }
 }
+function finishMessageRender(root, focusId) {
+  dirtyMessageItems.clear();
+  hydrateAttachmentImages();
+  syncCopyFeedback();
+  restoreFocus(root, focusId);
+  if (state.threadSearch.open) applyThreadSearch({ scroll: false });
+}
 function renderMessages() {
   const root = $("messages");
   const focusId = captureFocus(root);
   const items = state.turns.flatMap((turn) => turn.items || []);
   const statuses = questionStatuses(items);
+  const retryItem = retryableUserMessage(items);
   const finalIds = state.onlyFinalReplies ? finalReplyItemIds(state.turns) : null;
   const threadId = state.current?.id || null;
   const sameThread = messageRender.threadId === threadId;
@@ -3695,6 +3717,7 @@ function renderMessages() {
     !!state.historyCursor,
     state.readOnly,
     state.detached,
+    retryItem?.id,
     canCloseCodexDesktop(),
     state.turns.map((turn) => [
       (turn.items || []).map((item) => [
@@ -3720,7 +3743,7 @@ function renderMessages() {
       }
       const details = cached.node.querySelector("details");
       const wasOpen = details?.open;
-      cached.node.innerHTML = itemHTML(item, status, cached.active);
+      cached.node.innerHTML = itemHTML(item, status, cached.active, item === retryItem);
       const updated = cached.node.querySelector("details");
       if (updated?.matches(".operation-group, .reasoning")) updated.open = disclosureOpen(updated.dataset.detail, cached.active);
       else if (wasOpen && updated) updated.open = true;
@@ -3730,13 +3753,7 @@ function renderMessages() {
       // This block's original HTML no longer describes its streamed content.
       cached.block.html = null;
     }
-    if (incremental) {
-      dirtyMessageItems.clear();
-      hydrateAttachmentImages();
-      restoreFocus(root, focusId);
-      if (state.threadSearch.open) applyThreadSearch({ scroll: false });
-      return;
-    }
+    if (incremental) return finishMessageRender(root, focusId);
   }
 
   const open = new Set(
@@ -3772,7 +3789,7 @@ function renderMessages() {
       for (const item of visibleItems) {
         const active = turnActive && item === latestItem;
         const questionStatus = statuses.get(item.id);
-        const block = grouped || addBlock(`item:${item.id}`, messageItemHTML(item, questionStatus, active));
+        const block = grouped || addBlock(`item:${item.id}`, messageItemHTML(item, questionStatus, active, item === retryItem));
         rendered.set(item.id, { source: item, status: questionStatus, active, node: null, block });
       }
     }
@@ -3801,11 +3818,82 @@ function renderMessages() {
   messageRender.layout = layout;
   messageRender.items = rendered;
   messageRender.blocks = blocks;
-  dirtyMessageItems.clear();
-  hydrateAttachmentImages();
-  restoreFocus(root, focusId);
-  if (state.threadSearch.open) applyThreadSearch({ scroll: false });
+  finishMessageRender(root, focusId);
 }
+
+const copyFeedback = new Map();
+function syncCopyFeedback() {
+  for (const [focusId, feedback] of copyFeedback) {
+    // A streaming delta can replace a button inside the same message box.
+    if (!feedback.button.isConnected && feedback.item?.isConnected) {
+      const replacement = [...feedback.item.querySelectorAll("button[data-focus-id]")]
+        .find((button) => button.dataset.focusId === focusId);
+      if (replacement) feedback.button = replacement;
+    }
+    const { button } = feedback;
+    if (button.classList.contains("is-copied")) continue;
+    button.classList.add("is-copied");
+    button.textContent = "已复制";
+    button.setAttribute("aria-label", "已复制");
+  }
+}
+async function copyMessageText(button, text) {
+  const item = button.closest(".message-item");
+  const focusId = button.dataset.focusId;
+  const status = $("copy-status");
+  status.textContent = "";
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    toast("当前浏览器无法直接复制，请选择文本复制");
+    return;
+  }
+  // A second click extends the confirmation without losing the code button's SVG.
+  const feedback = copyFeedback.get(focusId) || {
+    html: button.innerHTML, label: button.getAttribute("aria-label"),
+  };
+  clearTimeout(feedback.timer);
+  feedback.button = button;
+  feedback.item = item;
+  status.textContent = `已${feedback.label}`;
+  feedback.timer = setTimeout(() => {
+    feedback.button.classList.remove("is-copied");
+    feedback.button.innerHTML = feedback.html;
+    feedback.button.setAttribute("aria-label", feedback.label);
+    copyFeedback.delete(focusId);
+    if (!copyFeedback.size) status.textContent = "";
+  }, 1800);
+  copyFeedback.set(focusId, feedback);
+  syncCopyFeedback();
+}
+
+function reuseUserMessage(item, content, retry) {
+  const prompt = $("prompt");
+  if (!state.current?.id || state.loading) return toast("正在同步会话，请稍后再试");
+  if (prompt.value || state.drafts[draftKey()] || currentAttachments().length) {
+    prompt.focus();
+    return toast("已保留未发送的草稿，请先处理输入框中的内容");
+  }
+  if (retry) {
+    if (!state.browserOnline || !state.online || !currentDevice()) return toast("请在设备和浏览器都在线后重试");
+    if (!state.loaded || state.sending || hasUnconfirmedThreadSend()) return toast("请等待会话同步和发送确认后再重试");
+    if (state.current.codexrmProviderUnavailable) return toast(providerSwitchHint);
+    const queue = state.messageQueues.get(state.current.id);
+    if (queue?.dispatching || queue?.entries?.length) return toast("请先处理队列中的消息");
+  }
+  prompt.value = content.text;
+  resizePrompt();
+  // Only plain text can be replayed faithfully. Never silently drop an image or
+  // turn a structured question response into an ordinary submission.
+  const textOnly = !content.files.length && !item.imagePreviewPending && !item.contentItems?.length &&
+    !item.result?.content?.length && item.content.every((part) => part.type === "text") &&
+    !asyncQuestionReplies(item.content).length;
+  if (retry && textOnly) return submit();
+  prompt.focus();
+  prompt.setSelectionRange(prompt.value.length, prompt.value.length);
+  toast(textOnly ? "已填入输入框，可编辑后发送" : "仅填入了文字，请核对内容和附件后发送");
+}
+
 $("messages").addEventListener("click", async (event) => {
   const disclosureSummary = event.target.closest("[data-disclosure-summary]");
   if (disclosureSummary) {
@@ -3849,26 +3937,27 @@ $("messages").addEventListener("click", async (event) => {
   const codeButton = event.target.closest("[data-copy-code]");
   if (codeButton) {
     const code = codeButton.closest(".code-block")?.querySelector("pre > code");
-    if (!code) return;
-    try {
-      await navigator.clipboard.writeText(code.textContent);
-      toast("代码已复制");
-    } catch {
-      toast("当前浏览器无法直接复制，请选择代码复制");
-    }
+    if (code) return copyMessageText(codeButton, code.textContent);
     return;
   }
-  const button = event.target.closest("[data-copy]");
+  const button = event.target.closest("[data-copy], [data-copy-user], [data-edit-user], [data-retry-user]");
   if (!button) return;
-  const item = state.turns
-    .flatMap((turn) => turn.items || [])
-    .find((entry) => entry.id === button.dataset.copy);
-  try {
-    await navigator.clipboard.writeText(item?.text || "");
-    toast("回复已复制");
-  } catch {
-    toast("当前浏览器无法直接复制，请选择文本复制");
+  const { copy, copyUser, editUser, retryUser } = button.dataset;
+  const items = state.turns.flatMap((turn) => turn.items || []);
+  if (copy !== undefined) {
+    const reply = items.find((entry) => entry.type === "agentMessage" && entry.id === copy);
+    if (reply) return copyMessageText(button, reply.text || "");
+    return;
   }
+  const id = copyUser ?? editUser ?? retryUser;
+  const item = items.find((entry) => entry.type === "userMessage" && entry.id === id);
+  if (!item) return;
+  const content = userContent(item.content);
+  if (!content.text) return;
+  if (copyUser !== undefined) return copyMessageText(button, content.text);
+  const retry = retryUser !== undefined;
+  if (retry && item !== retryableUserMessage(items)) return;
+  return reuseUserMessage(item, content, retry);
 });
 $("messages").addEventListener("toggle", (event) => {
   if (event.target.matches?.("details[data-detail]")) syncDisclosureSummary(event.target);
