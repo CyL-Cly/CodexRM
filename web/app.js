@@ -1,4 +1,4 @@
-import { renderChatMarkdown } from "./chat-markdown.js?v=20270101-1";
+import { renderChatMarkdown } from "./chat-markdown.js?v=20270101-2";
 
 const $ = (id) => document.getElementById(id);
 const paths = {
@@ -1456,7 +1456,7 @@ function handleClientUnauthorized(device, code) {
   renderConnection();
   toast(state.pairingNoticeMessage);
 }
-const secureRelayModule = () => import("./secure-relay.js?v=20270101-1");
+const secureRelayModule = () => import("./secure-relay.js?v=20270101-2");
 function connect({ reconnect = false } = {}) {
   if (state.backgroundSuspended && document.visibilityState === "hidden") return;
   if (reconnect && state.pairingExpired) return;

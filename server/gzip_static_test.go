@@ -111,9 +111,9 @@ func TestGzipStaticExclusions(t *testing.T) {
 			t.Errorf("unexpected compression for %s", path)
 		}
 	}
-	for _, ext := range []string{"js", "mjs", "css", "html", "svg", "json", "webmanifest", "txt"} {
-		if !compressibleStaticPath("/asset." + ext) {
-			t.Errorf("missing compression for .%s", ext)
+	for _, path := range []string{"/", "/asset.js", "/asset.mjs", "/asset.css", "/asset.html", "/asset.svg", "/asset.json", "/asset.webmanifest", "/asset.txt"} {
+		if !compressibleStaticPath(path) {
+			t.Errorf("missing compression for %s", path)
 		}
 	}
 }

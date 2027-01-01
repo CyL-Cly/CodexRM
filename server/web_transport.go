@@ -47,6 +47,9 @@ func compressibleStaticPath(name string) bool {
 	if strings.HasPrefix(name, "/api/") || strings.HasPrefix(name, "/updates/") {
 		return false
 	}
+	if name == "/" || strings.HasSuffix(name, "/") {
+		return true
+	}
 	switch strings.ToLower(path.Ext(name)) {
 	case ".js", ".mjs", ".css", ".html", ".svg", ".json", ".webmanifest", ".txt":
 		return true
