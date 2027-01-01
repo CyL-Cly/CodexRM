@@ -74,6 +74,8 @@ class ThreadSendRecoveryTest {
         )) {
             val compact = compactThreadMessage(raw)
             assertTrue(compact.contains(THREAD_CONFLICT_FRIENDLY_PREFIX))
+            assertTrue(compact.contains("关闭桌面 Codex"))
+            assertTrue(compact.contains("新建会话"))
             assertFalse(compact.contains("原始错误"))
             assertFalse(compact.contains("active writer", ignoreCase = true))
             assertFalse(compact.contains("thread-store", ignoreCase = true))

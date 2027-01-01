@@ -22,7 +22,6 @@ import org.json.JSONArray
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.Inet6Address
-import kotlin.math.min
 
 private const val RPC_OUTCOME_UNKNOWN = -32098
 private const val DIRECT_START_TIMEOUT_MS = 8_000L
@@ -34,6 +33,7 @@ private const val WS_PROTOCOL_TOKEN_PREFIX = "codexrm.token."
 private const val WS_AUTH_BODY_PEEK_BYTES = 4_096L
 private const val WS_AUTH_CODE_SECURE_REPAIR = "secure_repair_required"
 private const val WS_AUTH_CODE_UNAUTHORIZED = "unauthorized"
+private val wsPairingErrors = setOf(WS_AUTH_CODE_SECURE_REPAIR, "pairing_claimed", "pairing_expired", "pairing_not_found")
 internal const val WS_BLANK_TOKEN_MESSAGE = "连接凭据为空，请重新扫码配对。"
 internal const val WS_INVALID_URL_MESSAGE = "服务器地址无效，无法建立连接，请检查配对地址。"
 
@@ -95,30 +95,32 @@ internal data class RelaySocketFailure(
 
 internal fun parseWsAuthErrorCode(body: String?): String {
     if (!body.isNullOrBlank()) {
-        val json = runCatching { JSONObject(body) }.getOrNull()
-        when (json?.string("code")) {
-            WS_AUTH_CODE_SECURE_REPAIR -> return WS_AUTH_CODE_SECURE_REPAIR
-            WS_AUTH_CODE_UNAUTHORIZED -> return WS_AUTH_CODE_UNAUTHORIZED
-        }
+        val json = runCatching { JSONObject(body.removePrefix("\uFEFF").trim()) }.getOrNull()
+        json?.string("code")?.trim()?.takeIf { it in wsPairingErrors }?.let { return it }
     }
     return WS_AUTH_CODE_UNAUTHORIZED
 }
 
-internal fun wsAuthFailureMessage(code: String): String = when (code) {
-    WS_AUTH_CODE_SECURE_REPAIR -> "安全配对已升级，请重新扫码配对（请在电脑上重新生成 rm2 加密配对码）。"
+internal fun wsAuthFailureMessage(code: String, status: Int = 401): String = when (code) {
+    in wsPairingErrors -> pairingErrorMessage(status, code)
     else -> "连接凭据已失效或被移除，请重新扫码配对。"
 }
 
 internal fun resolveRelaySocketFailure(statusCode: Int?, body: String?): RelaySocketFailure {
-    if (statusCode != 401) return RelaySocketFailure(stopRetrying = false, code = null, message = null)
-    val code = parseWsAuthErrorCode(body)
-    return RelaySocketFailure(stopRetrying = true, code = code, message = wsAuthFailureMessage(code))
+    if (statusCode != null && statusCode in 400..499) {
+        val code = parseWsAuthErrorCode(body)
+        // Only 401 is terminal by status alone. An unrelated proxy 404/409/410 can recover.
+        if (statusCode == 401 || code in wsPairingErrors) {
+            return RelaySocketFailure(stopRetrying = true, code = code, message = wsAuthFailureMessage(code, statusCode))
+        }
+    }
+    return RelaySocketFailure(stopRetrying = false, code = null, message = null)
 }
 
 internal fun resolveRelaySocketFailure(response: Response?): RelaySocketFailure {
     val statusCode = response?.code ?: return resolveRelaySocketFailure(null, null)
     // Must peek synchronously in onFailure: OkHttp closes response.body as soon as onFailure returns.
-    val body = if (statusCode == 401) {
+    val body = if (statusCode in 400..499) {
         runCatching { response.peekBody(WS_AUTH_BODY_PEEK_BYTES).string() }.getOrNull()
     } else null
     return resolveRelaySocketFailure(statusCode, body)
@@ -155,6 +157,24 @@ internal sealed interface DirectStatus {
     data class Relay(val reason: String) : DirectStatus
 }
 
+// Both the native transport and RM's stop signal can report these reasons.
+internal fun directFailureReason(code: String, wasConnected: Boolean = false): String = when (code) {
+    "passive_timeout" -> "等待对方响应直连请求超时。"
+    "no_peer_candidate" -> "未找到对方可用的直连地址。"
+    DUAL_UNPREDICTABLE_NAT -> "双方网络的公网端口都不固定，暂时无法直连。"
+    "punch_canceled" -> "本次直连尝试已取消。"
+    "agent_candidate_unverified" -> "RM 未能验证电脑端的直连地址。"
+    "client_candidate_unverified" -> "RM 未能验证手机的直连地址。"
+    "invalid_offer" -> "RM 拒绝了格式无效的直连候选。"
+    "expired" -> if (wasConnected) "本次直连会话已到期。" else "本次直连协商已超时。"
+    else -> if (wasConnected) "直连已断开。" else "本次未能建立直连。"
+}
+
+internal fun directRelayStatus(reason: String, waitForChange: Boolean = false): DirectStatus.Relay {
+    val retry = if (waitForChange) "网络或电脑端连接变化后会重新尝试直连。" else "稍后会自动重试直连。"
+    return DirectStatus.Relay("${reason}当前通过 RM 中继，聊天可正常使用。$retry")
+}
+
 internal class CodexClient(
     context: Context,
     private val device: Device,
@@ -189,7 +209,7 @@ internal class CodexClient(
     private var relayOnline = false
     private var generation = 0
     private var nextId = 0
-    private var reconnectAttempt = 0
+    private val relayReconnect = RelayReconnect()
     private var reconnect: Runnable? = null
     private var secureRelay: SecureRelay? = null
     private val welcomeTimeout = Runnable { scheduleReconnect() }
@@ -303,6 +323,7 @@ internal class CodexClient(
     fun start() {
         if (active) return
         active = true
+        directRetry.reset()
         defaultNetwork = connectivity?.activeNetwork
         runCatching { connectivity?.registerDefaultNetworkCallback(networkCallback) }
         if (!relayOnly && NativeP2P.available) {
@@ -333,7 +354,7 @@ internal class CodexClient(
             return
         }
         directAvailable = false
-        directRetry.reset()
+        directRetry.onRelayReplaced()
         if (!directActive && lanAttempt == null) resetDirectStatus()
         val currentGeneration = ++generation
         closeSecureRelay()
@@ -390,7 +411,7 @@ internal class CodexClient(
         when (type) {
             "welcome", "agent_status" -> {
                 main.removeCallbacks(welcomeTimeout)
-                reconnectAttempt = 0
+                relayReconnect.onWelcome(SystemClock.elapsedRealtime())
                 val wasRelayOnline = relayOnline
                 relayOnline = envelope.string("status") == "connected"
                 online = relayOnline || directSurvivesRelayLoss
@@ -674,9 +695,12 @@ internal class CodexClient(
         val now = SystemClock.elapsedRealtime()
         if (!active || !relayOnline || !directAvailable || direct != null || lanAttempt != null || startTimeout != null || !NativeP2P.available) return
         main.removeCallbacks(retryDirect)
-        val delay = directRetry.delay(now) ?: return
-        if (delay > 0) {
-            main.postDelayed(retryDirect, delay)
+        val delay = directRetry.delay(now)
+        if (delay == null || delay > 0) {
+            // A LAN probe or relay reconnect may have reset the displayed status during cooldown.
+            val reason = directRetry.lastFailure ?: "暂未建立直连。"
+            reportDirectStatus(directRelayStatus(reason, waitForChange = delay == null))
+            if (delay != null) main.postDelayed(retryDirect, delay)
             return
         }
         if (!sendSignal("begin")) {
@@ -721,16 +745,17 @@ internal class CodexClient(
 
     private fun retryAfterDirectFailure(reason: String, wasConnected: Boolean = false) {
         if (!active || !online) return
-        directRetry.failed(SystemClock.elapsedRealtime(), wasConnected)
-        reportDirectStatus(DirectStatus.Relay("${reason}当前通过 RM 中继，稍后自动重试直连。"))
+        directRetry.failed(SystemClock.elapsedRealtime(), wasConnected, reason)
+        reportDirectStatus(directRelayStatus(reason))
         tryDirect()
     }
 
     private fun suspendDirectForMapping(signalPeer: Boolean) {
-        directRetry.suspendForMapping()
+        val reason = directFailureReason(DUAL_UNPREDICTABLE_NAT)
+        directRetry.suspendForMapping(SystemClock.elapsedRealtime(), reason)
         cancelDirectTimers()
         dropDirect(signalPeer = signalPeer, stopReason = DUAL_UNPREDICTABLE_NAT)
-        reportDirectStatus(DirectStatus.Relay("双方的公网 UDP 映射难以预测，本轮未能建立直连。当前使用 RM 中继，网络或 Agent 连接变化后将重新检测。"))
+        reportDirectStatus(directRelayStatus(reason, waitForChange = true))
     }
 
     private fun nativeFailure(reason: String): String = when (reason) {
@@ -738,9 +763,7 @@ internal class CodexClient(
         "force_relay" -> "已跳过直连打洞，改用 RM 中继。"
         "peer_offer_timeout", "offer_timeout" -> "等待 Agent 的直连候选地址超时。"
         "offer_send_timeout" -> "发送手机直连候选地址超时。"
-        "passive_timeout" -> "等待对端 UDP 打洞响应超时。"
         "start_timeout" -> "等待 RM 开始直连协商超时。"
-        "no_peer_candidate" -> "没有可用的 Agent UDP 直连候选地址。"
         "punch_timeout" -> "UDP 打洞超时，双方未能建立直连路径。"
         "punch_no_udp" -> "手机未收到 UDP 打洞回包。"
         "punch_no_valid_udp" -> "手机收到 UDP 数据，但没有通过本次直连校验的打洞包。"
@@ -752,9 +775,8 @@ internal class CodexClient(
         "activation_timeout" -> "等待 Agent 确认启用直连超时。"
         "auto_loss" -> "直连丢包过高，已切换到 RM 中继。"
         "manual_switch" -> "已按要求切换网络，当前使用 RM 中继。"
-        "punch_canceled" -> "UDP 打洞已取消。"
         "negotiate_canceled" -> "直连协商已取消。"
-        else -> "QUIC 连接已断开。"
+        else -> directFailureReason(reason, directActive)
     }
 
     private fun directSignal(signal: JSONObject) {
@@ -852,13 +874,7 @@ internal class CodexClient(
                     suspendDirectForMapping(signalPeer = false)
                     return
                 }
-                val reason = when (code) {
-                    "client_candidate_unverified" -> "RM 未能验证手机的 UDP 地址。"
-                    "agent_candidate_unverified" -> "RM 未能验证 Agent 的 UDP 地址。"
-                    "invalid_offer" -> "RM 拒绝了格式无效的直连候选。"
-                    else -> if (directActive) "RM 或 Agent 已结束直连会话。" else "RM 或 Agent 已结束直连协商，未提供具体原因。"
-                }
-                dropDirect(reason, signalPeer = false)
+                dropDirect(directFailureReason(code, directActive), signalPeer = false)
             }
         }
     }
@@ -900,7 +916,7 @@ internal class CodexClient(
         rejectPending("直连已中断，请求结果未知，请先同步状态", onDirect = true)
         if (wasIndependent && active && failure != null) {
             if (relayOnline) {
-                reportDirectStatus(DirectStatus.Relay("${failure}当前通过 RM 中继。"))
+                reportDirectStatus(directRelayStatus(failure))
             } else if (socket != null) {
                 listener.onState(ConnectionState.RECONNECTING, null)
                 resetDirectStatus()
@@ -1027,6 +1043,7 @@ internal class CodexClient(
     }
 
     private fun detachRelay(reason: String, graceful: Boolean = false) {
+        relayReconnect.onDisconnected(SystemClock.elapsedRealtime())
         main.removeCallbacks(welcomeTimeout)
         main.removeCallbacks(parkRelay)
         reconnect?.let(main::removeCallbacks)
@@ -1056,14 +1073,8 @@ internal class CodexClient(
         dropDirect(signalPeer = false)
         if (lanAttempt == null) resetDirectStatus()
         listener.onState(ConnectionState.RECONNECTING, null)
-        val delay = if (networkRestored) {
-            reconnectAttempt = 0
-            0L
-        } else {
-            val retryDelay = min(30_000L, 1_000L * (1 shl reconnectAttempt))
-            reconnectAttempt = min(5, reconnectAttempt + 1)
-            retryDelay
-        }
+        if (networkRestored) directRetry.onNetworkChanged()
+        val delay = relayReconnect.nextDelay(networkRestored)
         val task = Runnable { open() }
         reconnect = task
         main.postDelayed(task, delay)

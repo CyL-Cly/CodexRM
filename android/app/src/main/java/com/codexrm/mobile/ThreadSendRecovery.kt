@@ -3,7 +3,7 @@ package com.codexrm.mobile
 internal const val THREAD_CONFLICT_FRIENDLY_PREFIX = "该会话正被电脑端 Codex 桌面应用占用"
 
 private const val THREAD_CONFLICT_GUIDANCE =
-    "该会话正被电脑端 Codex 桌面应用占用，请先结束或切换桌面端会话后重试，或新建会话继续。"
+    "该会话正被电脑端 Codex 桌面应用占用。请先在电脑上切换会话，或关闭桌面 Codex 后重试。也可以新建会话继续。"
 private val closedRawDetail = Regex("（原始错误：[\\s\\S]*?）")
 private val trailingRawDetail = Regex("（原始错误：[\\s\\S]*$")
 private val repeatedInlineSpace = Regex("[ \\t]{2,}")

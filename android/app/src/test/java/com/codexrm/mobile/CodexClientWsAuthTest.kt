@@ -167,6 +167,34 @@ class CodexClientWsAuthTest {
     }
 
     @Test
+    fun explicitPairingFailuresStopRetriesWithTheSameGuidanceAsThePairingPage() {
+        for ((status, code) in listOf(
+            409 to "pairing_claimed", 410 to "pairing_expired", 404 to "pairing_not_found",
+            403 to "secure_repair_required",
+        )) {
+            val body = """{"code":" $code ","error":"upstream detail"}"""
+            val response = unauthorizedResponse(status, body)
+            val failure = resolveRelaySocketFailure(response)
+            assertTrue(code, failure.stopRetrying)
+            assertEquals(code, failure.code)
+            assertEquals(pairingErrorMessage(status, code), failure.message)
+            assertTrue(failure.message!!.contains("重新生成"))
+            assertEquals(body, response.body?.string())
+            assertEquals(failure, resolveRelaySocketFailure(status, "\uFEFF$body"))
+        }
+    }
+
+    @Test
+    fun unrelatedHttpFailuresMustNotInvalidatePairing() {
+        for (status in listOf(404, 409, 410)) {
+            for (body in listOf(null, "not json", """{"code":"other_conflict"}""")) {
+                assertFalse(resolveRelaySocketFailure(unauthorizedResponse(status, body)).stopRetrying)
+            }
+        }
+        assertFalse(resolveRelaySocketFailure(503, """{"code":"pairing_expired"}""").stopRetrying)
+    }
+
+    @Test
     fun non401FailuresKeepReconnectingUntilAuthFailureStopsThem() {
         val codes = listOf<Int?>(null, 403, 408, 500, 502, 503)
         for (code in codes) {
