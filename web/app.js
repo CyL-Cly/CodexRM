@@ -166,6 +166,9 @@ function pathKey(path = "") {
 function selectedCwd() {
   return workspaceView().selected || state.info?.cwd || "";
 }
+function currentWorkspace() {
+  return state.current?.cwd || selectedCwd();
+}
 function draftKey() {
   if (!state.selected) return "";
   return state.current?.id
@@ -837,12 +840,16 @@ function renderHomeContext() {
     : `在 ${deviceName} 上选择工作目录，开始下一个任务。`;
 }
 function renderWorkspacePath() {
-  const path = state.current?.cwd || selectedCwd();
+  const path = currentWorkspace();
   const button = $("workspace-select");
   $("workspace-label").textContent = path || "选择工作目录";
   button.title = path ? `${path} · 切换后新建会话` : "选择工作目录";
   button.setAttribute("aria-label", path ? `选择工作目录，当前目录：${path}` : "选择工作目录");
   button.disabled = state.sending || state.loading || !state.online;
+  const hint = diffUnavailable();
+  $("header-diff").disabled = !!hint;
+  $("header-diff-hint").textContent = hint;
+  if ($("diff-dialog").open && (hint || path !== $("diff-workspace").textContent)) $("diff-dialog").close();
   renderHomeContext();
 }
 async function loadWorkspaces() {
@@ -2300,6 +2307,8 @@ async function saveTitleEdit() {
 }
 function resetView() {
   closeThreadMenu();
+  $("command-palette").close();
+  $("diff-dialog").close();
   $("delete-thread-dialog").close();
   state.archivingThreads.clear();
   state.archivedThreads.clear();
@@ -4586,6 +4595,7 @@ const slashCommands = [
   { name: "/plan", label: "填入分步方案提示词", text: "请先分析需求，给出分步实施方案，说明每一步的风险和验收方式。任务是：" },
   { name: "/goal", label: "填入目标驱动任务提示词", text: "请围绕以下目标持续推进，完成后验证结果并说明剩余风险。目标是：" },
   { name: "/model", label: "打开模型选择器" },
+  { name: "/diff", label: "查看工作区改动" },
   { name: "/clear", label: "清空当前输入框草稿" },
   { name: "/new", label: "新建对话" },
 ];
@@ -4606,11 +4616,14 @@ function selectSlashCommand(index) {
   option.scrollIntoView?.({ block: "nearest" });
 }
 function acceptSlashCommand(command) {
+  const hint = command.name === "/diff" && diffUnavailable();
+  if (hint) return toast(hint);
   fillPrompt(command.text || "");
   if (command.name === "/model") {
     if ($("model-trigger").disabled) return toast("当前无法切换模型");
     openModelMenu("models");
-  } else if (command.name === "/new") newChat();
+  } else if (command.name === "/diff") return openDiff();
+  else if (command.name === "/new") newChat();
 }
 function showSlashMenu(value) {
   const matches = slashCommands.filter(({ name }) => name.startsWith(value));
@@ -4623,7 +4636,9 @@ function showSlashMenu(value) {
     option.id = "slash-" + command.name.slice(1);
     option.setAttribute("role", "option");
     option.setAttribute("aria-selected", "false");
-    option.innerHTML = `<strong>${command.name}</strong><span>${command.label}</span>`;
+    const hint = command.name === "/diff" && diffUnavailable();
+    option.innerHTML = `<strong>${command.name}</strong><span>${hint || command.label}</span>`;
+    if (hint) option.setAttribute("aria-disabled", "true");
     option.onclick = () => acceptSlashCommand(command);
     return option;
   }));
@@ -4660,6 +4675,225 @@ function resizePrompt(typed = false) {
   if (typed && prompt.value.startsWith("/")) showSlashMenu(prompt.value);
   else closeSlashMenu();
 }
+
+let commandOptions = [];
+let commandIndex = -1;
+function selectCommand(index) {
+  if (!commandOptions.length) return;
+  commandOptions[commandIndex]?.setAttribute("aria-selected", "false");
+  commandIndex = (index + commandOptions.length) % commandOptions.length;
+  const option = commandOptions[commandIndex];
+  option.setAttribute("aria-selected", "true");
+  $("command-input").setAttribute("aria-activedescendant", option.id);
+  option.scrollIntoView?.({ block: "nearest" });
+}
+function renderCommands() {
+  const input = $("command-input");
+  const query = input.value.trim().toLowerCase();
+  const matches = (label, detail = "") => !query || label.toLowerCase().includes(query) || detail.toLowerCase().includes(query);
+  const results = $("command-results");
+  results.replaceChildren();
+  input.removeAttribute("aria-activedescendant");
+  commandOptions = [];
+  commandIndex = -1;
+  function group(name, items) {
+    if (!items.length) return;
+    const section = document.createElement("div");
+    section.setAttribute("role", "group");
+    section.setAttribute("aria-label", name);
+    section.innerHTML = `<div class="section-label" aria-hidden="true">${name}</div>`;
+    for (const { label, detail, symbol, run, unavailable } of items) {
+      const option = document.createElement("button");
+      option.type = "button";
+      option.tabIndex = -1;
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", "false");
+      const hint = unavailable || detail;
+      option.innerHTML = `${icon(symbol)}<span>${escapeHTML(label)}</span>${hint ? `<small>${escapeHTML(hint)}</small>` : ""}`;
+      if (unavailable) {
+        option.disabled = true;
+        option.setAttribute("aria-disabled", "true");
+      } else {
+        option.id = "command-" + commandOptions.length;
+        commandOptions.push(option);
+        option.onclick = () => {
+          $("command-palette").close();
+          closeSidebar(false);
+          return run();
+        };
+      }
+      section.append(option);
+    }
+    results.append(section);
+  }
+  const actions = [
+    { label: "新建对话", detail: "Ctrl Shift O", symbol: "plus", run: newChat },
+    { label: "查看工作区改动", detail: "Diff", unavailable: diffUnavailable(), symbol: "code", run: openDiff },
+  ];
+  if (state.current) actions.push(
+    { label: "搜索当前会话", detail: "Ctrl Shift F", symbol: "search", run: openThreadSearch },
+    { label: "切换「只看最终回复」", detail: state.onlyFinalReplies ? "已开启" : "已关闭", symbol: "eye", run: toggleOnlyFinalReplies },
+  );
+  if (state.online && state.browserOnline) actions.push(
+    { label: "打开模型选择器", symbol: "spark", unavailable: $("model-trigger").disabled && "当前无法切换模型", run: () => openModelMenu("models") },
+    { label: "刷新会话列表", symbol: "refresh", run: () => $("refresh").click() },
+  );
+  actions.push(
+    { label: "切换明暗主题", symbol: "sun", run: toggleTheme },
+    { label: "打开应用设置", symbol: "settings", run: settings },
+  );
+  group("常用操作", actions.filter(({ label, detail }) => matches(label, detail)));
+  const workspaces = new Map();
+  for (const path of [currentWorkspace(), selectedCwd()])
+    if (path) workspaces.set(pathKey(path), { path });
+  for (const w of state.workspaces) workspaces.set(pathKey(w.path), w);
+  group("工作区", [...workspaces.values()]
+    .filter(({ path, name }) => matches(name || folderName(path), path)).slice(0, 6)
+    .map(({ path, name }) => ({ label: name || folderName(path), detail: path, symbol: "folder", run: () => selectWorkspace(path) })));
+  group("最近会话", state.threads
+    .filter((thread) => matches(title(thread), thread.cwd || ""))
+    .sort((a, b) => threadTime(b) - threadTime(a)).slice(0, 8)
+    .map((thread) => ({ label: title(thread), detail: thread.cwd, symbol: "chat", run: () => openThread(thread.id) })));
+  $("command-empty").hidden = !!results.childElementCount;
+  results.scrollTop = 0;
+  selectCommand(0);
+}
+function openCommandPalette() {
+  closeSlashMenu();
+  closeThreadMenu(true);
+  closeModelMenu(true);
+  $("command-input").value = "";
+  renderCommands();
+  $("command-palette").showModal();
+  $("command-input").focus();
+}
+$("command-input").oninput = renderCommands;
+$("command-input").onkeydown = (event) => {
+  if (event.isComposing || event.keyCode === 229) return;
+  if (!["ArrowUp", "ArrowDown", "Enter", "Escape"].includes(event.key)) return;
+  event.preventDefault();
+  if (event.key === "Escape") return $("command-palette").close();
+  if (event.key === "Enter") return commandOptions[commandIndex]?.click();
+  selectCommand(commandIndex + (event.key === "ArrowDown" ? 1 : -1));
+};
+
+function diffUnavailable() {
+  if (!state.selected || !state.online || !state.browserOnline) return "请先连接在线设备";
+  return currentWorkspace() ? "" : "请先选择工作区";
+}
+function renderDiff({ diff, summary, files, untracked, truncated }) {
+  if (!diff?.trim()) diff = "";
+  const stats = Array.isArray(files) ? files : [];
+  const names = Array.isArray(untracked) ? untracked : [];
+  // Older Agents only return the patch and untracked paths. Count while highlighting.
+  let headers = 0, pairs = 0, added = 0, deleted = 0, inHunk = false;
+  let markup = "", previous;
+  for (const line of diff.split(/\r?\n/)) {
+    let kind = "", anchor = "";
+    if (line.startsWith("diff --git ")) {
+      anchor = ` id="diff-file-${headers++}"`;
+      kind = "diff-file";
+      inHunk = false;
+    } else if (line.startsWith("@@")) {
+      kind = "diff-hunk";
+      inHunk = true;
+    } else if (!inHunk && /^(---|\+\+\+)\s/.test(line)) {
+      kind = "diff-file";
+      if (line.startsWith("+++")) pairs++;
+    } else if (line.startsWith("+")) {
+      kind = "diff-add";
+      added++;
+    } else if (line.startsWith("-")) {
+      kind = "diff-del";
+      deleted++;
+    }
+    // Keep runs of short lines in one node, even for a 512 KiB patch.
+    if (kind === previous && kind !== "diff-file" && kind !== "diff-hunk") markup += "\n";
+    else markup += `${markup ? "</span>" : ""}<span${anchor} class="${kind}">`;
+    markup += escapeHTML(line);
+    previous = kind;
+  }
+  $("diff-lines").innerHTML = diff ? markup + "</span>" : "";
+  const count = summary?.files ?? (stats.length || headers || pairs || Number(!!diff));
+  const other = summary?.untracked ?? names.length;
+  const changed = !!(count || other || diff);
+  $("diff-summary").textContent = changed
+    ? `${count} 个文件 · +${summary?.added ?? added} / -${summary?.deleted ?? deleted} · ${other} 个未跟踪`
+    : "当前工作区没有未提交的改动";
+  $("diff-truncated").hidden = truncated !== true;
+  $("diff-files").innerHTML = [
+    ...stats.map((file, i) => {
+      const path = escapeHTML(file.path);
+      const delta = file.binary ? "二进制" : `+${file.added} / -${file.deleted}`;
+      const label = `<bdi>${path}</bdi> ${escapeHTML(delta)}`;
+      // Git emits --numstat in patch order. A truncated patch may lack this header.
+      return i < headers
+        ? `<button type="button" data-diff-file="${i}" title="${path}">${label}</button>`
+        : `<span title="${path}">${label}</span>`;
+    }),
+    ...names.map((name) => `<span title="${escapeHTML(name)}">未跟踪 <bdi>${escapeHTML(name)}</bdi></span>`),
+  ].join("");
+  $("diff-files").hidden = !stats.length && !names.length;
+  $("diff-files").scrollLeft = 0;
+  $("diff-content").hidden = $("diff-wrap").hidden = !diff;
+  $("diff-content").scrollTop = $("diff-content").scrollLeft = 0;
+  $("diff-review").hidden = !changed;
+  $("diff-review").onclick = () => {
+    $("diff-dialog").close();
+    if ($("prompt").value || currentAttachments().length) {
+      $("prompt").focus();
+      return toast("输入框已有草稿，已保留原内容");
+    }
+    fillPrompt(`请审查当前工作区的未提交改动（${count} 个已跟踪文件，${other} 个未跟踪文件）。按严重程度列出潜在缺陷、回归风险和缺失的测试，标明文件与行号。请先不要修改代码。`);
+  };
+}
+let diffRequest = 0;
+async function openDiff() {
+  const hint = diffUnavailable();
+  if (hint) return toast(hint);
+  const dialog = $("diff-dialog");
+  const request = ++diffRequest;
+  const workspace = currentWorkspace();
+  const threadId = state.current?.id;
+  const active = () => dialog.open && request === diffRequest;
+  $("diff-workspace").textContent = $("diff-workspace").title = workspace;
+  $("diff-summary").textContent = "正在读取工作区改动…";
+  $("diff-refresh").disabled = true;
+  for (const id of ["diff-files", "diff-truncated", "diff-content", "diff-wrap", "diff-review"]) $(id).hidden = true;
+  if (!dialog.open) dialog.showModal();
+  try {
+    const params = { workspace, allowTruncated: true };
+    const result = await rpc("codexrm/workspace/diff", params).catch((error) => {
+      // For an unpinned cwd the Agent can verify it against the active thread.
+      if (!active() || !threadId || threadId !== state.current?.id ||
+          !error?.message?.includes("只能访问已登记的工作区或会话工作目录")) throw error;
+      return rpc("codexrm/workspace/diff", { ...params, threadId });
+    });
+    if (active()) renderDiff(result);
+  } catch (error) {
+    if (active()) $("diff-summary").textContent = compactErrorMessage(error?.message || "读取改动失败，请刷新重试");
+  } finally {
+    if (request === diffRequest) $("diff-refresh").disabled = false;
+  }
+}
+$("diff-refresh").onclick = openDiff;
+$("diff-files").onclick = (event) => {
+  const chip = event.target.closest("[data-diff-file]");
+  if (!chip) return;
+  $("diff-content").scrollLeft = 0;
+  $("diff-file-" + chip.dataset.diffFile)?.scrollIntoView({ block: "start" });
+};
+$("diff-wrap").onclick = () => {
+  const wrap = $("diff-content").classList.toggle("wrap");
+  $("diff-wrap").setAttribute("aria-pressed", String(wrap));
+};
+$("diff-dialog").addEventListener("close", () => {
+  if ($("diff-dialog").open) return;
+  $("diff-lines").replaceChildren();
+  $("diff-files").replaceChildren();
+  $("diff-review").onclick = null;
+});
+
 function pairCodeFromLink() {
   const params = new URLSearchParams(location.hash.slice(1));
   const code = params.get("pair")?.trim() || "";
@@ -5213,11 +5447,14 @@ function closeHeaderActions() {
   if ($("header-actions-dialog").open) $("header-actions-dialog").close();
 }
 $("header-more").onclick = () => {
+  renderWorkspacePath();
   $("header-actions-dialog").showModal();
   $("header-more").setAttribute("aria-expanded", "true");
 };
 $("header-actions-dialog").addEventListener("close", () => $("header-more").setAttribute("aria-expanded", "false"));
 $("header-new-chat").onclick = () => { closeHeaderActions(); newChat(); };
+$("header-commands").onclick = () => { closeHeaderActions(); openCommandPalette(); };
+$("header-diff").onclick = () => { closeHeaderActions(); return openDiff(); };
 $("header-device").onclick = () => { closeHeaderActions(); openDevicePicker(); };
 $("open-header-settings").onclick = () => { closeHeaderActions(); settings(); };
 $("android-download").onclick = () => { closeHeaderActions(); $("android-download-dialog").showModal(); };
@@ -5530,7 +5767,12 @@ document.addEventListener("keydown", (e) => {
     if (state.current) openThreadSearch();
     return;
   }
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && key === "k") {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && key === "k") {
+    e.preventDefault();
+    openCommandPalette();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.shiftKey && key === "o") {
     e.preventDefault();
     newChat();
     return;

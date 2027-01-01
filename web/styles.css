@@ -916,8 +916,11 @@ svg {
   text-align: start;
 }
 .header-menu-row span { color: var(--accent-soft); }
-.header-menu-row:hover, .header-menu-row:focus-visible { background: var(--surface-hover); }
+.header-menu-row:not(:disabled):hover, .header-menu-row:focus-visible { background: var(--surface-hover); }
 .header-menu-row:focus-visible { outline-offset: -2px; }
+#header-diff:disabled { opacity: 1; color: var(--muted); }
+#header-diff span:last-child { color: inherit; }
+#header-diff-hint { display: block; color: var(--dim); }
 .compact-header-action { display: none; }
 .workspace {
   display: flex;
@@ -1976,6 +1979,121 @@ html[data-theme="light"] .markdown {
   background: #0b18246b;
   backdrop-filter: blur(6px);
 }
+.dialog.command-palette {
+  width: min(560px, calc(100% - 24px));
+  max-height: min(640px, 80dvh);
+  margin: 10dvh auto auto;
+  padding: 0;
+  border-radius: var(--dsw-radius-lg);
+}
+.command-palette[open], .diff-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.command-search {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px 9px 18px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+.command-search #command-input {
+  min-width: 0;
+  border: 0;
+  outline: none;
+  padding: 8px 0;
+  background: none;
+  color: var(--text);
+  font-size: 16px;
+}
+#command-results {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+}
+#command-results:empty { display: none; }
+#command-empty { padding: 32px; text-align: center; color: var(--muted); }
+#command-results button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: var(--dsw-radius-sm);
+  text-align: start;
+}
+#command-results button:not(:disabled):hover,
+#command-results [aria-selected="true"] { background: var(--surface-hover); }
+#command-results button:disabled { opacity: 1; color: var(--dim); }
+#command-results svg { color: var(--accent-soft); flex: none; }
+#command-results small { margin-left: auto; max-width: 48%; color: var(--muted); }
+#command-results :is(span, small), #diff-workspace, #diff-files bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dialog.diff-dialog {
+  width: min(980px, calc(100% - 24px));
+  padding: clamp(12px, 3vw, 22px);
+  gap: 12px;
+}
+.diff-dialog .dialog-header { margin: 0; gap: 12px; }
+.diff-dialog h2 { flex: none; }
+#diff-workspace { margin-right: auto; color: var(--muted); font-size: 12px; }
+.diff-toolbar, #diff-files {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+}
+#diff-summary { margin-right: auto; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.diff-toolbar button, #diff-files > * {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  background: var(--surface-raised);
+  border-radius: var(--dsw-radius-sm);
+  white-space: nowrap;
+}
+.diff-toolbar button:is(:hover, [aria-pressed="true"]), #diff-files button:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+#diff-truncated {
+  padding: 10px 12px;
+  background: var(--inline-fill);
+  color: var(--accent-soft);
+  border-radius: var(--dsw-radius-sm);
+  font-size: 13px;
+}
+#diff-files { flex-wrap: nowrap; flex: none; overflow-x: auto; font-size: 12px; }
+#diff-files > * { flex: none; }
+#diff-files bdi { max-width: min(240px, 48vw); color: var(--text); }
+#diff-files button:focus-visible { outline-offset: -2px; }
+#diff-content {
+  min-height: 6em;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: 0;
+  padding: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--bg);
+  tab-size: 4;
+}
+#diff-lines { display: block; width: max-content; min-width: 100%; font: 13px/1.65 ui-monospace, Consolas, monospace; }
+#diff-content.wrap #diff-lines { width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+#diff-lines > span { display: block; padding: 0 12px; }
+.diff-add { background: color-mix(in srgb, var(--green) 14%, transparent); }
+.diff-del { background: color-mix(in srgb, var(--danger) 14%, transparent); }
+.diff-hunk { color: var(--accent-soft); background: var(--inline-fill); }
+.diff-file { font-weight: 650; color: var(--muted); }
+#diff-review { margin: 0 0 0 auto; width: auto; padding-inline: 18px; }
 .directory-dialog {
   width: min(590px, calc(100% - 24px));
 }

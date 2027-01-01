@@ -251,17 +251,276 @@ test("welcome chips set editable, focused workspace drafts without submitting", 
   assert.equal(sends.length, 0);
 });
 
+test("Ctrl/Cmd+K groups and filters commands, handles IME and Escape, and leaves Ctrl+Shift+O for new chats", () => {
+  const { app, documentListeners, elements, key, prompt, type, sends } = composerApp();
+  const shortcut = documentListeners.get("keydown");
+  const current = { id: "active", name: "会话", cwd: "/active" };
+  app.state.current = current;
+  app.state.workspaces = Array.from({ length: 9 }, (_, i) => ({ path: `/dev/<dir${i}>` }));
+  app.state.threads = Array.from({ length: 10 }, (_, i) => ({
+    id: "t" + i, name: `<script>Task ${i}`, cwd: `/dev/<dir${i}>`, updatedAt: i,
+  }));
+  type("继续写的草稿");
+  assert.equal(key("k", { ctrlKey: true, isComposing: true }, shortcut), false);
+  assert.ok(key("k", { ctrlKey: true }, shortcut));
+  const palette = elements.get("command-palette");
+  const input = elements.get("command-input");
+  const results = elements.get("command-results");
+  const filter = (value) => { input.value = value; input.oninput(); };
+  assert.ok(palette.open);
+  assert.deepEqual(results.children.map((g) => g.getAttribute("aria-label")), ["常用操作", "工作区", "最近会话"]);
+  assert.deepEqual(results.children.map((g) => g.childElementCount), [8, 6, 8]);
+  assert.match(results.children[2].children[0].innerHTML, /&lt;script&gt;Task 9/);
+  assert.doesNotMatch(results.innerHTML, /<script>|<dir/);
+  filter("DIR8");
+  assert.deepEqual(results.children.map((g) => g.childElementCount), [1, 1]);
+  assert.match(results.innerHTML, /&lt;dir8&gt;/);
+  filter("task 4");
+  assert.equal(results.children[0].getAttribute("aria-label"), "最近会话");
+  filter("不存在");
+  assert.equal(elements.get("command-empty").hidden, false);
+  assert.equal(input.getAttribute("aria-activedescendant"), null);
+  assert.ok(key("Enter", {}, input.onkeydown));
+  assert.ok(palette.open);
+  filter("只看最终回复");
+  assert.equal(results.children[0].childElementCount, 1);
+  assert.equal(key("Enter", { isComposing: true }, input.onkeydown), false);
+  assert.equal(key("Escape", { keyCode: 229 }, input.onkeydown), false);
+  assert.ok(palette.open);
+  assert.ok(key("Escape", {}, input.onkeydown));
+  assert.equal(palette.open, false);
+  assert.equal(app.state.current, current);
+  assert.equal(prompt.value, "继续写的草稿");
+  assert.ok(key("K", { metaKey: true }, shortcut));
+  assert.equal(input.value, "");
+  filter("切换");
+  assert.ok(key("ArrowUp", {}, input.onkeydown));
+  assert.equal(input.getAttribute("aria-activedescendant"), "command-1");
+  assert.ok(key("ArrowDown", {}, input.onkeydown));
+  assert.equal(input.getAttribute("aria-activedescendant"), "command-0");
+  assert.ok(key("Enter", {}, input.onkeydown));
+  assert.equal(app.state.onlyFinalReplies, true);
+  assert.equal(palette.open, false);
+  assert.ok(key("O", { ctrlKey: true, shiftKey: true }, shortcut));
+  assert.equal(app.state.current, null);
+  assert.equal(app.state.drafts["device:thread:active"], "继续写的草稿");
+  assert.deepEqual(sends, []);
+});
+
+test("palette switches workspaces and recent threads and hides unavailable actions", () => {
+  const { app, elements, context, key } = composerApp();
+  const open = () => { elements.get("header-more").click(); elements.get("header-commands").click(); };
+  app.state.workspaces = [{ path: "/repo", name: "Pinned" }];
+  app.state.threads = [{ id: "other", preview: "Other task", cwd: "/repo" }];
+  open();
+  const input = elements.get("command-input");
+  const results = elements.get("command-results");
+  assert.equal(elements.get("header-actions-dialog").open, false);
+  assert.doesNotMatch(results.innerHTML, /搜索当前会话|只看最终回复/);
+  input.value = "pinned";
+  input.oninput();
+  results.children[0].children[0].click();
+  assert.equal(app.state.workspaceViews.device.selected, "/repo");
+  let opened;
+  context.openThread = (id) => { opened = id; };
+  open();
+  input.value = "other";
+  input.oninput();
+  key("Enter", {}, input.onkeydown);
+  assert.equal(opened, "other");
+  app.state.online = false;
+  open();
+  assert.doesNotMatch(results.innerHTML, /模型选择器|刷新会话列表/);
+  assert.match(results.innerHTML, /请先连接在线设备/);
+  assert.equal(results.children[0].children[1].disabled, true);
+});
+
+test("palette opens workspace diff with full stats, escaped patch and paths, then prepares an editable review", async () => {
+  const { app, context, elements, key, document, documentListeners, prompt, sends } = composerApp();
+  app.state.current = { id: "active", cwd: "/project/thread" };
+  const calls = [];
+  context.rpc = async (method, params) => {
+    calls.push([method, { ...params }]);
+    return {
+      diff: 'diff --git a/test b/test\n--- a/test\n+++ b/test\n@@ -1 +1 @@\n-old & bad\n+<script>alert("x")</script>\n',
+      summary: { files: 2, added: 42, deleted: 15, untracked: 1 },
+      files: [{ path: 'test"><img>', added: 42, deleted: 15 }, { path: "asset.png", binary: true }],
+      untracked: ["<script>.txt"], truncated: true,
+    };
+  };
+  key("k", { ctrlKey: true }, documentListeners.get("keydown"));
+  const input = elements.get("command-input");
+  input.value = "diff";
+  input.oninput();
+  key("Enter", {}, input.onkeydown);
+  await flush();
+  assert.deepEqual(calls, [["codexrm/workspace/diff", { workspace: "/project/thread", allowTruncated: true }]]);
+  assert.equal(elements.get("command-palette").open, false);
+  const dialog = elements.get("diff-dialog");
+  assert.ok(dialog.open);
+  assert.equal(elements.get("diff-summary").textContent, "2 个文件 · +42 / -15 · 1 个未跟踪");
+  assert.equal(elements.get("diff-truncated").hidden, false);
+  const lines = elements.get("diff-lines").innerHTML;
+  assert.match(lines, /diff-file">\+\+\+ b\/test/);
+  assert.match(lines, /diff-hunk">@@/);
+  assert.match(lines, /diff-del">-old &amp; bad/);
+  assert.match(lines, /diff-add">\+&lt;script&gt;alert\(&quot;x&quot;\)&lt;\/script&gt;/);
+  const chips = elements.get("diff-files").innerHTML;
+  assert.doesNotMatch(lines + chips, /<script>|<img>/);
+  assert.match(chips, /test&quot;&gt;&lt;img&gt;/);
+  assert.match(chips, /二进制/);
+  assert.match(chips, /未跟踪.*&lt;script&gt;\.txt/);
+  assert.equal(chips.match(/data-diff-file/g).length, 1);
+  elements.get("diff-wrap").click();
+  assert.ok(elements.get("diff-content").classList.contains("wrap"));
+  assert.equal(elements.get("diff-review").hidden, false);
+  elements.get("diff-review").click();
+  assert.equal(dialog.open, false);
+  assert.match(prompt.value, /请审查.*2 个已跟踪文件，1 个未跟踪文件/);
+  assert.equal(prompt.value, app.state.drafts["device:thread:active"]);
+  assert.equal(prompt.style.height, "86px");
+  assert.equal(document.activeElement, prompt);
+  assert.deepEqual(sends, []);
+});
+
+test("/diff handles legacy patches and refreshes to an empty or untracked-only workspace without submitting", async () => {
+  const { context, elements, key, type, prompt, menu, sends } = composerApp();
+  const responses = [
+    { diff: "diff --git a/a b/a\r\n--- a/a\r\n+++ b/a\r\n@@ -1 +1,2 @@\r\n-old\r\n+++ new\r\n+next\r\ndiff --git a/b b/b\r\nBinary files differ", untracked: ["one", "two"] },
+    { diff: "", untracked: null }, { diff: "", untracked: ["new.js"] },
+  ];
+  context.rpc = async () => responses.shift();
+  type("/diff");
+  assert.ok(key("Enter"));
+  assert.equal(menu.hidden, true);
+  assert.equal(prompt.value, "");
+  assert.ok(elements.get("diff-dialog").open);
+  await flush();
+  const summary = elements.get("diff-summary");
+  assert.equal(summary.textContent, "2 个文件 · +2 / -1 · 2 个未跟踪");
+  assert.ok(elements.get("diff-truncated").hidden);
+  await elements.get("diff-refresh").click();
+  assert.equal(summary.textContent, "当前工作区没有未提交的改动");
+  for (const id of ["diff-content", "diff-files", "diff-review"]) assert.ok(elements.get(id).hidden);
+  await elements.get("diff-refresh").click();
+  assert.equal(summary.textContent, "0 个文件 · +0 / -0 · 1 个未跟踪");
+  assert.match(elements.get("diff-files").innerHTML, /new\.js/);
+  assert.equal(elements.get("diff-review").hidden, false);
+  assert.deepEqual(sends, []);
+});
+
+test("header diff guards offline and missing workspaces, ignores stale requests and preserves unsent drafts", async () => {
+  const { app, context, elements, type, prompt, sends } = composerApp();
+  const header = elements.get("header-diff");
+  const first = deferred();
+  const responses = [first.promise, Promise.resolve({ diff: "+new", untracked: [] })];
+  context.rpc = () => responses.shift();
+  app.state.browserOnline = false;
+  app.renderWorkspacePath();
+  assert.ok(header.disabled);
+  app.state.browserOnline = true;
+  app.state.info.cwd = "";
+  app.renderWorkspacePath();
+  assert.ok(header.disabled);
+  assert.match(elements.get("header-diff-hint").textContent, /选择工作区/);
+  app.state.info.cwd = "/project";
+  type("未发送的文字");
+  elements.get("header-more").click();
+  assert.equal(header.disabled, false);
+  const pending = header.click();
+  assert.equal(elements.get("header-actions-dialog").open, false);
+  assert.ok(elements.get("diff-refresh").disabled);
+  elements.get("diff-dialog").close();
+  await header.click();
+  first.resolve({ diff: "-old" });
+  await pending;
+  assert.match(elements.get("diff-lines").innerHTML, /\+new/);
+  elements.get("diff-review").click();
+  assert.equal(prompt.value, "未发送的文字");
+  assert.equal(elements.get("diff-dialog").open, false);
+  assert.match(elements.get("toast").textContent, /已有草稿/);
+  assert.deepEqual(sends, []);
+});
+
+test("unavailable /diff keeps the input, and a failed read can be retried without losing an attachment draft", async () => {
+  const { app, context, elements, type, prompt, menu, key, sends } = composerApp();
+  app.state.online = false;
+  let requests = 0;
+  context.rpc = async () => {
+    if (!requests++) throw new Error("当前工作区不是 Git 仓库");
+    return { diff: "", untracked: ["README"] };
+  };
+  type("/diff");
+  assert.equal(menu.children[0].getAttribute("aria-disabled"), "true");
+  key("Enter");
+  assert.equal(prompt.value, "/diff");
+  assert.equal(requests, 0);
+  assert.match(elements.get("toast").textContent, /请先连接/);
+  app.state.online = true;
+  app.state.attachmentDrafts["device:workspace:/project"] = [{ id: "file" }];
+  type("/diff");
+  key("Enter");
+  await flush();
+  assert.match(elements.get("diff-summary").textContent, /不是 Git 仓库/);
+  assert.ok(elements.get("diff-review").hidden);
+  assert.equal(elements.get("diff-refresh").disabled, false);
+  await elements.get("diff-refresh").click();
+  elements.get("diff-review").click();
+  assert.equal(prompt.value, "");
+  assert.equal(app.currentAttachments().length, 1);
+  assert.deepEqual(sends, []);
+});
+
+test("an unpinned cwd can be verified by the Agent against the active thread only", async () => {
+  const { app, context, elements } = composerApp();
+  app.state.current = { id: "active", cwd: "/unpinned" };
+  const calls = [];
+  context.rpc = async (method, params) => {
+    calls.push({ ...params });
+    if (!params.threadId) throw new Error("只能访问已登记的工作区或会话工作目录");
+    return { diff: "+verified" };
+  };
+  await elements.get("header-diff").click();
+  assert.deepEqual(calls, [
+    { workspace: "/unpinned", allowTruncated: true },
+    { workspace: "/unpinned", allowTruncated: true, threadId: "active" },
+  ]);
+  assert.match(elements.get("diff-lines").innerHTML, /verified/);
+  const pending = elements.get("diff-refresh").click();
+  elements.get("diff-dialog").close();
+  await pending;
+  assert.equal(calls.length, 3, "a closed dialog must not retry");
+});
+
+test("large patches keep short runs together and file chips jump only to rendered headers", async () => {
+  const { context, elements, document } = composerApp();
+  context.rpc = async () => ({
+    diff: "diff --git a/a b/a\n@@ -0,0 +1,65536 @@\n" + "+<b>\n".repeat(65536) + "diff --git a/b b/b\n-old",
+    files: [{ path: "a", added: 65536, deleted: 0 }, { path: "b", added: 0, deleted: 1 }],
+  });
+  await elements.get("header-diff").click();
+  const lines = elements.get("diff-lines").innerHTML;
+  assert.equal(lines.match(/class="diff-add"/g).length, 1);
+  assert.equal(lines.match(/&lt;b&gt;/g).length, 65536);
+  assert.match(elements.get("diff-summary").textContent, /2 个文件 · \+65536 \/ -1/);
+  assert.match(lines, /id="diff-file-1"/);
+  let jumped = false;
+  document.getElementById("diff-file-1").scrollIntoView = () => { jumped = true; };
+  elements.get("diff-files").onclick({ target: { closest: () => ({ dataset: { diffFile: "1" } }) } });
+  assert.ok(jumped);
+});
+
 test("slash commands filter, wrap selection and accept with Enter, Tab or click without sending", () => {
   const { app, prompt, menu, type, key, sends, document } = composerApp();
   type("/");
   assert.equal(menu.hidden, false);
-  assert.deepEqual(menu.children.map((button) => button.id), ["slash-review", "slash-plan", "slash-goal", "slash-model", "slash-clear", "slash-new"]);
+  assert.deepEqual(menu.children.map((button) => button.id), ["slash-review", "slash-plan", "slash-goal", "slash-model", "slash-diff", "slash-clear", "slash-new"]);
   assert.equal(prompt.getAttribute("aria-activedescendant"), "slash-review");
   assert.ok(key("ArrowUp"));
   assert.equal(prompt.getAttribute("aria-activedescendant"), "slash-new");
   assert.ok(key("ArrowDown"));
   assert.ok(key("ArrowDown"));
-  assert.deepEqual(menu.children.map((b) => b.getAttribute("aria-selected")), ["false", "true", "false", "false", "false", "false"]);
+  assert.deepEqual(menu.children.map((b) => b.getAttribute("aria-selected")), ["false", "true", "false", "false", "false", "false", "false"]);
   assert.ok(key("Enter"));
   assert.match(prompt.value, /分步实施方案/);
   assert.equal(menu.hidden, true);

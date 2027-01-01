@@ -39,10 +39,8 @@
           ></button
           ><span class="brand-tag">工作台</span>
         </div>
-        <button id="new-chat" class="new-chat">
-          <span data-icon="plus"></span>新对话<span class="key-hint"
-            >Ctrl K</span
-          >
+        <button id="new-chat" class="new-chat" aria-keyshortcuts="Control+Shift+O Meta+Shift+O">
+          <span data-icon="plus"></span>新对话<span class="key-hint">Ctrl Shift O</span>
         </button>
         <label class="search"
           ><span data-icon="search"></span
@@ -271,6 +269,11 @@
     </div>
     <dialog id="header-actions-dialog" class="dialog header-menu" aria-label="顶栏更多操作">
       <button id="header-new-chat" class="header-menu-row" type="button" autofocus><span data-icon="plus"></span>新会话</button>
+      <button id="header-commands" class="header-menu-row" type="button" aria-haspopup="dialog" aria-controls="command-palette"
+        aria-keyshortcuts="Control+K Meta+K"><span data-icon="search"></span>命令面板<kbd class="key-hint">Ctrl K</kbd></button>
+      <button id="header-diff" class="header-menu-row" type="button" aria-haspopup="dialog" aria-controls="diff-dialog" disabled>
+        <span data-icon="code"></span><span>查看工作区改动<small id="header-diff-hint"></small></span>
+      </button>
       <button id="header-device" class="header-menu-row compact-header-action" type="button" aria-haspopup="dialog"
         aria-controls="device-dialog"><span data-icon="monitor"></span>选择设备</button>
       <button id="header-final-only" class="header-menu-row reading-menu-action" type="button" aria-pressed="false" hidden><span data-icon="eye"></span><span id="header-final-only-label">只看最终回复</span></button>
@@ -282,6 +285,32 @@
         aria-controls="settings-dialog"><span data-icon="settings"></span>应用设置</button>
       <button id="android-download" class="header-menu-row" type="button" aria-label="下载 Android 客户端"
         title="下载 Android 客户端" aria-haspopup="dialog" aria-controls="android-download-dialog"><span data-icon="download"></span>下载 Android 客户端</button>
+    </dialog>
+    <dialog id="command-palette" class="dialog command-palette" aria-label="命令面板">
+      <div class="command-search">
+        <span data-icon="search"></span>
+        <input id="command-input" role="combobox" aria-label="搜索会话、工作区或操作" placeholder="搜索会话、工作区或操作…"
+          aria-expanded="true" aria-autocomplete="list" aria-controls="command-results" autocomplete="off" autofocus />
+        <button class="icon-button" type="button" data-close="command-palette" data-icon="close" aria-label="关闭命令面板"></button>
+      </div>
+      <div id="command-results" role="listbox" aria-label="搜索结果"></div>
+      <div id="command-empty" role="status" hidden>没有匹配的结果</div>
+    </dialog>
+    <dialog id="diff-dialog" class="dialog diff-dialog" aria-labelledby="diff-title">
+      <div class="dialog-header">
+        <h2 id="diff-title">工作区改动</h2>
+        <span id="diff-workspace"></span>
+        <button class="icon-button" type="button" data-close="diff-dialog" data-icon="close" aria-label="关闭工作区改动" autofocus></button>
+      </div>
+      <div class="diff-toolbar">
+        <span id="diff-summary" role="status"></span>
+        <button id="diff-wrap" type="button" aria-pressed="false" aria-controls="diff-content">自动换行</button>
+        <button id="diff-refresh" type="button"><span data-icon="refresh"></span>刷新</button>
+      </div>
+      <div id="diff-truncated" role="note" hidden>改动超过 512 KiB，已截断显示；以下汇总包含全部文件</div>
+      <div id="diff-files" hidden></div>
+      <pre id="diff-content" aria-label="Git 改动" tabindex="0" hidden><code id="diff-lines"></code></pre>
+      <button id="diff-review" class="primary-button" type="button" hidden><span data-icon="spark"></span>让 Codex 审查改动</button>
     </dialog>
     <div id="model-menu" class="model-menu" role="dialog" aria-label="模型与思考设置" popover="auto" hidden>
       <div class="model-menu-header"><button id="model-menu-back" class="icon-button" type="button" aria-label="返回模型设置" data-icon="chevron" hidden></button><strong id="model-menu-title">模型设置</strong><button id="close-model-menu" class="icon-button" type="button" aria-label="关闭模型设置" data-icon="close"></button></div>
