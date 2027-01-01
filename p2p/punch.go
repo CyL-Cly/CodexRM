@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -21,6 +22,7 @@ const (
 	punchConfirm        byte = 3
 	punchTick                = 5 * time.Millisecond
 	candidateRetry           = 40 * time.Millisecond
+	maxReplySources          = 128
 	lanHeadStart             = 600 * time.Millisecond
 	maxPunchSockets          = 256
 	maxProbeTargets          = 2048
@@ -133,7 +135,10 @@ func expandedTargets(exact []netip.AddrPort, step, budget int, hints map[netip.A
 			}
 		}
 	}
-	for d := 1; d <= 64 && len(seen) < nearLimit; d++ {
+	// Keep small port drifts ahead of random draws without letting many
+	// candidates multiply the delay. Pool and step guesses keep their priority.
+	nearLimit = min(nearLimit, len(seen)+min(64*len(ips), 128))
+	for d := 1; d <= 16 && len(seen) < nearLimit; d++ {
 		for _, a := range exact {
 			if !canExpand(a.Addr()) {
 				continue
@@ -160,11 +165,64 @@ type probe struct {
 	kind   byte
 }
 
+type pingReplies map[netip.AddrPort]time.Time
+
+// Exact-only and known non-spraying pairs keep the shared cooldown.
+// An unknown peer can still be using a different mapping for each socket.
+func (s *Session) perSourceReplies(hints map[netip.AddrPort]protocol.P2PMappingHint) bool {
+	if s.disableFullPunch {
+		return false
+	}
+	for _, h := range hints {
+		if h.Mapping == "" || punchStrategyFor(s.mapping, h.Mapping, true, true).Spray {
+			return true
+		}
+	}
+	return len(hints) == 0
+}
+
+func (replied pingReplies) allow(addr netip.AddrPort, now time.Time) bool {
+	if now.Before(replied[addr]) {
+		return false
+	}
+	if len(replied) >= maxReplySources {
+		maps.DeleteFunc(replied, func(_ netip.AddrPort, until time.Time) bool { return !now.Before(until) })
+		if len(replied) >= maxReplySources {
+			return false
+		}
+	}
+	replied[addr] = now.Add(candidateRetry)
+	return true
+}
+
 type punchPlan struct {
 	socket  int
 	targets []netip.AddrPort
 	after   time.Time
 	index   int
+	spray   bool
+}
+
+// The first slot rotates through all ready plans. The extra slot rotates
+// independently through sprays so it cannot skip or accelerate linear plans.
+func probePlans(plans []punchPlan, next *[2]int, now time.Time, send func(int, byte, netip.AddrPort)) {
+	var first *punchPlan
+	for slot := range next {
+		for range plans {
+			plan := &plans[next[slot]]
+			next[slot] = (next[slot] + 1) % len(plans)
+			if now.Before(plan.after) || (slot == 1 && !plan.spray) {
+				continue
+			}
+			if plan == first && len(plan.targets) == 1 {
+				continue
+			}
+			send(plan.socket, punchPing, plan.targets[plan.index])
+			plan.index = (plan.index + 1) % len(plan.targets)
+			first = plan
+			break
+		}
+	}
 }
 
 func (s *Session) localHint(socket int) string {
@@ -240,7 +298,7 @@ func (s *Session) plans(order []int, targets []netip.AddrPort, hints map[netip.A
 			if override > 0 {
 				wait = override
 			}
-			plans = append(plans, punchPlan{socket: socket, targets: expanded, after: publicAfter.Add(wait)})
+			plans = append(plans, punchPlan{socket: socket, targets: expanded, after: publicAfter.Add(wait), spray: st.Spray})
 		}
 	}
 	return plans
@@ -391,7 +449,9 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 		}
 		publicAfter = publicAfter.Add(headStart)
 	}
-	var nextPrimary, nextLocal, nextSelect, nextRepeat, nextReply time.Time
+	var nextPrimary, nextLocal, nextSelect, nextRepeat time.Time
+	replied := make(pingReplies)
+	perSourceReplies := s.perSourceReplies(hints)
 	var lastSelected probe
 	extraIndex := pathSockets
 	probeBudget, socketLimit := maxProbeTargets, maxPunchSockets
@@ -403,7 +463,7 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 		publicRetry = 100 * time.Millisecond
 	}
 	plans := s.plans(order, ipv4, hints, publicAfter, exactFor, probeBudget)
-	nextPlan := 0
+	nextPlan := [2]int{0, len(plans) / 2}
 	var growPaths []int
 	var growTargets []netip.AddrPort
 	allLinear := true
@@ -453,11 +513,16 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 					send(e.socket, punchConfirm, e.addr)
 					return e.socket, e.addr, nil
 				}
-				if s.dualNATPunch && e.kind == punchPing && !now.Before(nextReply) {
+				if s.dualNATPunch && e.kind == punchPing {
 					// An authenticated ping may arrive from a different mapping
 					// than the address the Agent observed during STUN.
-					send(e.socket, punchPing, e.addr)
-					nextReply = now.Add(candidateRetry)
+					source := e.addr
+					if !perSourceReplies {
+						source = netip.AddrPort{}
+					}
+					if replied.allow(source, now) {
+						send(e.socket, punchPing, e.addr)
+					}
 				}
 				continue
 			}
@@ -512,16 +577,7 @@ func (s *Session) punchPaths(ctx context.Context, targets, local []netip.AddrPor
 				}
 				nextPrimary = now.Add(publicRetry)
 			}
-			// One additional port guess per tick, round robin across ready pairs.
-			for range plans {
-				plan := &plans[nextPlan]
-				nextPlan = (nextPlan + 1) % len(plans)
-				if !now.Before(plan.after) {
-					send(plan.socket, punchPing, plan.targets[plan.index])
-					plan.index = (plan.index + 1) % len(plan.targets)
-					break
-				}
-			}
+			probePlans(plans, &nextPlan, now, send)
 			if len(growTargets) == 0 || now.Before(growAfter) {
 				continue
 			}

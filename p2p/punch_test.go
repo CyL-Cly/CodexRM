@@ -41,6 +41,36 @@ func TestExpandedTargetsKeepsMultiplePublicIPs(t *testing.T) {
 	}
 }
 
+func TestExpandedTargetsReachesWidePortsEarly(t *testing.T) {
+	ips := [...]netip.Addr{netip.MustParseAddr("203.0.113.1"), netip.MustParseAddr("203.0.113.2")}
+	var exact []netip.AddrPort
+	for i := range 8 {
+		exact = append(exact, netip.AddrPortFrom(ips[i%2], uint16(20000+i*1000)))
+	}
+	extra := expandedTargets(exact, 0, maxProbeTargets, nil)
+	// Random draws try the same port on both IPs. Their neighborhoods are
+	// disjoint, so even a draw near one candidate is wide on the other IP.
+	wide := slices.ContainsFunc(extra[:256], func(a netip.AddrPort) bool {
+		return !slices.ContainsFunc(exact, func(b netip.AddrPort) bool {
+			d := int(a.Port()) - int(b.Port())
+			return a.Addr() == b.Addr() && d >= -64 && d <= 64
+		})
+	})
+	if !wide {
+		t.Fatal("first 256 guesses stayed within the old neighborhoods")
+	}
+	anchor := exact[0]
+	hints := map[netip.AddrPort]protocol.P2PMappingHint{
+		anchor: {Mapping: protocol.P2PMappingVaries, PoolLow: anchor.Port(), PoolHigh: anchor.Port() + protocol.P2PMaxPortPoolSpan},
+	}
+	ranked := expandedTargets(exact, 0, maxProbeTargets, hints)
+	for i, a := range ranked[:protocol.P2PMaxPortPoolSpan] {
+		if a.Addr() != anchor.Addr() || a.Port() != anchor.Port()+uint16(i+1) {
+			t.Fatalf("pool guess %d = %v", i, a)
+		}
+	}
+}
+
 func TestDualNATProbeBudget(t *testing.T) {
 	exact := []netip.AddrPort{netip.MustParseAddrPort("203.0.113.8:20000"), netip.MustParseAddrPort("192.168.1.8:20000")}
 	extra := expandedTargets(exact, 0, dualNATProbeTargets, nil)
@@ -65,6 +95,34 @@ func TestLinearStepPrecedesNeighborhood(t *testing.T) {
 	if got := extra[0]; got != netip.MustParseAddrPort("203.0.113.8:20004") {
 		t.Fatalf("did not prioritize predicted port: %v", got)
 	}
+}
+
+func TestProbePlansExtraSlotOnlyForReadySprays(t *testing.T) {
+	conn, _ := loopbackUDP(t)
+	s := &Session{agent: true, mapping: protocol.P2PMappingStable, sockets: []*net.UDPConn{conn}}
+	linear := netip.MustParseAddrPort("203.0.113.1:30000")
+	varies := netip.MustParseAddrPort("203.0.113.2:40000")
+	hints := map[netip.AddrPort]protocol.P2PMappingHint{
+		linear: {Mapping: protocol.P2PMappingLinear, Step: 5},
+		varies: {Mapping: protocol.P2PMappingVaries},
+	}
+	start := time.Unix(0, 0)
+	plans := s.plans([]int{0}, []netip.AddrPort{linear, varies}, hints, start, 0, maxProbeTargets)
+	var next [2]int
+	check := func(now time.Time, want ...uint16) {
+		t.Helper()
+		var got []uint16
+		probePlans(plans, &next, now, func(_ int, _ byte, a netip.AddrPort) { got = append(got, a.Port()) })
+		if !slices.Equal(got, want) {
+			t.Fatalf("probes = %v, want %v", got, want)
+		}
+	}
+	check(start)
+	check(start.Add(120*time.Millisecond), 40001, 39999)
+	check(start.Add(200*time.Millisecond), 30005, 40002)
+	plans = plans[:1]
+	next = [2]int{}
+	check(start.Add(time.Second), 29995)
 }
 
 func TestPunchContinuesPastAnUnconfirmedPair(t *testing.T) {
@@ -136,6 +194,80 @@ func TestMobileUsesOneSocketForFastPath(t *testing.T) {
 	i, addr, err := s.punchPaths(ctx, targets, nil, nil, exactWindow(protocol.P2PMappingStable, protocol.P2PMappingStable), false)
 	if err != nil || i != 0 || addr != src || len(s.sockets) != 1 {
 		t.Fatalf("fast path socket=%d addr=%v err=%v sockets=%d", i, addr, err, len(s.sockets))
+	}
+}
+
+func TestPerSourceRepliesByMapping(t *testing.T) {
+	const stable, varies, linear = protocol.P2PMappingStable, protocol.P2PMappingVaries, protocol.P2PMappingLinear
+	addr := netip.MustParseAddrPort("203.0.113.1:40000")
+	for _, tc := range []struct {
+		local, remote  string
+		disabled, want bool
+	}{
+		{stable, varies, false, true},
+		{varies, stable, false, true},
+		{stable, stable, false, false},
+		{stable, linear, false, false},
+		{stable, varies, true, false},
+	} {
+		s := &Session{mapping: tc.local, disableFullPunch: tc.disabled}
+		hints := map[netip.AddrPort]protocol.P2PMappingHint{addr: {Mapping: tc.remote}}
+		if s.perSourceReplies(hints) != tc.want {
+			t.Fatalf("unexpected reply cooldown for %+v", tc)
+		}
+	}
+}
+
+func TestPingReplyCooldownAndLimit(t *testing.T) {
+	now := time.Unix(0, 0)
+	replied := make(pingReplies)
+	ip := netip.MustParseAddr("203.0.113.1")
+	for i := range maxReplySources {
+		if !replied.allow(netip.AddrPortFrom(ip, uint16(20000+i)), now) {
+			t.Fatalf("blocked new source %d", i)
+		}
+	}
+	first, extra := netip.AddrPortFrom(ip, 20000), netip.AddrPortFrom(ip, 30000)
+	if replied.allow(extra, now) || replied.allow(first, now.Add(candidateRetry-time.Nanosecond)) {
+		t.Fatal("ignored cooldown or source limit")
+	}
+	if !replied.allow(first, now.Add(candidateRetry)) || !replied.allow(extra, now.Add(candidateRetry)) || len(replied) != 2 {
+		t.Fatal("expired cooldowns were not reclaimed")
+	}
+}
+
+func TestPunchClientRepliesPerSource(t *testing.T) {
+	client, dst := loopbackUDP(t)
+	a, _ := loopbackUDP(t)
+	b, src := loopbackUDP(t)
+	s := &Session{id: "reply per source", sockets: []*net.UDPConn{client}, dualNATPunch: true, mapping: protocol.P2PMappingStable}
+	// Queue the whole burst before starting the loop. Selection ends it
+	// without waiting for a timeout or generating scheduled candidate pings.
+	for _, peer := range []*net.UDPConn{a, a, b} {
+		if _, err := peer.WriteToUDPAddrPort(s.packet(2, punchPing), dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.WriteToUDPAddrPort(s.packet(2, punchSelected), dst); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, got, err := s.punchPaths(ctx, nil, nil, nil, 0, false); err != nil || got != src {
+		t.Fatalf("selected %v, err %v, want %v", got, err, src)
+	}
+	if got := s.AttemptReport().Punch.Sent; got != 3 {
+		t.Fatalf("sent %d packets, want two ping replies and one confirmation", got)
+	}
+	for _, peer := range []*net.UDPConn{a, b} {
+		if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		var buf [64]byte
+		n, from, err := peer.ReadFromUDPAddrPort(buf[:])
+		if err != nil || from != dst || !bytes.Equal(buf[:n], s.packet(1, punchPing)) {
+			t.Fatalf("missing ping reply to %v: from=%v err=%v", peer.LocalAddr(), from, err)
+		}
 	}
 }
 
