@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -99,20 +100,36 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Printf("CodexRM Server %s (code %d) listening on %s", release.ServerVersionName, release.ServerVersionCode, *addr)
+	listener, err := net.Listen("tcp", *addr)
+	if err != nil {
+		srv.Close()
+		log.Fatal(err)
+	}
+	log.Printf("CodexRM Server %s (code %d) listening on %s", release.ServerVersionName, release.ServerVersionCode, listener.Addr())
 	log.Printf("web UI: %s", absWeb)
 	httpServer := newHTTPServer(*addr, srv.Handler())
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	go func() {
-		<-ctx.Done()
-		srv.Close()
-		shutdownCtx, done := context.WithTimeout(context.Background(), 5*time.Second)
-		defer done()
-		_ = httpServer.Shutdown(shutdownCtx)
-	}()
-	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := serve(ctx, srv, httpServer, listener); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
+	}
+}
+
+func serve(ctx context.Context, srv *server.Server, httpServer *http.Server, listener net.Listener) error {
+	defer srv.Close()
+	// Shutdown starts this callback asynchronously when it closes the listener.
+	httpServer.RegisterOnShutdown(srv.CloseSockets)
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- httpServer.Serve(listener) }()
+	select {
+	case err := <-serveErr:
+		return err
+	case <-ctx.Done():
+		// Serve returns as soon as the listener closes. Keep main alive until
+		// the active HTTP handlers finish or the drain timeout elapses.
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return httpServer.Shutdown(shutdownCtx)
 	}
 }
 

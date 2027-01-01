@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -710,29 +711,113 @@ func TestDirectDiagDisconnectBusyAndStats(t *testing.T) {
 		st := newP2PStats()
 		st.recordBegin()
 		st.recordBusy()
-		summary, emit := st.recordEnd("stopped", "agent_stop")
+		summary, emit := st.recordEnd("stopped", "agent_stop", "", "")
 		if !emit {
 			t.Fatal("expected summary on first failure")
 		}
 		diagRequireFields(t, summary, "begun=1", "ended=1", "active=0", "stopped=1", "expired=0", "busy=1", "top=agent_stop:1")
 		for i := 2; i < 50; i++ {
-			if _, emit := st.recordEnd("expired", "expired"); emit {
+			if _, emit := st.recordEnd("expired", "expired", "", ""); emit {
 				t.Fatalf("unexpected summary at %d", i)
 			}
 		}
-		summary, emit = st.recordEnd("expired", "expired")
+		summary, emit = st.recordEnd("expired", "expired", "", "")
 		if !emit || !strings.Contains(summary, "ended=50 ") || !strings.Contains(summary, "expired=49 ") {
 			t.Fatalf("expected 50th summary, got emit=%v %q", emit, summary)
 		}
 
 		st2 := newP2PStats()
 		for i := 1; i < 50; i++ {
-			if _, emit := st2.recordEnd("active", "client_stop"); emit {
+			if _, emit := st2.recordEnd("active", "client_stop", "", ""); emit {
 				t.Fatalf("unexpected summary for active end at %d", i)
 			}
 		}
-		if summary, emit := st2.recordEnd("active", "client_stop"); !emit || !strings.Contains(summary, "active=50") {
+		if summary, emit := st2.recordEnd("active", "client_stop", "", ""); !emit || !strings.Contains(summary, "active=50") {
 			t.Fatalf("expected summary on 50th active end, got %v %q", emit, summary)
 		}
 	})
+}
+
+func TestDirectDiagNATPairSummary(t *testing.T) {
+	st := newP2PStats()
+	var summary string
+	for _, row := range []struct {
+		agent, client string
+		active, total int
+	}{
+		{"stable", "stable", 16, 17},
+		{"varies", "stable", 3, 12},
+		{"stable", "varies", 2, 10},
+		{"stable", "203.0.113.5:9000", 0, 5},
+		{"stable", "private_peer_123", 0, 5},
+		{"linear", "unknown", 1, 1},
+	} {
+		for i := range row.total {
+			st.recordBegin()
+			outcome, reason := "expired", "expired"
+			if i < row.active {
+				outcome, reason = "active", "client_stop"
+			}
+			summary, _ = st.recordEnd(outcome, reason, row.agent, row.client)
+		}
+	}
+	diagRequireFields(t, summary, "begun=50", "ended=50", "active=22", "expired=28", "top=expired:28,client_stop:22",
+		"nat_pairs=stable_stable:16/17,varies_stable:3/12,stable_none:0/10,stable_varies:2/10")
+	assertNoLeak(t, summary, "203.0.113.5", "private_peer_123", "linear_unknown")
+
+	summary, _ = newP2PStats().recordEnd("stopped", "private_peer_123", "private_peer_456", "192.0.2.1")
+	diagRequireFields(t, summary, "top=other:1", "nat_pairs=none_none:0/1")
+	assertNoLeak(t, summary, "private_peer", "192.0.2.1")
+}
+
+func TestCloseSocketsKeepsStoreOpen(t *testing.T) {
+	s, h, a := newR3Server(t)
+	conn := dialR3AgentWS(t, h, a.Token)
+	r7WaitAgentRegistered(t, s, a.AgentID)
+	s.CloseSockets()
+	s.CloseSockets()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := conn.ReadMessage(); err == nil || os.IsTimeout(err) {
+		t.Fatalf("expected the server to close the WebSocket, got %v", err)
+	}
+	if _, err := s.store.EnrollAgent(protocol.EnrollRequest{InstallationID: "during-drain"}); err != nil {
+		t.Fatalf("store unavailable during HTTP drain: %v", err)
+	}
+	s.Close()
+	s.Close()
+}
+
+func TestDirectPassiveOfferDeadline(t *testing.T) {
+	for _, name := range []string{"empty", "filtered", "earlier", "public", "local"} {
+		t.Run(name, func(t *testing.T) {
+			s, agent, client := diagPairFixture(t)
+			pair := diagBeginPair(t, s, agent, client)
+			offer := diagValidOffer(client, pair.id, "")
+			switch name {
+			case "filtered":
+				offer.Candidates = []string{"198.51.100.8:40000"}
+			case "local":
+				pair.lan = true
+				offer.Local = []string{"192.168.1.2:40000"}
+				offer.Candidates = nil
+			case "earlier":
+				pair.deadline = time.Now().Add(3 * time.Second)
+				offer.Candidates = nil
+			case "empty":
+				offer.Candidates = nil
+			}
+			original := pair.deadline
+			before := time.Now()
+			diagSend(s, client, "", offer)
+			after := time.Now()
+			diagFindSignal(t, diagDrain(agent), protocol.P2PKindOffer)
+			if name == "empty" || name == "filtered" {
+				if pair.deadline.Before(before.Add(12*time.Second)) || pair.deadline.After(after.Add(12*time.Second)) {
+					t.Fatalf("passive window = %v, want 12s", pair.deadline.Sub(before))
+				}
+			} else if !pair.deadline.Equal(original) {
+				t.Fatalf("deadline changed by %v", pair.deadline.Sub(original))
+			}
+		})
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -82,10 +83,13 @@ type p2pStats struct {
 	expired     int
 	failSummary bool
 	reasons     map[string]int
+	natPairs    map[string]natPairCounts
 }
 
+type natPairCounts struct{ active, total int }
+
 func newP2PStats() *p2pStats {
-	return &p2pStats{reasons: make(map[string]int)}
+	return &p2pStats{reasons: make(map[string]int), natPairs: make(map[string]natPairCounts)}
 }
 
 var directStats = newP2PStats()
@@ -102,22 +106,59 @@ func (st *p2pStats) recordBusy() {
 	st.mu.Unlock()
 }
 
-func (st *p2pStats) recordEnd(outcome, reason string) (string, bool) {
+// Keep the label space bounded even for identifier-like strings that pass
+// reason sanitization. "unknown" is an offer without a recognized mapping.
+func p2pMappingLabel(mapping string) string {
+	switch label := sanitizeP2PReason(mapping, "none"); label {
+	case protocol.P2PMappingStable, protocol.P2PMappingLinear, protocol.P2PMappingVaries, "unknown":
+		return label
+	default:
+		return "none"
+	}
+}
+
+// Peer stop reasons also appear in top=. Only aggregate known diagnostic
+// codes, since arbitrary alphanumeric identifiers pass sanitizeP2PReason.
+func p2pStatsReason(reason string) string {
+	switch reason {
+	case "agent_stop", "client_stop", "server_stop", "agent_disconnect", "client_disconnect", "expired",
+		"invalid_offer", "agent_candidate_unverified", "client_candidate_unverified", "no_peer_candidate",
+		"prepare", "prepare_failed", "offer_send_failed", "offer_send_timeout", "offer_timeout", "peer_offer_timeout",
+		"negotiate_failed", "negotiate_canceled", "superseded_by_start", "pin_verify_failed", "signal_send_failed",
+		protocol.P2PReasonDualUnpredictableNAT, "passive_timeout", "punch_canceled", "punch_no_udp", "punch_no_valid_udp",
+		"punch_unconfirmed", "peer_ready", "handshake", "quic_handshake", "control_stream",
+		"activation_timeout", "activation_failed", "transport_closed", "quic_send_failed", "lease_timeout",
+		"lease_renew_failed", "force_relay", "manual_switch", "auto_loss":
+		return reason
+	default:
+		return "other"
+	}
+}
+
+func (st *p2pStats) recordEnd(outcome, reason, agentMapping, clientMapping string) (string, bool) {
+	label := p2pMappingLabel(agentMapping) + "_" + p2pMappingLabel(clientMapping)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.reasons == nil {
 		st.reasons = make(map[string]int)
 	}
+	if st.natPairs == nil {
+		st.natPairs = make(map[string]natPairCounts)
+	}
+	counts := st.natPairs[label]
+	counts.total++
 	st.ended++
 	switch outcome {
 	case "active":
 		st.active++
+		counts.active++
 	case "expired":
 		st.expired++
 	default:
 		st.stopped++
 	}
-	st.reasons[reason]++
+	st.natPairs[label] = counts
+	st.reasons[p2pStatsReason(reason)]++
 	emit := st.ended%50 == 0
 	if outcome != "active" && !st.failSummary {
 		st.failSummary = true
@@ -129,27 +170,30 @@ func (st *p2pStats) recordEnd(outcome, reason string) (string, bool) {
 	return st.summaryLocked(), true
 }
 
-func (st *p2pStats) summaryLocked() string {
-	type kv struct {
-		k string
-		v int
-	}
-	pairs := make([]kv, 0, len(st.reasons))
-	for k, v := range st.reasons {
-		pairs = append(pairs, kv{k, v})
-	}
-	sort.Slice(pairs, func(i, j int) bool {
-		if pairs[i].v != pairs[j].v {
-			return pairs[i].v > pairs[j].v
+func topP2PLabels[T any](counts map[string]T, limit int, total func(T) int) []string {
+	labels := slices.Collect(maps.Keys(counts))
+	sort.Slice(labels, func(i, j int) bool {
+		a, b := total(counts[labels[i]]), total(counts[labels[j]])
+		if a != b {
+			return a > b
 		}
-		return pairs[i].k < pairs[j].k
+		return labels[i] < labels[j]
 	})
-	top := make([]string, 0, 3)
-	for i := 0; i < len(pairs) && i < 3; i++ {
-		top = append(top, fmt.Sprintf("%s:%d", pairs[i].k, pairs[i].v))
+	return labels[:min(limit, len(labels))]
+}
+
+func (st *p2pStats) summaryLocked() string {
+	top := topP2PLabels(st.reasons, 3, func(n int) int { return n })
+	for i, reason := range top {
+		top[i] = fmt.Sprintf("%s:%d", reason, st.reasons[reason])
 	}
-	return fmt.Sprintf("p2p stats begun=%d ended=%d active=%d stopped=%d expired=%d busy=%d top=%s",
-		st.begun, st.ended, st.active, st.stopped, st.expired, st.busy, strings.Join(top, ","))
+	pairs := topP2PLabels(st.natPairs, 4, func(c natPairCounts) int { return c.total })
+	for i, label := range pairs {
+		c := st.natPairs[label]
+		pairs[i] = fmt.Sprintf("%s:%d/%d", label, c.active, c.total)
+	}
+	return fmt.Sprintf("p2p stats begun=%d ended=%d active=%d stopped=%d expired=%d busy=%d top=%s nat_pairs=%s",
+		st.begun, st.ended, st.active, st.stopped, st.expired, st.busy, strings.Join(top, ","), strings.Join(pairs, ","))
 }
 
 func publicVerifierIP(ip netip.Addr) bool {
@@ -358,8 +402,8 @@ func (s *Server) endDirect(client *peer, by, reason, wireReason string) {
 	}
 	log.Printf("p2p end id=%s outcome=%s phase=%s by=%s reason=%s dur_ms=%d lan=%t ipv6=%t dualNAT=%t agent_cands=%d client_cands=%d agent_map=%s client_map=%s",
 		pair.id, outcome, pair.phase(), logBy, logReason, durMs, pair.lan, pair.ipv6, pair.dualNATPunch,
-		pair.agentCands, pair.clientCands, sanitizeP2PReason(pair.agentMapping, "none"), sanitizeP2PReason(pair.clientMapping, "none"))
-	if summary, ok := directStats.recordEnd(outcome, logReason); ok {
+		pair.agentCands, pair.clientCands, p2pMappingLabel(pair.agentMapping), p2pMappingLabel(pair.clientMapping))
+	if summary, ok := directStats.recordEnd(outcome, logReason, pair.agentMapping, pair.clientMapping); ok {
 		log.Print(summary)
 	}
 
@@ -392,6 +436,11 @@ func (s *Server) directAvailable(agent, client *peer) bool {
 }
 
 func (s *Server) handleDirect(p *peer, env protocol.Envelope) {
+	select {
+	case <-s.maintenanceDone:
+		return
+	default:
+	}
 	sig := env.P2P
 	if sig == nil || sig.Version != protocol.P2PVersion {
 		return
@@ -630,13 +679,20 @@ func (s *Server) handleDirect(p *peer, env protocol.Envelope) {
 		}
 		// With a pin-only client offer, the Agent learns the address from a
 		// session-authenticated UDP probe. The client still needs an Agent candidate.
-		if len(forward.Candidates) == 0 && len(forward.Local) == 0 && (p == agent || !pair.clientInitiated) {
-			reason := "client_candidate_unverified"
-			if p == agent {
-				reason = "agent_candidate_unverified"
+		if len(forward.Candidates) == 0 && len(forward.Local) == 0 {
+			if p == agent || !pair.clientInitiated {
+				reason := "client_candidate_unverified"
+				if p == agent {
+					reason = "agent_candidate_unverified"
+				}
+				s.stopDirectWithReason(client, reason)
+				return
 			}
-			s.stopDirectWithReason(client, reason)
-			return
+			// Allow the passive Agent to receive the probe without reserving
+			// a slot for the full attempt if the client never reaches it.
+			if limit := now.Add(12 * time.Second); pair.deadline.After(limit) {
+				pair.deadline = limit
+			}
 		}
 		if p == agent {
 			pair.agentOffer = true

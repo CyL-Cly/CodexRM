@@ -109,6 +109,8 @@ type Server struct {
 	byAgent         map[string]map[string]*peer
 	seq             atomic.Uint64
 	maintenanceDone chan struct{}
+	workers         sync.WaitGroup
+	socketsOnce     sync.Once
 	closeOnce       sync.Once
 	stun            []string
 	natSTUN         []string
@@ -157,8 +159,9 @@ func New(cfg Config) (*Server, error) {
 		_ = st.Close()
 		return nil, err
 	}
-	go s.maintainClients()
-	go s.maintainDirectPairs()
+	s.workers.Add(2)
+	go func() { defer s.workers.Done(); s.maintainClients() }()
+	go func() { defer s.workers.Done(); s.maintainDirectPairs() }()
 	return s, nil
 }
 func sameOrigin(r *http.Request) bool {
@@ -749,6 +752,12 @@ func (s *Server) clientWS(w http.ResponseWriter, r *http.Request) {
 	s.upgrade(w, r, protocol.RoleClient, c.AgentID, c.ClientID, c.ExpiresAt, token, c.DeviceType, c.Secure)
 }
 func (s *Server) upgrade(w http.ResponseWriter, r *http.Request, role protocol.Role, agentID, clientID string, expires time.Time, token, deviceType string, secure bool) {
+	select {
+	case <-s.maintenanceDone:
+		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	default:
+	}
 	// RFC 7692 permessage-deflate is negotiated only when the peer offers it
 	// (gorilla advertises server/client_no_context_takeover). Peers that do not
 	// offer it continue receiving and sending uncompressed frames unchanged.
@@ -819,6 +828,10 @@ func (s *Server) upgrade(w http.ResponseWriter, r *http.Request, role protocol.R
 			}
 		}
 	}
+	// Register under s.mu, before CloseSockets can finish closing peers.
+	// readPump's disconnect cleanup still uses the store after hijacking.
+	s.workers.Add(1)
+	defer s.workers.Done()
 	s.mu.Unlock()
 	if role == protocol.RoleAgent {
 		s.broadcastStatus(agentID)
@@ -1160,9 +1173,10 @@ func (s *Server) maintainDirectPairs() {
 	}
 }
 
-// Close releases hijacked WebSockets, which http.Server.Shutdown does not own.
-func (s *Server) Close() {
-	s.closeOnce.Do(func() {
+// CloseSockets stops maintenance and releases hijacked WebSockets in parallel
+// with HTTP shutdown. In-flight HTTP requests can still use the store.
+func (s *Server) CloseSockets() {
+	s.socketsOnce.Do(func() {
 		close(s.maintenanceDone)
 		if s.verifier != nil {
 			s.verifier.Close()
@@ -1175,6 +1189,14 @@ func (s *Server) Close() {
 		for _, p := range s.clients {
 			p.close()
 		}
+	})
+}
+
+// Close releases all relay resources. Call after HTTP requests have drained.
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		s.CloseSockets()
+		s.workers.Wait()
 		if err := s.store.Close(); err != nil {
 			log.Printf("close relay state: %v", err)
 		}
