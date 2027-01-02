@@ -181,6 +181,137 @@ test('native history attaches actual turns, cursors, tools, diffs, conflict flag
   assert.deepEqual(calls.at(-1).body, { threadId: 't', mentioned: true, path: '/work/A B.md' })
 })
 
+test('thread timestamps accept wire units, numeric text, RFC3339 and cross-realm Dates', async () => {
+  const ms = Date.parse('2027-01-02T12:34:56.123Z')
+  const values = [
+    [ms / 1000, ms], [ms, ms], [ms * 1000, ms], [ms * 1e6, ms],
+    [String(ms / 1000), ms], [String(ms), ms], [String(ms * 1000), ms], [ms + '000000', ms],
+    ['  +1.7e9  ', 1700000000000], ['-1.7e12', -1700000000000], ['-.25', -250], ['-123.5', -123500],
+    [0, 0], ['0', 0], ['0.0', 0], [-ms, -ms], [-ms * 1000, -ms], [-ms * 1e6, -ms],
+    ['2027-01-02T12:34:56.123Z', ms], ['2027-01-02T07:34:56.123-05:00', ms],
+    [new Date(ms), ms], [new Date(8640000000000000), 8640000000000000],
+    [new Date(-8640000000000000), -8640000000000000],
+  ]
+  // Bypass JSON serialization for values that JSON would stringify or turn into null.
+  const { rpc } = await client(({ body }) => {
+    if (body?.method === 'thread/list') return Object.assign(Response.json({}), {
+      json: async () => ok({ data: values.map(([v], i) => ({
+        id: String(i), createdAt: v, updated_at: v, recencyAt: v, sourceCreatedAt: v, source_updated_at: v, lastRunAt: v,
+      })) }),
+    })
+  })
+  const { data } = await rpc('thread/list')
+  assert.equal(data.length, values.length)
+  data.forEach((t, i) => {
+    const [input, expected] = values[i]
+    for (const field of ['createdAt', 'updatedAt', 'updated_at', 'recencyAt', 'sourceCreatedAt', 'sourceUpdatedAt', 'source_updated_at']) {
+      assert.equal(t[field], expected / 1000, field + ' for ' + input)
+      assert.equal(new Date(t[field] * 1000).toISOString(), new Date(expected).toISOString())
+    }
+    assert.equal(t.lastRunAt, expected)
+  })
+})
+
+test('invalid dates fall back by field and never hide a valid zero or a usable snake_case value', async () => {
+  const invalid = [NaN, Infinity, -Infinity, '', ' ', 'not-a-date', '2027-99-99', {}, [], true, 1e20, -1e20,
+    9e15, -9e15, 8640000000000001, '1e309', '0x10', '9e15', new Date(NaN), undefined, null]
+  const { rpc } = await client(({ body }) => {
+    if (body?.method === 'thread/list') return Object.assign(Response.json({}), {
+      json: async () => ok({ data: invalid.flatMap((v, i) => [
+        { id: 'bad-' + i, createdAt: v, updatedAt: v, recencyAt: v, lastRunAt: v },
+        { id: 'alias-' + i, createdAt: v, created_at: '10', updatedAt: 0, updated_at: 8,
+          recencyAt: v, recency_at: 0, sourceCreatedAt: v, source_created_at: 20, sourceUpdatedAt: v, source_updated_at: 30 },
+      ]) }),
+    })
+  })
+  const { data } = await rpc('thread/list')
+  for (let i = 0; i < data.length; i += 2) {
+    const t = data[i], alias = data[i + 1]
+    assert.deepEqual([t.createdAt, t.updatedAt, t.recencyAt, t.lastRunAt], [0, 0, null, null], t.id)
+    assert.deepEqual([alias.createdAt, alias.updatedAt, alias.updated_at, alias.recencyAt, alias.sourceCreatedAt, alias.sourceUpdatedAt],
+      [10, 0, 0, 0, 20, 30], alias.id)
+  }
+})
+
+test('RPC thread timestamps retain cursors, metadata, search hits, and the original fork identity', async () => {
+  const ms = 1798761600123
+  const turn = { id: 'turn', started_at: ms * 1000, completedAt: 'bad', items: [{ type: 'other', createdAt: 'opaque' }] }
+  const thread = { id: 't', created_at: ms, updatedAt: ms * 1000, recencyAt: '0', turns: [turn] }
+  const metadata = { nextCursor: 'next', backwardsCursor: 'prev', total: 1 }
+  const { services, messages, rpc } = await client(({ body }) => {
+    const method = body?.method
+    if (method === 'thread/list') return { ...ok({ data: [thread], ...metadata }), cached: true, cachedAt: ms, readOnly: true }
+    if (method === 'thread/loaded/list') return ok({ data: ['t'], ...metadata })
+    if (method === 'codexrm/thread/search') return ok({ hits: [{ ...thread, snippet: 'match' }, { thread, turnId: 'turn' }], ...metadata })
+    if (method === 'thread/turns/list') return ok({ turns: [turn], ...metadata })
+    if (method?.startsWith('thread/')) return ok({ thread, ...metadata })
+  })
+  function check(t) {
+    assert.equal(t.id, 't')
+    assert.deepEqual([t.createdAt, t.updatedAt, t.recencyAt], [ms / 1000, ms / 1000, 0])
+    assert.equal(t.turns[0].startedAt, ms / 1000)
+    assert.equal(t.turns[0].completedAt, null)
+    assert.equal(t.turns[0].items[0].createdAt, 'opaque')
+  }
+  const list = await rpc('thread/list')
+  check(list.data[0])
+  assert.deepEqual([list.nextCursor, list.backwardsCursor, list.total, list.cached, list.cachedAt, list.readOnly],
+    ['next', 'prev', 1, true, ms, true])
+  await services.appServer.request({ request: { id: 45, method: 'thread/list' } })
+  await new Promise(resolve => setImmediate(resolve))
+  check(messages.find(m => m.message?.id === 45).message.result.data[0])
+  assert.deepEqual(plain(await rpc('thread/loaded/list')), { data: ['t'], ...metadata })
+  for (const method of ['thread/read', 'thread/resume', 'thread/start', 'thread/fork', 'thread/rollback', 'thread/archive', 'thread/unarchive']) {
+    const result = await rpc(method, method === 'thread/fork' ? { threadId: 'parent' } : {})
+    check(result.thread)
+    assert.equal(result.nextCursor, 'next')
+  }
+  const page = await rpc('thread/turns/list', { threadId: 't' })
+  assert.equal(page.data[0].startedAt, ms / 1000)
+  assert.equal(page.turns[0].startedAt, ms / 1000)
+  for (const method of ['thread/search', 'thread/search/stream']) {
+    const found = await rpc(method, { searchTerm: 'match' })
+    for (const hit of [...found.data, ...found.hits]) check(hit.thread)
+    assert.equal(found.data[0].createdAt, ms / 1000)
+    assert.equal(found.data[0].snippet, 'match')
+    assert.equal(found.data[1].turnId, 'turn')
+    assert.equal(found.nextCursor, 'next')
+  }
+})
+
+test('WS threads, partial results, turns and completed goals cannot poison sidebar recency', async () => {
+  const ms = 1798761600123
+  const turn = { id: 'u', startedAt: 1e20, completed_at: String(ms) }
+  const thread = { id: 't', source_created_at: ms, source_updated_at: ms, recencyAt: 'bad', turns: [turn] }
+  const { services, messages, event, rpc } = await client(({ url }) => url.endsWith('/send') ? { ok: true, raw: { turn } } : undefined)
+  const seen = []
+  const catalog = services.localThreadCatalog
+  catalog.subscribeThreadObservations(e => seen.push(e.threads[0]))
+  for (const method of ['thread/started', 'thread/updated', 'thread/status/changed']) {
+    event({ method, params: { thread, threadId: 't', status: 'idle' } })
+    const p = messages.at(-1).params
+    assert.equal(p.status, 'idle')
+    assert.equal(p.thread.updatedAt, ms / 1000)
+    assert.equal(p.thread.turns[0].completedAt, ms / 1000)
+    assert.equal(p.thread.recencyAt, null)
+  }
+  assert.equal(seen[0].sourceCreatedAt, ms / 1000)
+  const [entry] = await catalog.readEntries([{ hostId: 'local', threadId: 't' }])
+  assert.equal(entry.sourceRecencyAt, ms / 1000)
+  event({ method: 'thread/search/partial', params: { data: [{ thread }], requestId: 'r' } })
+  assert.equal(messages.at(-1).params.data[0].thread.createdAt, ms / 1000)
+  for (const method of ['turn/started', 'turn/completed']) {
+    event({ method, params: { threadId: 't', turn } })
+    const t = messages.at(-1).params.turn
+    assert.equal(t.startedAt, null)
+    assert.equal(t.completedAt, ms / 1000)
+  }
+  event({ method: 'thread/goal/updated', params: { threadId: 't', goal: { status: 'complete', updatedAt: 'bad' } } })
+  assert.equal(Math.max(ms, 1000 * messages.at(-1).params.goal.updatedAt), ms)
+  const sent = await rpc('turn/start', { threadId: 't', input: [{ type: 'text', text: 'hello' }] })
+  assert.equal(sent.turn.completedAt, ms / 1000)
+})
+
 test('catalog returns entries and pages, publishes observations, maps search hits and forwards nextCursor', async () => {
   const thread = { id: 't', name: 'Project', cwd: '/work', updatedAt: 100 }
   const { services, rpc, calls } = await client(({ body }) => {

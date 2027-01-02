@@ -670,11 +670,68 @@
     return { type: "workspaceWrite", writableRoots: roots, networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
   }
 
-  function normalizeThread(thread, params) {
+  var MAX_DATE_MS = 8640000000000000;
+
+  // Return null for a missing/invalid value so callers can fall back without
+  // losing a genuine Unix epoch. Numeric wire values may use s, ms, us or ns.
+  function toEpochMs(value) {
+    if (typeof value === "string") {
+      value = value.trim();
+      if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value)) value = Number(value);
+      else {
+        // Date.parse alone accepts unrelated text and rolls Feb 30 into March.
+        var day = /^((?:\d{4}|[+-]\d{6})-\d\d-(\d\d))(?:[T ]|$)/i.exec(value);
+        if (!day || new Date(day[1]).getUTCDate() !== Number(day[2])) return null;
+        value = new Date(value);
+      }
+    }
+    var ms;
+    if (typeof value === "number") {
+      var magnitude = Math.abs(value);
+      if (!Number.isFinite(value)) return null;
+      if (magnitude < 1e11) ms = value * 1000;
+      else if (magnitude < 1e14 || magnitude === MAX_DATE_MS) ms = value;
+      else if (magnitude <= MAX_DATE_MS) ms = value / 1000;
+      // Accept only 18-19 digit ns values. Shift the decimal before truncating
+      // so that binary division of a 19-digit number cannot lose a whole ms.
+      else if (magnitude >= 1e17 && magnitude < 1e19) ms = Number(value + "e-6");
+      else return null;
+    } else if (value && typeof value === "object") {
+      // Works for Date instances from other realms without coercing objects.
+      try { ms = Date.prototype.getTime.call(value); } catch (_) { return null; }
+    }
+    return Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_MS ? Math.trunc(ms) : null;
+  }
+
+  // Normalize only known fields on a fresh copy, never arbitrary item payloads.
+  function normalizeTimestampFields(row, fields, divisor = 1000) {
+    for (var field of fields) {
+      var snake = field.replace(/[A-Z]/g, "_$&").toLowerCase();
+      if (!Object.hasOwn(row, field) && !Object.hasOwn(row, snake)) continue;
+      var ms = toEpochMs(row[field]) ?? toEpochMs(row[snake]);
+      row[field] = ms == null ? null : ms / divisor;
+      if (Object.hasOwn(row, snake)) row[snake] = row[field];
+    }
+    return row;
+  }
+
+  // App-server threads and turns are in seconds. The renderer multiplies by
+  // 1000 when constructing a summary and falls back to the last turn for recency.
+  function normalizeThreadTimestamps(t) {
+    normalizeTimestampFields(t, [
+      "createdAt", "updatedAt", "recencyAt", "sourceCreatedAt", "sourceUpdatedAt", "sourceRecencyAt",
+    ]);
+    t.createdAt ??= t.sourceCreatedAt ?? t.updatedAt ?? t.sourceUpdatedAt ?? 0;
+    t.updatedAt ??= t.sourceUpdatedAt ?? t.createdAt;
+    t.recencyAt ??= t.sourceRecencyAt ?? null;
+    return normalizeTimestampFields(t, ["lastRunAt"], 1);
+  }
+
+  function normalizeThread(thread, params = {}) {
     if (!thread?.id || (params.threadId && thread.id !== params.threadId)) {
       throw rpcError({ code: -32603, message: "Invalid thread response" });
     }
-    return {
+    return normalizeThreadTimestamps({
       ...thread,
       cwd: thread.cwd || params.cwd || "",
       preview: thread.preview || "",
@@ -682,12 +739,16 @@
       modelProvider: thread.modelProvider || "",
       status: thread.status?.type ? thread.status : { type: "idle" },
       turns: Array.isArray(thread.turns) ? thread.turns.map(normalizeTurn) : [],
-    };
+    });
   }
 
   function normalizeTurn(turn) {
     if (!turn?.id) throw rpcError({ code: -32603, message: "Invalid turn response" });
-    return { metadata: null, ...turn, items: Array.isArray(turn.items) ? turn.items : [] };
+    return normalizeTurnTimestamps({ metadata: null, ...turn, items: Array.isArray(turn.items) ? turn.items : [] });
+  }
+
+  function normalizeTurnTimestamps(turn) {
+    return normalizeTimestampFields(turn, ["startedAt", "completedAt"]);
   }
 
   function normalizePage(result, params) {
@@ -695,12 +756,17 @@
     if (result?.thread) {
       if (params.cursor || result.thread.id !== params.threadId) throw new Error("Mismatched history page");
       data = result.thread.turns;
-      if (params.sortDirection !== "asc" && Array.isArray(data)) data = data.slice().reverse();
     }
     if (!Array.isArray(data)) throw rpcError({ code: -32603, message: "Missing history page data" });
     var next = result.nextCursor || null;
     if (next && next === params.cursor) throw new Error("History cursor did not advance");
-    return { ...result, data: data.map(normalizeTurn), nextCursor: next, backwardsCursor: result.backwardsCursor || null };
+    var turns = data.map(normalizeTurn);
+    var page = { ...result, data: turns, nextCursor: next, backwardsCursor: result.backwardsCursor || null };
+    if (result.thread) {
+      page.thread = normalizeThreadTimestamps({ ...result.thread, turns });
+      if (params.sortDirection !== "asc") page.data = turns.slice().reverse();
+    } else if (result.turns === data) page.turns = turns;
+    return page;
   }
 
   function sanitizeThreadResumeParams(params) {
@@ -759,7 +825,9 @@
       initial = result;
       result = await deviceRpc(deviceId, "thread/read", { threadId: params.threadId, includeTurns: false }, { ...options, allowCached: false });
     }
-    var thread = normalizeThread(result?.thread || result, params);
+    var rawThread = result?.thread || result;
+    var thread = normalizeThread(rawThread, params);
+    if (!result.thread) result = { ...thread };
     var cwd = thread.cwd || result.cwd || "";
     thread.cwd = cwd;
     bindThreadWorkspace(thread.id, cwd);
@@ -772,9 +840,9 @@
       initial = normalizePage(initial, pageParams);
       if (!thread.turns.length) thread.turns = pageParams.sortDirection === "asc" ? initial.data.slice() : initial.data.slice().reverse();
       result.nextCursor = initial.nextCursor;
-      if (method === "thread/resume") result.initialTurnsPage = initial;
+      if (method === "thread/resume" || result.initialTurnsPage) result.initialTurnsPage = initial;
     } else if (method === "thread/resume" && params.initialTurnsPage && thread.turns.length) {
-      result.initialTurnsPage = normalizePage({ thread, nextCursor: result.nextCursor }, pageParams);
+      result.initialTurnsPage = normalizePage({ thread: rawThread, nextCursor: result.nextCursor }, pageParams);
     }
     result.thread = thread;
     collectFileLinks(deviceId, thread.id, thread.turns);
@@ -895,13 +963,63 @@
     throw rpcError({ code: -32098, outcomeUnknown: true, receipt, message: "缺少远程投递结果，请核对回执" });
   }
 
+  function normalizeSearchHit(hit) {
+    var thread = normalizeThread(hit.thread || hit);
+    return { ...(hit.thread ? hit : thread), thread, snippet: hit.snippet || "" };
+  }
+
+  function normalizeProject(project) {
+    var p = normalizeTimestampFields({ ...project }, ["createdAt", "updatedAt"], 1);
+    p.createdAt ??= p.updatedAt ?? 0;
+    p.updatedAt ??= p.createdAt;
+    return p;
+  }
+
+  // Notifications can carry partial records. Do not impose read/resume
+  // validation or synthesize unrelated thread properties on those updates.
+  function normalizeThreadRecord(thread) {
+    if (!thread || typeof thread !== "object") return thread;
+    var t = normalizeThreadTimestamps({ ...thread });
+    if (Array.isArray(t.turns)) t.turns = t.turns.map(turn => normalizeTurnTimestamps({ ...turn }));
+    return t;
+  }
+
+  // RPC replies and notifications use the same app-server record shapes.
+  // Do not infer thread data from an arbitrary "data" array (e.g. loaded IDs).
+  function normalizeRendererPayload(method, payload) {
+    if (!payload || typeof payload !== "object") return payload;
+    if (payload.thread) payload.thread = normalizeThreadRecord(payload.thread);
+    else if (payload.id && ["thread/fork", "thread/rollback", "thread/archive", "thread/unarchive"].includes(method)) {
+      return normalizeThreadRecord(payload);
+    }
+    if (payload.turn && typeof payload.turn === "object") payload.turn = normalizeTurnTimestamps({ ...payload.turn });
+    if (payload.goal && method.startsWith("thread/goal/")) {
+      payload.goal = normalizeTimestampFields({ ...payload.goal }, ["createdAt", "updatedAt"]);
+      payload.goal.updatedAt ??= payload.goal.createdAt ?? 0;
+    }
+    if (Array.isArray(payload.threads)) payload.threads = payload.threads.map(normalizeThreadRecord);
+    if (Array.isArray(payload.data)) {
+      if (method === "thread/list" || method === "codexrm/thread/related") payload.data = payload.data.map(t => normalizeThread(t));
+      if (method === "thread/search/partial") payload.data = payload.data.map(normalizeSearchHit);
+      if (method === "project/list") payload.data = payload.data.map(normalizeProject);
+      if (method === "remoteControl/client/list") {
+        payload.data = payload.data.map(client => normalizeTimestampFields({ ...client }, ["lastSeenAt"]));
+      }
+    }
+    if (method.startsWith("project/")) {
+      if (payload.project) payload.project = normalizeProject(payload.project);
+      if (Array.isArray(payload.projects)) payload.projects = payload.projects.map(normalizeProject);
+    }
+    return payload;
+  }
+
   async function rendererRequest(method, params = {}, options = {}) {
     if (method === "thread/resume") params = sanitizeThreadResumeParams(params);
     if (method === "account/rateLimits/read") return emptyRateLimits();
     if (method === "account/usage/read") return emptyAccountUsage();
     var deviceId = getActiveDeviceId();
     if (["turn/start", "turn/addUserMessage", "turn/steer", "thread/queue/add"].includes(method)) {
-      return sendNative(deviceId, method, params, options.signal);
+      return normalizeRendererPayload(method, await sendNative(deviceId, method, params, options.signal));
     }
     if (method === "thread/queue/list") {
       var queue = await deviceRpc(deviceId, "codexrm/queue/list", { threadId: params.threadId }, options);
@@ -914,9 +1032,8 @@
       var found = await deviceRpc(deviceId, "codexrm/thread/search", {
         query: params.searchTerm || params.query, cursor: params.cursor || "",
       }, options);
-      return { ...found, data: found.hits.map(hit => ({
-        ...hit, thread: normalizeThread(hit.thread || hit, {}), snippet: hit.snippet || "",
-      })), nextCursor: found.nextCursor || null };
+      var hits = found.hits.map(normalizeSearchHit);
+      return { ...found, hits, data: hits, nextCursor: found.nextCursor || null };
     }
     if (method === "thread/search/stream/cancel") return {};
     var result;
@@ -925,7 +1042,7 @@
     } catch (e) {
       if (Object.hasOwn(OPTIONAL_FALLBACKS, method) && isMethodUnavailable(e) &&
           (!e.remoteFailure || REMOTE_OPTIONAL_FALLBACKS.has(method))) {
-        return OPTIONAL_FALLBACKS[method](params);
+        return normalizeRendererPayload(method, OPTIONAL_FALLBACKS[method](params));
       }
       throw e;
     }
@@ -933,7 +1050,7 @@
     if (["thread/read", "thread/resume", "thread/start", "thread/turns/list"].includes(method)) {
       return threadResponse(deviceId, method, params, result, options);
     }
-    return result;
+    return normalizeRendererPayload(method, result);
   }
 
   function normalizeAccountRead(res) {
@@ -1017,7 +1134,7 @@
       if (method === "account/read") return respondWithResult(normalizeAccountRead(null));
       if (Object.hasOwn(OPTIONAL_FALLBACKS, method) && isMethodUnavailable(e) &&
           (!e.remoteFailure || REMOTE_OPTIONAL_FALLBACKS.has(method))) {
-        return respondWithResult(OPTIONAL_FALLBACKS[method](req.params || {}));
+        return respondWithResult(normalizeRendererPayload(method, OPTIONAL_FALLBACKS[method](req.params || {})));
       }
       if ((e.code === -32098 || e.outcomeUnknown || e.ambiguous) && ["turn/start", "turn/addUserMessage", "turn/steer", "thread/queue/add"].includes(method)) {
         // The native manager distinguishes ambiguous delivery via onDelivery.
@@ -1083,7 +1200,11 @@
     if (method === "item/completed" && raw.params?.item) {
       collectFileLinks(p.deviceId, raw.params.threadId, [{ items: [raw.params.item] }]);
     }
-    if (method === "thread/started" && raw.params?.thread) observeThreads([raw.params.thread]);
+    if (method === "thread/started" && raw.params?.thread) {
+      var observed = observeThreads([raw.params.thread]);
+      if (!observed.threads.length) return;
+      raw.params.thread = observed.threads[0];
+    } else normalizeRendererPayload(method, raw.params);
     if (method === "thread/archived" && raw.params?.threadId) removeCatalogEntry(raw.params.threadId);
     if (method === "thread/name/updated" && catalog.has(raw.params?.threadId)) {
       var entry = catalog.get(raw.params.threadId);
@@ -1445,27 +1566,20 @@
     })();
   }
 
-  function toEpochMs(value) {
-    if (value == null || value === "") return 0;
-    if (typeof value === "number" && Number.isFinite(value)) return value > 1e12 ? value : value * 1000;
-    if (typeof value === "string") {
-      var num = Number(value);
-      if (Number.isFinite(num) && num > 0) return num > 1e12 ? num : num * 1000;
-      var parsed = Date.parse(value);
-      return Number.isFinite(parsed) ? parsed : 0;
-    }
-    return 0;
-  }
-
-  function catalogEntry(thread) {
-    var t = normalizeThread(thread, {});
+  function catalogEntry(t) {
+    // eg() in the sidebar reads all three source fields unconditionally in
+    // seconds. Keep the existing millisecond fields for other catalog clients.
+    var last = t.turns.at(-1);
+    var recent = t.recencyAt ?? last?.completedAt ?? last?.startedAt;
     var title = t.name || t.preview || t.cwd || t.id;
     return {
       hostId: "local", threadId: t.id, sourceKind: typeof t.source === "string" ? t.source : "cli",
       displayTitle: title, isPlaceholderTitle: !t.name, threadSource: t.threadSource || "user",
       cwd: t.cwd, modelProvider: t.modelProvider, gitBranch: t.gitInfo?.branch || null,
-      createdAt: toEpochMs(t.createdAt), updatedAt: toEpochMs(t.updatedAt),
-      recencyAt: toEpochMs(t.recencyAt || t.updatedAt), archived: !!t.archived,
+      sourceCreatedAt: t.sourceCreatedAt ?? t.createdAt, sourceUpdatedAt: t.sourceUpdatedAt ?? t.updatedAt,
+      sourceRecencyAt: t.sourceRecencyAt ?? recent ?? t.sourceUpdatedAt ?? t.updatedAt,
+      createdAt: t.createdAt * 1000, updatedAt: t.updatedAt * 1000,
+      recencyAt: (recent ?? t.updatedAt) * 1000, archived: !!t.archived,
       projectId: t.projectId ?? null, parentThreadId: t.parentThreadId ?? null,
     };
   }
@@ -1497,19 +1611,23 @@
     return makeDisposable(handlers.dispose);
   }
   function observeThreads(threads, publish = true) {
-    var entries = [];
+    var entries = [], normalized = [];
     for (var thread of Array.isArray(threads) ? threads : []) {
-      try { entries.push(catalogEntry(thread)); } catch (_) {}
+      try {
+        var t = normalizeThread(thread);
+        entries.push(catalogEntry(t));
+        normalized.push(t);
+      } catch (_) {}
     }
     for (var entry of entries) {
       catalog.set(entry.threadId, entry);
       if (!threadWorkspaces.has(entry.threadId)) bindThreadWorkspace(entry.threadId, entry.cwd);
     }
     if (entries.length) {
-      emitCatalog(catalogObservers, 0, { hostId: "local", threads, readStates: {} });
+      emitCatalog(catalogObservers, 0, { hostId: "local", threads: normalized, readStates: {} });
       if (publish) emitCatalog(catalogStatusListeners, 1, { hostId: "local", entries, removedThreadIds: [] });
     }
-    return entries;
+    return { entries, threads: normalized };
   }
   function removeCatalogEntry(threadId) {
     catalog.delete(threadId);
@@ -1523,7 +1641,7 @@
     if (filter?.cwdValues?.length === 1) params.cwd = filter.cwdValues[0];
     var page = await deviceRpc(getActiveDeviceId(), "thread/list", params);
     if (!Array.isArray(page?.data)) throw new Error("Invalid catalog page");
-    var entries = observeThreads(page.data, false).filter(entry =>
+    var entries = observeThreads(page.data, false).entries.filter(entry =>
       (!filter?.cwdValues?.length || filter.cwdValues.includes(entry.cwd)) &&
       !filter?.excludeThreadIds?.includes(entry.threadId));
     return { entries, nextCursor: page.nextCursor || null, hasSourceMore: !!page.nextCursor };

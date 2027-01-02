@@ -69,6 +69,99 @@ async function client(handler = () => undefined) {
   return { context, services, calls, messages, socket, rpc, faviconLinks }
 }
 
+// 509236 builds a millisecond summary from a catalog entry (eg) or an
+// app-server Thread (ra), then projects that summary into the task row.
+function checkSidebarDates(summary, created, updated, recent) {
+  const snapshot = { // offset 2839900
+    createdAtMs: summary.createdAt, updatedAtMs: summary.updatedAt,
+    recencyAtMs: summary.recencyAt ?? summary.updatedAt,
+  }
+  for (const tD of [undefined, snapshot]) {
+    const tJ = tD?.createdAtMs ?? summary.createdAt
+    const t0 = tD?.recencyAtMs ?? summary.recencyAt ?? summary.updatedAt ?? tJ
+    const iso = t0 == null ? undefined : new Date(t0).toISOString() // ef, 1198:216624
+    assert.equal(iso, new Date(recent).toISOString())
+  }
+  assert.equal(new Date(summary.recencyAt ?? summary.updatedAt).toISOString(), new Date(recent).toISOString()) // 14333281
+  assert.equal(snapshot.createdAtMs, created)
+  assert.equal(snapshot.updatedAtMs, updated)
+}
+
+test('startup catalog and live observations both survive the 509236 sidebar conversions', async () => {
+  const ms = Date.parse('2027-01-02T12:34:56.123Z')
+  const threads = [
+    { id: 'normal', createdAt: ms / 1000, updatedAt: ms + 1, recencyAt: String((ms + 2) * 1000) },
+    { id: 'missing' },
+    { id: 'bad', createdAt: 'bad', recencyAt: 9e15, updatedAt: '1e20' },
+    { id: 'zero', createdAt: ms, updatedAt: ms + 1, recencyAt: '0' },
+    { id: 'turn', createdAt: ms, turns: [{ id: 'last', completedAt: new Date(ms + 2).toISOString() }] },
+  ]
+  const expected = [[ms, ms + 1, ms + 2], [0, 0, 0], [0, 0, 0], [ms, ms + 1, 0], [ms, ms, ms + 2]]
+  const { services } = await client(({ body }) => {
+    if (body?.method === 'thread/list') return ok({ data: threads, nextCursor: 'older' })
+    if (body?.method === 'thread/read') return ok({ thread: { ...threads[0], id: body.params.threadId } })
+  })
+  const catalog = services.localThreadCatalog
+  const observed = [], changes = []
+  catalog.subscribeThreadObservations(e => observed.push(e.threads))
+  catalog.subscribeStatus(() => {}, e => changes.push(e.entries))
+  await catalog.requestStartupSync()
+  const page = await catalog.readPage({})
+  assert.equal(page.nextCursor, 'older')
+  assert.equal(page.hasSourceMore, true)
+  const cached = await catalog.readEntries(threads.map(t => ({ hostId: 'local', threadId: t.id })))
+  const lookup = await catalog.readEntries([{ hostId: 'local', threadId: 'lookup' }])
+  assert.equal(changes.length, 1)
+  assert.equal(observed.length, 3)
+  for (const entries of [changes[0], page.entries, cached, lookup]) {
+    assert.equal(entries.length, entries === lookup ? 1 : threads.length)
+    entries.forEach((e, i) => {
+      const [created, updated, recent] = expected[i]
+      checkSidebarDates({
+        createdAt: 1e3 * e.sourceCreatedAt, updatedAt: 1e3 * e.sourceUpdatedAt, recencyAt: 1e3 * e.sourceRecencyAt,
+      }, created, updated, recent)
+      // Offsets 6429843 and 6430031 have no null guard.
+      assert.equal(new Date(1e3 * e.sourceCreatedAt).toISOString(), new Date(created).toISOString())
+      assert.equal(new Date(1e3 * e.sourceUpdatedAt).toISOString(), new Date(updated).toISOString())
+      assert.deepEqual([e.createdAt, e.updatedAt, e.recencyAt], expected[i])
+    })
+  }
+  for (const batch of observed) {
+    batch.forEach((t, i) => {
+      const last = t.turns.at(-1)
+      const recent = t.recencyAt ?? last?.completedAt ?? last?.startedAt
+      checkSidebarDates({ createdAt: 1e3 * t.createdAt, updatedAt: 1e3 * t.updatedAt,
+        recencyAt: recent == null ? null : 1e3 * recent }, ...expected[i])
+    })
+  }
+})
+
+test('project dates are required milliseconds, while automation and remote client dates are nullable', async () => {
+  const ms = Date.parse('2027-01-02T12:34:56.123Z')
+  const { services, rpc } = await client(({ body }) => {
+    if (body?.method === 'project/list') return ok({ data: [{ created_at: ms / 1000, updatedAt: ms * 1000 }, {}], nextCursor: 'p' })
+    if (body?.method === 'project/read') return ok({ project: { createdAt: 'bad', updated_at: new Date(ms).toISOString() } })
+    if (body?.method === 'thread/list') return ok({ data: [{ id: 'a', last_run_at: ms / 1000 }, { id: 'b', lastRunAt: 'bad' }] })
+    if (body?.method === 'remoteControl/client/list') return ok({ data: [{ lastSeenAt: ms }, { lastSeenAt: 9e15 }] })
+  })
+  assert.deepEqual(plain(await services.projectCatalog.readLocalProjects()), [])
+  assert.deepEqual(plain(await services.projectCatalog.readRemoteProjects()), [])
+  const page = await rpc('project/list')
+  assert.equal(page.nextCursor, 'p')
+  const projects = [...page.data, (await rpc('project/read')).project]
+  projects.forEach((r, i) => { // 14649863 / 14649910
+    const expected = new Date(i === 1 ? 0 : ms).toISOString()
+    assert.equal(new Date(r.createdAt).toISOString(), expected)
+    assert.equal(new Date(r.updatedAt).toISOString(), expected)
+  })
+  const runs = (await rpc('thread/list')).data
+  const lastRun = t => t.lastRunAt != null ? new Date(t.lastRunAt).toISOString() : 'never'
+  assert.deepEqual([lastRun(runs[0]), lastRun(runs[1])], [new Date(ms).toISOString(), 'never'])
+  const clients = (await rpc('remoteControl/client/list')).data
+  const lastSeen = r => r.lastSeenAt == null ? null : new Date(1e3 * Number(r.lastSeenAt)).toISOString()
+  assert.deepEqual([lastSeen(clients[0]), lastSeen(clients[1])], [new Date(ms).toISOString(), null])
+})
+
 test('live fixes sanitize resume, downgrade only listed metadata, and keep real errors', async () => {
   const seen = []
   const { rpc } = await client(({ body, url }) => {
