@@ -25,33 +25,59 @@ func openStore(dir string) (*store, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	s := &store{
-		dir:     dir,
-		secrets: map[string]deviceSecrets{},
-		prefs:   defaultPreferences(),
-		drafts:  map[string]Draft{},
+	s := &store{dir: dir, secrets: map[string]deviceSecrets{}, prefs: defaultPreferences(), drafts: map[string]Draft{}}
+	for _, item := range []struct {
+		name string
+		dst  any
+	}{
+		{"devices.json", &s.devices},
+		{"preferences.json", &s.prefs},
+		{"drafts.json", &s.drafts},
+		{"receipts.json", &s.receipts},
+		{"offline.json", &s.offline},
+	} {
+		if err := readOptionalJSONFile(filepath.Join(dir, item.name), item.dst); err != nil {
+			return nil, err
+		}
 	}
-	_ = readJSONFile(filepath.Join(dir, "devices.json"), &s.devices)
-	s.prefs = defaultPreferences()
-	_ = readJSONFile(filepath.Join(dir, "preferences.json"), &s.prefs)
-	s.normalizePrefs()
-	_ = readJSONFile(filepath.Join(dir, "drafts.json"), &s.drafts)
-	_ = readJSONFile(filepath.Join(dir, "receipts.json"), &s.receipts)
-	_ = readJSONFile(filepath.Join(dir, "offline-queue.json"), &s.offline)
 	if s.drafts == nil {
 		s.drafts = map[string]Draft{}
 	}
-	// Load DPAPI-protected secrets; fall back to legacy plaintext JSON only to migrate.
+	s.normalizePrefs()
 	rawEnc, err := os.ReadFile(filepath.Join(dir, "secrets.dat"))
 	if err == nil {
-		if plain, derr := unprotectSecret(rawEnc); derr == nil {
-			_ = json.Unmarshal(plain, &s.secrets)
+		plain, derr := unprotectSecret(rawEnc)
+		if derr != nil {
+			return nil, derr
 		}
-	} else if rawLegacy, lerr := os.ReadFile(filepath.Join(dir, "secrets.json")); lerr == nil {
-		if json.Unmarshal(rawLegacy, &s.secrets) == nil {
-			_ = s.saveSecretsLocked()
-			_ = os.Remove(filepath.Join(dir, "secrets.json"))
+		if derr := json.Unmarshal(plain, &s.secrets); derr != nil {
+			return nil, derr
 		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		rawLegacy, lerr := os.ReadFile(filepath.Join(dir, "secrets.json"))
+		if lerr == nil {
+			if lerr = json.Unmarshal(rawLegacy, &s.secrets); lerr != nil {
+				return nil, lerr
+			}
+			if lerr = s.saveSecretsLocked(); lerr != nil {
+				return nil, lerr
+			}
+			verify, lerr := os.ReadFile(filepath.Join(dir, "secrets.dat"))
+			if lerr != nil {
+				return nil, lerr
+			}
+			plain, lerr := unprotectSecret(verify)
+			if lerr != nil || json.Unmarshal(plain, &map[string]deviceSecrets{}) != nil {
+				return nil, errors.New("protected storage migration verification failed")
+			}
+			if lerr = os.Remove(filepath.Join(dir, "secrets.json")); lerr != nil {
+				return nil, lerr
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return nil, lerr
+		}
+	} else {
+		return nil, err
 	}
 	if s.secrets == nil {
 		s.secrets = map[string]deviceSecrets{}
@@ -65,6 +91,14 @@ func readJSONFile(path string, dst any) error {
 		return err
 	}
 	return json.Unmarshal(b, dst)
+}
+
+func readOptionalJSONFile(path string, dst any) error {
+	err := readJSONFile(path, dst)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func writeAtomic(path string, data []byte, perm os.FileMode) error {
@@ -257,23 +291,61 @@ func (s *store) deleteDraft(deviceID, workspace, threadID string) {
 }
 
 func (s *store) upsertReceipt(r DeliveryReceipt) DeliveryReceipt {
+	out, _ := s.upsertReceiptDurable(r)
+	return out
+}
+
+func (s *store) upsertReceiptDurable(r DeliveryReceipt) (DeliveryReceipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r.UpdatedAt = nowMS()
-	for i := range s.receipts {
-		if s.receipts[i].DeliveryID == r.DeliveryID {
-			s.receipts[i] = &r
-			_ = writeJSONAtomic(filepath.Join(s.dir, "receipts.json"), s.receipts)
-			return r
+	next := append([]*DeliveryReceipt(nil), s.receipts...)
+	for i, cur := range next {
+		if cur.DeliveryID == r.DeliveryID {
+			next[i] = &r
+			if err := writeJSONAtomic(filepath.Join(s.dir, "receipts.json"), next); err != nil {
+				return DeliveryReceipt{}, err
+			}
+			s.receipts = next
+			return r, nil
 		}
 	}
 	copyR := r
-	s.receipts = append([]*DeliveryReceipt{&copyR}, s.receipts...)
-	if len(s.receipts) > 1000 {
-		s.receipts = s.receipts[:1000]
+	next = append([]*DeliveryReceipt{&copyR}, next...)
+	if len(next) > 1000 {
+		next = next[:1000]
 	}
-	_ = writeJSONAtomic(filepath.Join(s.dir, "receipts.json"), s.receipts)
-	return r
+	if err := writeJSONAtomic(filepath.Join(s.dir, "receipts.json"), next); err != nil {
+		return DeliveryReceipt{}, err
+	}
+	s.receipts = next
+	return r, nil
+}
+
+func (s *store) reserveReceipt(r DeliveryReceipt) (DeliveryReceipt, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.ClientMsgID != "" {
+		for _, cur := range s.receipts {
+			if cur.DeviceID == r.DeviceID && cur.ClientMsgID == r.ClientMsgID {
+				return *cur, true, nil
+			}
+		}
+	}
+	r.UpdatedAt = nowMS()
+	if r.CreatedAt == 0 {
+		r.CreatedAt = r.UpdatedAt
+	}
+	copyR := r
+	next := append([]*DeliveryReceipt{&copyR}, s.receipts...)
+	if len(next) > 1000 {
+		next = next[:1000]
+	}
+	if err := writeJSONAtomic(filepath.Join(s.dir, "receipts.json"), next); err != nil {
+		return DeliveryReceipt{}, false, err
+	}
+	s.receipts = next
+	return r, false, nil
 }
 
 func (s *store) getReceiptByDelivery(deliveryID string) (DeliveryReceipt, bool) {
@@ -331,30 +403,31 @@ func (s *store) addOffline(m OfflineMessage) (OfflineMessage, error) {
 	m.UpdatedAt = nowMS()
 	for _, cur := range s.offline {
 		if cur.DeliveryID != "" && cur.DeliveryID == m.DeliveryID && (cur.Status == "queued" || cur.Status == "sending") {
-			return *cur, nil // idempotent by non-empty delivery ID
+			return *cur, nil
 		}
 	}
 	if m.Status == "" {
 		m.Status = "queued"
 	}
-	s.offline = append(s.offline, &m)
-	// Keep history bounded without dropping pending messages.
-	if len(s.offline) > 2000 {
-		// Drop oldest completed/cancelled first.
-		var pruned []*OfflineMessage
-		toDrop := len(s.offline) - 2000
-		for _, item := range s.offline {
+	old := s.offline
+	next := append(append([]*OfflineMessage(nil), s.offline...), &m)
+	if len(next) > 2000 {
+		pruned := make([]*OfflineMessage, 0, len(next))
+		toDrop := len(next) - 2000
+		for _, item := range next {
 			if toDrop > 0 && item.Status != "queued" && item.Status != "sending" {
 				toDrop--
 				continue
 			}
 			pruned = append(pruned, item)
 		}
-		s.offline = pruned
+		next = pruned
 	}
-	if err := writeJSONAtomic(filepath.Join(s.dir, "offline-queue.json"), s.offline); err != nil {
+	if err := writeJSONAtomic(filepath.Join(s.dir, "offline.json"), next); err != nil {
+		s.offline = old
 		return OfflineMessage{}, err
 	}
+	s.offline = next
 	return m, nil
 }
 
@@ -383,17 +456,41 @@ func (s *store) getOffline(id string) (OfflineMessage, bool) {
 }
 
 func (s *store) updateOffline(id string, fn func(*OfflineMessage)) (OfflineMessage, bool) {
+	out, ok, _ := s.updateOfflineDurable(id, fn)
+	return out, ok
+}
+
+func (s *store) updateOfflineDurable(id string, fn func(*OfflineMessage)) (OfflineMessage, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, m := range s.offline {
-		if m.ID == id {
-			fn(m)
-			m.UpdatedAt = nowMS()
-			_ = writeJSONAtomic(filepath.Join(s.dir, "offline-queue.json"), s.offline)
-			return *s.offline[i], true
+		if m.ID != id {
+			continue
 		}
+		before := *m
+		fn(m)
+		m.UpdatedAt = nowMS()
+		if err := writeJSONAtomic(filepath.Join(s.dir, "offline.json"), s.offline); err != nil {
+			*m = before
+			return OfflineMessage{}, false, err
+		}
+		return *s.offline[i], true, nil
 	}
-	return OfflineMessage{}, false
+	return OfflineMessage{}, false, nil
+}
+
+func (s *store) claimOffline(id string) (OfflineMessage, bool, error) {
+	var claimed OfflineMessage
+	updated, ok, err := s.updateOfflineDurable(id, func(m *OfflineMessage) {
+		if m.Status == "queued" {
+			m.Status = "sending"
+			claimed = *m
+		}
+	})
+	if err != nil || !ok || updated.Status != "sending" || claimed.ID == "" {
+		return OfflineMessage{}, false, err
+	}
+	return updated, true, nil
 }
 
 func (s *store) nextQueuedOffline(deviceID string) (OfflineMessage, bool) {

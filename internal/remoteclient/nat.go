@@ -20,6 +20,14 @@ type NATDiagnosticResult struct {
 }
 
 func (dev *deviceSession) diagnoseNAT(ctx context.Context) (NATDiagnosticResult, error) {
+	dev.direct.natMu.Lock()
+	defer dev.direct.natMu.Unlock()
+	wasParked := dev.relay.isParked()
+	defer func() {
+		if wasParked {
+			dev.direct.rescheduleLANDetach(10 * time.Second)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(ctx, protocol.NATDiagnosticWindow+3*time.Second)
 	defer cancel()
 

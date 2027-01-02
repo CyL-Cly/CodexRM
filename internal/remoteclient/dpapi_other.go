@@ -2,5 +2,11 @@
 
 package remoteclient
 
-func protectSecret(plain []byte) ([]byte, error) { return append([]byte(nil), plain...), nil }
-func unprotectSecret(enc []byte) ([]byte, error) { return append([]byte(nil), enc...), nil }
+import "errors"
+
+func protectSecret([]byte) ([]byte, error) {
+	return nil, errors.New("protected storage is unavailable on this platform")
+}
+func unprotectSecret([]byte) ([]byte, error) {
+	return nil, errors.New("protected storage is unavailable on this platform")
+}

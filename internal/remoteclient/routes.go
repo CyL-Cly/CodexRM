@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -65,6 +67,67 @@ func writeRawResult(w http.ResponseWriter, result json.RawMessage, extra map[str
 	writeJSON(w, http.StatusOK, m)
 }
 
+func methodAllowed(method string, allowed ...string) bool {
+	for _, candidate := range allowed {
+		if method == candidate {
+			return true
+		}
+	}
+	return false
+}
+func writeMethodNotAllowed(w http.ResponseWriter, allowed ...string) {
+	w.Header().Set("Allow", strings.Join(allowed, ", "))
+	writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+}
+func routeMethods(path string) []string {
+	switch path {
+	case "/api/client/auth", "/api/client/auth/logout", "/api/client/pair/preview", "/api/client/pair", "/api/client/qr",
+		"/api/client/transfers/send", "/api/client/transfers/sync", "/api/client/stage-file", "/api/client/update/check",
+		"/api/client/update/download", "/api/client/update/apply", "/api/client/revocations/run", "/api/client/offline/flush", "/api/client/projects/create-paths":
+		return []string{http.MethodPost}
+	case "/api/client/bootstrap", "/api/client/health", "/api/client/transfers", "/api/client/prompt-presets", "/api/client/update",
+		"/api/client/receipts", "/api/client/revocations/status", "/api/client/wallpaper/file", "/api/client/visualization/frame":
+		return []string{http.MethodGet, http.MethodHead}
+	case "/api/client/ws":
+		return []string{http.MethodGet}
+	case "/api/client/preferences", "/api/client/persisted-atoms":
+		return []string{http.MethodGet, http.MethodPut, http.MethodPost}
+	case "/api/client/drafts":
+		return []string{http.MethodGet, http.MethodPut, http.MethodPost, http.MethodDelete}
+	case "/api/client/devices", "/api/client/offline":
+		return []string{http.MethodGet, http.MethodPost}
+	case "/api/client/wallpaper":
+		return []string{http.MethodDelete, http.MethodPost, http.MethodPut}
+	}
+	if strings.HasPrefix(path, "/api/client/offline/") {
+		return []string{http.MethodDelete}
+	}
+	if strings.HasPrefix(path, "/api/client/receipts/") {
+		return []string{http.MethodPost}
+	}
+	if rest, ok := strings.CutPrefix(path, "/api/client/transfers/"); ok {
+		parts := splitPathParts(rest)
+		if len(parts) == 2 && parts[1] == "file" {
+			return []string{http.MethodGet, http.MethodHead}
+		}
+		return []string{http.MethodPost}
+	}
+	if rest, ok := strings.CutPrefix(path, "/api/client/devices/"); ok {
+		parts := splitPathParts(rest)
+		if len(parts) == 1 {
+			return []string{http.MethodGet, http.MethodPatch, http.MethodPut, http.MethodDelete}
+		}
+		if len(parts) > 1 {
+			switch strings.Join(parts[1:], "/") {
+			case "overview", "models", "fs", "files/roots", "files/list", "files/stat", "cache/threads", "cache/thread", "workspaces":
+				return []string{http.MethodGet, http.MethodPost}
+			}
+		}
+		return []string{http.MethodPost}
+	}
+	return nil
+}
+
 func (s *Server) dispatchAPI(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	method := r.Method
@@ -107,7 +170,7 @@ func (s *Server) dispatchAPI(w http.ResponseWriter, r *http.Request) {
 			"ok": true,
 			"app": map[string]any{
 				"name": "CodexRM 远程客户端", "versionName": s.opts.VersionName, "versionCode": s.opts.VersionCode,
-				"platform": "windows", "mode": "remote-client", "webDir": s.webDir,
+				"platform": runtime.GOOS, "mode": "remote-client", "webDir": s.webDir,
 			},
 			"prefs":          s.store.preferences(),
 			"devices":        s.deviceSummaries(),
@@ -256,7 +319,8 @@ func (s *Server) dispatchAPI(w http.ResponseWriter, r *http.Request) {
 	case "/api/client/offline":
 		switch method {
 		case http.MethodGet:
-			writeJSON(w, http.StatusOK, map[string]any{"offline": s.store.listOffline(r.URL.Query().Get("deviceId"))})
+			list := s.store.listOffline(r.URL.Query().Get("deviceId"))
+			writeJSON(w, http.StatusOK, map[string]any{"items": list, "offline": list})
 		case http.MethodPost:
 			var m OfflineMessage
 			if err := decodeBody(r, &m); err != nil {
@@ -269,18 +333,36 @@ func (s *Server) dispatchAPI(w http.ResponseWriter, r *http.Request) {
 			if m.DeliveryID == "" {
 				m.DeliveryID = uuid.NewString()
 			}
-			if m.Status == "" {
-				m.Status = "queued"
+			if m.ClientMsgID == "" {
+				m.ClientMsgID = uuid.NewString()
+			}
+			m.Status = "queued"
+			receipt := DeliveryReceipt{DeliveryID: m.DeliveryID, ClientMsgID: m.ClientMsgID, DeviceID: m.DeviceID, ThreadID: m.ThreadID, Workspace: m.Workspace, Kind: "offline-flush", Status: "pending", Preview: previewText(m.Text, m.Attachments), CreatedAt: nowMS()}
+			reserved, deduped, err := s.store.reserveReceipt(receipt)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err)
+				return
+			}
+			if deduped {
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deduped": true, "receipt": reserved})
+				return
 			}
 			created, err := s.store.addOffline(m)
 			if err != nil {
-				writeErr(w, http.StatusBadRequest, err)
+				writeErr(w, http.StatusInternalServerError, err)
 				return
 			}
-			s.hub.broadcast("offline.queue", s.store.listOffline(m.DeviceID))
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": created})
+			reserved.Status, reserved.RemoteStatus, reserved.OfflineID = "queued", "queued", created.ID
+			reserved, err = s.store.upsertReceiptDurable(reserved)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err)
+				return
+			}
+			s.hub.broadcast("offline", s.store.listOffline(m.DeviceID))
+			s.hub.broadcast("delivery", reserved)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "item": created, "receipt": reserved})
 		default:
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)
 		}
 		return
 	case "/api/client/offline/flush":
@@ -394,15 +476,65 @@ func (s *Server) dispatchAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, res)
 		return
 	case "/api/client/revocations/status":
+		list, err := s.readRevocations()
+		if err != nil {
+			s.revMu.Lock()
+			s.revocationFailed = true
+			s.revMu.Unlock()
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "failed": true, "error": "读取撤销队列失败"})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"failed": s.consumeRevocationFailure(), "pending": len(s.loadRevocations()),
+			"failed": s.consumeRevocationFailure(), "pending": len(list),
 		})
 		return
 	case "/api/client/revocations/run":
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		s.processRevocations(ctx)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pending": len(s.loadRevocations()), "failed": s.consumeRevocationFailure()})
+		list, err := s.readRevocations()
+		if err != nil {
+			s.revMu.Lock()
+			s.revocationFailed = true
+			s.revMu.Unlock()
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "failed": true, "error": "读取撤销队列失败"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pending": len(list), "failed": s.consumeRevocationFailure()})
+		return
+	case "/api/client/projects/create-paths":
+		var body struct {
+			DeviceID      string `json:"deviceId"`
+			Path          string `json:"path"`
+			DirectoryName string `json:"directoryName"`
+		}
+		if err := decodeBody(r, &body); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if body.DeviceID == "" {
+			body.DeviceID = s.activeDeviceID()
+		}
+		dev, err := s.ensureSession(body.DeviceID)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		params := map[string]any{}
+		if strings.TrimSpace(body.Path) != "" {
+			params["path"] = body.Path
+		}
+		if body.DirectoryName != "" {
+			params["directoryName"] = body.DirectoryName
+		}
+		raw, err := dev.callRPC(ctx, "codexrm/projects/create-paths", params, rpcOptions{timeout: 20 * time.Second})
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeRawResult(w, raw, nil)
 		return
 	case "/api/client/visualization/frame":
 		s.handleVisualizationFrame(w, r)
@@ -792,6 +924,31 @@ func (s *Server) handleTransferSend(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "items": items})
 }
 
+func safeRasterPreview(name, mimeType string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".png":
+		return mimeType == "image/png"
+	case ".jpg", ".jpeg":
+		return mimeType == "image/jpeg"
+	case ".gif":
+		return mimeType == "image/gif"
+	case ".webp":
+		return mimeType == "image/webp"
+	}
+	return false
+}
+func setTransferredFileHeaders(w http.ResponseWriter, name, mimeType string) {
+	disposition := "attachment"
+	if safeRasterPreview(name, mimeType) {
+		disposition = "inline"
+	} else {
+		mimeType = "application/octet-stream"
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": filepath.Base(name)}))
+	w.Header().Set("Content-Type", mimeType)
+}
+
 func (s *Server) handleTransferItemAction(w http.ResponseWriter, r *http.Request, id, action string) {
 	switch action {
 	case "cancel":
@@ -822,10 +979,7 @@ func (s *Server) handleTransferItemAction(w http.ResponseWriter, r *http.Request
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Disposition", "inline; filename*=UTF-8''"+url.PathEscape(it.Name))
-		if it.MimeType != "" {
-			w.Header().Set("Content-Type", it.MimeType)
-		}
+		setTransferredFileHeaders(w, it.Name, it.MimeType)
 		http.ServeFile(w, r, it.LocalPath)
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "未知传输操作"})
@@ -861,7 +1015,7 @@ func (s *Server) handleDeviceCRUD(w http.ResponseWriter, r *http.Request, device
 			return
 		}
 		updated, ok := s.store.updateDevice(deviceID, func(p *PairedDevice) {
-			if body.Alias != nil && strings.TrimSpace(*body.Alias) != "" {
+			if body.Alias != nil {
 				p.Alias = strings.TrimSpace(*body.Alias)
 			}
 			if body.Model != nil {
@@ -936,10 +1090,14 @@ func (s *Server) handleDeviceAction(w http.ResponseWriter, r *http.Request, devi
 			return
 		}
 		var body struct {
-			Mode string `json:"mode"`
+			Mode  string `json:"mode"`
+			Retry bool   `json:"retry"`
 		}
 		_ = decodeBody(r, &body)
 		dev.direct.setMode(body.Mode)
+		if body.Retry && body.Mode != "relay" {
+			dev.direct.retry()
+		}
 		dev.recomputeState()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": dev.currentState()})
 		return
@@ -1213,7 +1371,7 @@ func (s *Server) handleDeviceRPC(w http.ResponseWriter, r *http.Request, deviceI
 	}
 	switch body.Method {
 	case "initialize":
-		writeRawResult(w, rawJSON(map[string]any{"userAgent": "Codex Desktop/26.1218.102019", "platformFamily": "windows", "platformOs": "win32"}), map[string]any{"intercepted": true})
+		writeRawResult(w, rawJSON(map[string]any{"userAgent": "Codex Desktop/26.1218.102019", "platformFamily": runtime.GOOS, "platformOs": "win32"}), map[string]any{"intercepted": true})
 		return
 	case "initialized":
 		writeRawResult(w, rawJSON(map[string]any{}), map[string]any{"intercepted": true})

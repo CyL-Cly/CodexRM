@@ -100,7 +100,7 @@ type PairedDevice struct {
 	Sandbox         string `json:"sandbox"`
 	ApprovalPolicy  string `json:"approvalPolicy,omitempty"`
 	ProviderID      string `json:"providerId,omitempty"`
-	LastLANHost     string `json:"lastLanHost,omitempty"`
+	LastLANHost     string `json:"-"`
 	LastModelSent   string `json:"lastModelSent,omitempty"`
 	LastEffortSent  string `json:"lastEffortSent,omitempty"`
 	CreatedAt       int64  `json:"createdAt"`
@@ -150,21 +150,30 @@ type DeliveryReceipt struct {
 }
 
 type OfflineMessage struct {
-	ID             string `json:"id"`
-	DeliveryID     string `json:"deliveryId"`
-	DeviceID       string `json:"deviceId"`
-	ThreadID       string `json:"threadId,omitempty"`
-	Workspace      string `json:"workspace,omitempty"`
-	Text           string `json:"text"`
-	Model          string `json:"model,omitempty"`
-	Effort         string `json:"effort,omitempty"`
-	Sandbox        string `json:"sandbox,omitempty"`
-	ApprovalPolicy string `json:"approvalPolicy,omitempty"`
-	ProviderID     string `json:"providerId,omitempty"`
-	Status         string `json:"status"` // queued, sending, cancelled, failed
-	Error          string `json:"error,omitempty"`
-	CreatedAt      int64  `json:"createdAt"`
-	UpdatedAt      int64  `json:"updatedAt"`
+	ID                string      `json:"id"`
+	DeliveryID        string      `json:"deliveryId"`
+	DeviceID          string      `json:"deviceId"`
+	ThreadID          string      `json:"threadId,omitempty"`
+	Workspace         string      `json:"workspace,omitempty"`
+	Text              string      `json:"text"`
+	Model             string      `json:"model,omitempty"`
+	Effort            string      `json:"effort,omitempty"`
+	Sandbox           string      `json:"sandbox,omitempty"`
+	ApprovalPolicy    string      `json:"approvalPolicy,omitempty"`
+	ProviderID        string      `json:"providerId,omitempty"`
+	Mode              string      `json:"mode,omitempty"`
+	CollaborationMode any         `json:"collaborationMode,omitempty"`
+	QueueMode         any         `json:"queueMode,omitempty"`
+	Raw               any         `json:"raw,omitempty"`
+	Steer             bool        `json:"steer,omitempty"`
+	ExpectedTurnID    string      `json:"expectedTurnId,omitempty"`
+	Queue             bool        `json:"queue,omitempty"`
+	ClientMsgID       string      `json:"clientMsgId,omitempty"`
+	Attachments       []DraftFile `json:"attachments,omitempty"`
+	Status            string      `json:"status"` // queued, sending, cancelled, failed
+	Error             string      `json:"error,omitempty"`
+	CreatedAt         int64       `json:"createdAt"`
+	UpdatedAt         int64       `json:"updatedAt"`
 }
 
 type TransferItem struct {

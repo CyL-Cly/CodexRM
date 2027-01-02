@@ -39,14 +39,15 @@ type transferTrack struct {
 type transferManager struct {
 	srv *Server
 
-	mu            sync.Mutex
-	items         map[string]*TransferItem
-	order         []string
-	cancels       map[string]*transferTrack
-	inbox         map[string][]InboxEntry // deviceID -> remote pending inbox
-	lastInboxList map[string]time.Time
-	recvInFlight  map[string]bool // deviceID + ":" + entryID
-	staging       map[string]DraftFile
+	mu             sync.Mutex
+	items          map[string]*TransferItem
+	order          []string
+	cancels        map[string]*transferTrack
+	inbox          map[string][]InboxEntry // deviceID -> remote pending inbox
+	lastInboxList  map[string]time.Time
+	recvInFlight   map[string]bool // deviceID + ":" + entryID
+	staging        map[string]DraftFile
+	cancelledInbox map[string]bool
 
 	semMu      sync.Mutex
 	fileSems   map[string]chan struct{}
@@ -58,19 +59,32 @@ type transferManager struct {
 
 func newTransferManager(srv *Server) *transferManager {
 	t := &transferManager{
-		srv:           srv,
-		items:         map[string]*TransferItem{},
-		cancels:       map[string]*transferTrack{},
-		inbox:         map[string][]InboxEntry{},
-		lastInboxList: map[string]time.Time{},
-		recvInFlight:  map[string]bool{},
-		staging:       map[string]DraftFile{},
-		fileSems:      map[string]chan struct{}{},
-		dirLocks:      map[string]*sync.Mutex{},
-		phoneLocks:    map[string]*sync.Mutex{},
+		srv:            srv,
+		items:          map[string]*TransferItem{},
+		cancels:        map[string]*transferTrack{},
+		inbox:          map[string][]InboxEntry{},
+		lastInboxList:  map[string]time.Time{},
+		recvInFlight:   map[string]bool{},
+		staging:        map[string]DraftFile{},
+		cancelledInbox: map[string]bool{},
+		fileSems:       map[string]chan struct{}{},
+		dirLocks:       map[string]*sync.Mutex{},
+		phoneLocks:     map[string]*sync.Mutex{},
 	}
 	_ = readJSONFile(filepath.Join(srv.dataDir, "staging-index.json"), &t.staging)
+	_ = readJSONFile(t.cancelledInboxPath(), &t.cancelledInbox)
+	if t.cancelledInbox == nil {
+		t.cancelledInbox = map[string]bool{}
+	}
 	return t
+}
+
+func (t *transferManager) cancelledInboxPath() string {
+	return filepath.Join(t.srv.dataDir, "cancelled-inbox.json")
+}
+
+func (t *transferManager) persistCancelledInboxLocked() error {
+	return writeJSONAtomic(t.cancelledInboxPath(), t.cancelledInbox)
 }
 
 // Agent QUIC config allows 3 incoming streams per link: 1 control + 2 file streams.
@@ -268,9 +282,21 @@ func (t *transferManager) cancel(id string) (TransferItem, error) {
 		t.mu.Unlock()
 		return *it, nil
 	}
+	oldStatus, oldSpeed, oldUpdated := it.Status, it.SpeedBPS, it.UpdatedAt
 	it.Status = "cancelled"
 	it.SpeedBPS = 0
 	it.UpdatedAt = nowMS()
+	suppressKey := ""
+	if it.Direction == "receive" && it.Kind == "assistant-recv" && it.DeviceID != "" && isCanonicalRemoteUUID(it.RemoteID) {
+		suppressKey = it.DeviceID + "\x00" + it.RemoteID
+		t.cancelledInbox[suppressKey] = true
+		if err := t.persistCancelledInboxLocked(); err != nil {
+			delete(t.cancelledInbox, suppressKey)
+			it.Status, it.SpeedBPS, it.UpdatedAt = oldStatus, oldSpeed, oldUpdated
+			t.mu.Unlock()
+			return TransferItem{}, err
+		}
+	}
 	tr := t.cancels[id]
 	delete(t.cancels, id)
 	out := *it
@@ -785,6 +811,13 @@ func (t *transferManager) syncInbox(ctx context.Context, dev *deviceSession, man
 	if res.Files == nil {
 		res.Files = []InboxEntry{}
 	}
+	valid := res.Files[:0]
+	for _, entry := range res.Files {
+		if isCanonicalRemoteUUID(entry.ID) {
+			valid = append(valid, entry)
+		}
+	}
+	res.Files = valid
 	t.mu.Lock()
 	t.inbox[dev.id] = res.Files
 	t.lastInboxList[dev.id] = time.Now()
@@ -802,7 +835,7 @@ func (t *transferManager) syncInbox(ctx context.Context, dev *deviceSession, man
 	for _, entry := range res.Files {
 		key := dev.id + ":" + entry.ID
 		t.mu.Lock()
-		already := t.recvInFlight[key] || t.hasCompletedInboxLocked(dev.id, entry.ID)
+		already := t.recvInFlight[key] || t.hasCompletedInboxLocked(dev.id, entry.ID) || t.hasSuppressedInboxLocked(dev.id, entry.ID)
 		if !already {
 			t.recvInFlight[key] = true
 		}
@@ -832,7 +865,19 @@ func (t *transferManager) hasCompletedInboxLocked(deviceID, remoteID string) boo
 	return false
 }
 
+func isCanonicalRemoteUUID(id string) bool {
+	u, err := uuid.Parse(id)
+	return err == nil && u.String() == id
+}
+
+func (t *transferManager) hasSuppressedInboxLocked(deviceID, remoteID string) bool {
+	return t.cancelledInbox[deviceID+"\x00"+remoteID]
+}
+
 func (t *transferManager) receiveInboxFile(dev *deviceSession, entry InboxEntry) {
+	if !isCanonicalRemoteUUID(entry.ID) {
+		return
+	}
 	ctx, cancel := context.WithCancel(dev.ctx)
 	defer cancel()
 	ctx, timeoutCancel := context.WithTimeout(ctx, protocol.DirectShareTimeout)
@@ -850,19 +895,20 @@ func (t *transferManager) receiveInboxFile(dev *deviceSession, entry InboxEntry)
 		t.setStatus(id, "error", "无法创建本地接收目录", "")
 		return
 	}
-	finalPath := filepath.Join(dir, entry.ID+"-"+titem.Name)
-	partPath := finalPath + ".part"
+	localName := uuid.NewString() + "-" + titem.Name
+	finalPath := filepath.Join(dir, localName)
 
 	// One phoneTransfer read slot exists per direct session on the agent: serialize open+read.
 	pmu := t.phoneFileLock(dev.id)
 	pmu.Lock()
 	defer pmu.Unlock()
 
-	if fi, err := os.Stat(finalPath); err == nil && fi.Size() == entry.Size {
-		t.setStatus(id, "done", "", finalPath)
-		_, _ = dev.callRPC(ctx, protocol.PhoneTransferPrefix+"ack", map[string]any{"id": entry.ID}, rpcOptions{requireDirect: true, timeout: 15 * time.Second})
+	root, rootErr := os.OpenRoot(dir)
+	if rootErr != nil {
+		t.setStatus(id, "error", rootErr.Error(), "")
 		return
 	}
+	defer root.Close()
 
 	releaseSlot, serr := t.acquireStreamSlot(ctx, dev.id)
 	if serr != nil {
@@ -909,7 +955,8 @@ func (t *transferManager) receiveInboxFile(dev *deviceSession, entry InboxEntry)
 		t.setStatus(id, "error", "P2P 直连已断开", "")
 		return
 	}
-	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	partName := uuid.NewString() + ".part"
+	f, err := root.OpenFile(partName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		t.setStatus(id, "error", "无法写入本地缓存", "")
 		return
@@ -922,8 +969,8 @@ func (t *transferManager) receiveInboxFile(dev *deviceSession, entry InboxEntry)
 	}}
 	dlErr := al.link.DownloadFile(ctx, protocol.PhoneFileDownload, opened.ID, opened.Size, w)
 	closeErr := f.Close()
-	if dlErr != nil || closeErr != nil {
-		_ = os.Remove(partPath)
+	if dlErr != nil || closeErr != nil || ctx.Err() != nil || (opened.Size >= 0 && transferred != opened.Size) {
+		_ = root.Remove(partName)
 		if ctx.Err() != nil {
 			t.setStatus(id, "cancelled", "", "")
 		} else {
@@ -931,9 +978,9 @@ func (t *transferManager) receiveInboxFile(dev *deviceSession, entry InboxEntry)
 		}
 		return
 	}
-	if err := os.Rename(partPath, finalPath); err != nil {
-		_ = os.Remove(partPath)
-		t.setStatus(id, "error", "保存接收文件失败", "")
+	if err := finalizeInboxFile(root, partName, localName); err != nil {
+		_ = root.Remove(partName)
+		t.setStatus(id, "error", "无法保存接收文件", "")
 		return
 	}
 	_, _ = dev.callRPC(ctx, protocol.PhoneTransferPrefix+"ack", map[string]any{"id": entry.ID}, rpcOptions{requireDirect: true, timeout: 15 * time.Second})
@@ -947,6 +994,16 @@ func (t *transferManager) receiveInboxFile(dev *deviceSession, entry InboxEntry)
 			"deviceId": dev.id,
 		})
 	}
+}
+
+// Root.Rename was added in Go 1.25. Keep the Go 1.24 build fail-closed
+// instead of falling back to an unconfined path-based rename.
+func finalizeInboxFile(root *os.Root, partName, localName string) error {
+	r, ok := any(root).(interface{ Rename(string, string) error })
+	if !ok {
+		return errors.New("接收文件需要 Go 1.25 或更高版本")
+	}
+	return r.Rename(partName, localName)
 }
 
 // downloadRemoteFile downloads via codexrm/directFile/open (downloadStream) + QUIC stream.

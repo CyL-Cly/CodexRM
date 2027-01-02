@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -21,19 +22,22 @@ import (
 	"github.com/CyL-Cly/CodexRM/updater"
 )
 
+var allowInsecureUpdateFeedForTests bool
+
 type updateManager struct {
-	srv           *Server
-	mu            sync.Mutex
-	u             *updater.Updater
-	configured    bool
-	currentName   string
-	currentCode   int64
-	latest        *updater.Manifest
-	phase         string // idle, checking, up-to-date, available, downloading, downloaded, applying, error, unconfigured
-	progress      int
-	localPath     string
-	lastError     string
-	lastCheckedMS int64
+	srv             *Server
+	mu              sync.Mutex
+	u               *updater.Updater
+	configured      bool
+	currentName     string
+	currentCode     int64
+	latest          *updater.Manifest
+	phase           string // idle, checking, up-to-date, available, downloading, downloaded, applying, error, unconfigured
+	progress        int
+	localPath       string
+	lastError       string
+	lastCheckedMS   int64
+	manifestBaseURL string
 }
 
 func newUpdateManager(srv *Server, opts Options) *updateManager {
@@ -54,17 +58,23 @@ func newUpdateManager(srv *Server, opts Options) *updateManager {
 	if custom := strings.TrimSpace(os.Getenv("CODEXRM_CLIENT_UPDATE_FEED_URL")); custom != "" {
 		manifestURL = custom
 		parsed, perr := url.Parse(custom)
-		if perr != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		if perr != nil || !updateURLAllowed(parsed) {
 			u.phase = "unconfigured"
 			return u
 		}
 		base = parsed.Scheme + "://" + parsed.Host
 	} else {
-		base, manifestURL, err = clientconfig.UpdateFeed(false)
+		base, manifestURL, err = clientconfig.UpdateFeed(runtime.GOOS == "linux")
 		if err != nil || base == "" {
 			u.phase = "unconfigured"
 			return u
 		}
+	}
+	baseURL, berr := url.Parse(base)
+	manifestBaseURL, merr := url.Parse(manifestURL)
+	if berr != nil || merr != nil || !updateURLAllowed(baseURL) || !updateURLAllowed(manifestBaseURL) {
+		u.phase = "unconfigured"
+		return u
 	}
 	installDir := opts.InstallDir
 	if installDir == "" {
@@ -90,6 +100,7 @@ func newUpdateManager(srv *Server, opts Options) *updateManager {
 		return u
 	}
 	u.u = up
+	u.manifestBaseURL = manifestURL
 	u.configured = true
 	return u
 }
@@ -108,6 +119,37 @@ type updatePublicStatus struct {
 	Downloaded         bool   `json:"downloaded"`
 	LastError          string `json:"lastError,omitempty"`
 	LastCheckedMS      int64  `json:"lastCheckedMs,omitempty"`
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.Trim(host, "[]")
+	return host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost")
+}
+
+func updateURLAllowed(u *url.URL) bool {
+	if u == nil || u.User != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	return u.Scheme == "http" && allowInsecureUpdateFeedForTests && isLoopbackHost(u.Hostname())
+}
+
+func resolveUpdateURL(base, raw string) (string, error) {
+	b, err := url.Parse(base)
+	if err != nil || !updateURLAllowed(b) {
+		return "", errors.New("update feed must use HTTPS")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Fragment != "" {
+		return "", errors.New("invalid update package URL")
+	}
+	resolved := b.ResolveReference(u)
+	if !updateURLAllowed(resolved) {
+		return "", errors.New("update package URL must use HTTPS")
+	}
+	return resolved.String(), nil
 }
 
 func (u *updateManager) status() updatePublicStatus {
@@ -141,32 +183,29 @@ func (u *updateManager) check(ctx context.Context) (updatePublicStatus, error) {
 	u.mu.Lock()
 	if !u.configured || u.u == nil {
 		u.mu.Unlock()
-		return u.status(), errors.New("未配置更新源")
+		return u.status(), errors.New("updates are not configured")
 	}
-	u.phase = "checking"
-	u.lastError = ""
+	u.phase, u.lastError = "checking", ""
 	up := u.u
 	u.mu.Unlock()
 	u.broadcast()
-
 	m, err := up.Inspect(ctx)
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	u.lastCheckedMS = nowMS()
 	if err != nil {
-		u.phase = "error"
-		u.lastError = err.Error()
-		u.broadcast()
-		return u.statusLocked(), err
-	}
-	u.latest = m
-	if m == nil || m.VersionCode <= u.currentCode {
-		u.phase = "up-to-date"
+		u.phase, u.lastError = "error", err.Error()
 	} else {
-		u.phase = "available"
+		u.latest = m
+		if m == nil || m.VersionCode <= u.currentCode {
+			u.phase = "up-to-date"
+		} else {
+			u.phase = "available"
+		}
 	}
+	out := u.statusLocked()
+	u.mu.Unlock()
 	u.broadcast()
-	return u.statusLocked(), nil
+	return out, err
 }
 
 func (u *updateManager) statusLocked() updatePublicStatus {
@@ -214,6 +253,11 @@ func (u *updateManager) download(ctx context.Context) (updatePublicStatus, error
 	if m == nil || m.DownloadURL == "" {
 		return u.status(), errors.New("更新清单中没有下载地址")
 	}
+	downloadURL, err := resolveUpdateURL(u.manifestBaseURL, m.DownloadURL)
+	if err != nil {
+		u.failDownload(err)
+		return u.status(), err
+	}
 
 	u.mu.Lock()
 	u.phase = "downloading"
@@ -228,19 +272,24 @@ func (u *updateManager) download(ctx context.Context) (updatePublicStatus, error
 		u.failDownload(err)
 		return u.status(), err
 	}
-	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(m.DownloadURL), "."))
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(downloadURL), "."))
 	if ext == "json" || len(ext) > 4 || ext == "" {
 		ext = "zip"
 	}
 	finalPath := filepath.Join(destDir, fmt.Sprintf("CodexRM-Update-%d.%s", m.VersionCode, ext))
 	partPath := finalPath + ".part"
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.DownloadURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		u.failDownload(err)
 		return u.status(), err
 	}
-	client := &http.Client{Timeout: 20 * time.Minute}
+	client := &http.Client{Timeout: 20 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" && !(req.URL.Scheme == "http" && allowInsecureUpdateFeedForTests && isLoopbackHost(req.URL.Hostname())) {
+			return errors.New("insecure update redirect")
+		}
+		return nil
+	}}
 	resp, err := client.Do(req)
 	if err != nil {
 		u.failDownload(err)
@@ -337,20 +386,50 @@ func (u *updateManager) failDownload(err error) {
 // apply launches the verified installer (.exe) or returns the verified package path for manual extraction.
 func (u *updateManager) apply() (map[string]any, error) {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.localPath == "" || !fileExists(u.localPath) {
-		return nil, errors.New("请先下载并校验更新包")
+	path, manifest := u.localPath, u.latest
+	u.mu.Unlock()
+	if path == "" || !fileExists(path) || manifest == nil {
+		return nil, errors.New("downloaded update is missing")
 	}
-	if strings.EqualFold(filepath.Ext(u.localPath), ".exe") {
-		cmd := exec.Command(u.localPath)
+	if err := verifyUpdatePackage(path, *manifest); err != nil {
+		u.failDownload(err)
+		return nil, err
+	}
+	if strings.EqualFold(filepath.Ext(path), ".exe") {
+		cmd := exec.Command(path)
 		if err := cmd.Start(); err != nil {
-			u.phase = "error"
-			u.lastError = err.Error()
+			u.failDownload(err)
 			return nil, err
 		}
 		_ = cmd.Process.Release()
+		u.mu.Lock()
 		u.phase = "applying"
-		return map[string]any{"ok": true, "mode": "installer"}, nil
+		u.mu.Unlock()
+		u.broadcast()
+		return map[string]any{"started": true, "path": path}, nil
 	}
-	return map[string]any{"ok": true, "mode": "package", "localPath": u.localPath}, nil
+	return map[string]any{"started": true, "manual": true, "path": path}, nil
+}
+
+func verifyUpdatePackage(path string, m updater.Manifest) error {
+	st, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if m.FileSize > 0 && st.Size() != m.FileSize {
+		return errors.New("downloaded update size changed")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), m.SHA256) {
+		return errors.New("downloaded update checksum changed")
+	}
+	return nil
 }

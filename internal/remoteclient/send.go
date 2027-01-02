@@ -102,6 +102,9 @@ type SendRequest struct {
 	ApprovalPolicy    string      `json:"approvalPolicy"`
 	ProviderID        string      `json:"providerId"`
 	Mode              string      `json:"mode"` // default, plan
+	CollaborationMode any         `json:"collaborationMode,omitempty"`
+	QueueMode         any         `json:"queueMode,omitempty"`
+	Raw               any         `json:"raw,omitempty"`
 	Steer             bool        `json:"steer"`
 	ExpectedTurnID    string      `json:"expectedTurnId"`
 	Queue             bool        `json:"queue"` // codexrm/queue/add
@@ -189,27 +192,24 @@ func buildInput(text string, atts []RemoteAttachment) []map[string]any {
 	return input
 }
 
+func deliveryReceiptsSupported(info map[string]any) bool {
+	if info == nil {
+		return false
+	}
+	v, _ := info["deliveryReceipts"].(bool)
+	return v
+}
+
 func (s *Server) SendMessage(ctx context.Context, deviceID string, req SendRequest) (SendResult, error) {
 	dev, err := s.ensureSession(deviceID)
 	if err != nil {
 		return SendResult{}, err
 	}
 	device := dev.device()
-	info := dev.cachedInfoMap()
-	req.normalize(device, info)
-
-	// Client-side idempotency: repeated UI submit with same clientMsgId never sends twice.
-	if existing, ok := s.store.getReceiptByClientMsg(deviceID, req.ClientMsgID); ok {
-		if existing.Status == "pending" || existing.Status == "confirmed" || existing.Status == "queued" {
-			return SendResult{OK: true, Deduped: true, Receipt: existing, ThreadID: existing.ThreadID, TurnID: existing.TurnID}, nil
-		}
-	}
-
+	req.normalize(device, dev.cachedInfoMap())
 	if req.Steer && strings.TrimSpace(req.ExpectedTurnID) == "" {
-		// Still allow steer without expectedTurnId only when caller omitted it? Android always passes expectedTurnId.
-		return SendResult{}, errors.New("立即补充指令需要当前任务 ID")
+		return SendResult{}, errors.New("expected turn id is required")
 	}
-
 	hasUnuploadedFiles := false
 	totalBytes := int64(0)
 	for _, f := range req.Attachments {
@@ -217,61 +217,15 @@ func (s *Server) SendMessage(ctx context.Context, deviceID string, req SendReque
 			hasUnuploadedFiles = true
 		}
 		totalBytes += f.Size
-	}
-	if len(req.Attachments) > AttachmentMaxCount {
-		return SendResult{}, errors.New("单条消息最多附带 10 个文件")
-	}
-	if totalBytes > AttachmentMaxTotal {
-		return SendResult{}, errors.New("单条消息附件总大小不能超过 50 MB")
-	}
-	for _, f := range req.Attachments {
 		if f.Size > AttachmentMaxSize {
-			return SendResult{}, errors.New("单个聊天附件不能超过 20 MB")
+			return SendResult{}, errors.New("attachment is too large")
 		}
 	}
-
-	st := dev.currentState()
-	if !st.Online {
-		// Offline text queue: only text-only, non-steer submissions (PendingSend.enqueue rule).
-		if hasUnuploadedFiles || len(req.Attachments) > 0 || req.Steer || !req.AllowOfflineQueue {
-			return SendResult{}, errors.New("当前离线且包含附件或需要在线发送，消息未发送")
-		}
-		if strings.TrimSpace(req.Text) == "" {
-			return SendResult{}, errors.New("消息不能为空")
-		}
-		offlineID := uuid.NewString()
-		om, err := s.store.addOffline(OfflineMessage{
-			ID: offlineID, DeliveryID: req.DeliveryID, DeviceID: deviceID,
-			ThreadID: req.ThreadID, Workspace: req.Cwd, Text: req.Text,
-			Model: req.Model, Effort: req.Effort, Sandbox: req.Sandbox, ApprovalPolicy: req.ApprovalPolicy,
-			ProviderID: req.ProviderID, Status: "queued",
-		})
-		if err != nil {
-			return SendResult{}, err
-		}
-		preview := req.Text
-		if len([]rune(preview)) > 80 {
-			preview = string([]rune(preview)[:80])
-		}
-		r := s.store.upsertReceipt(DeliveryReceipt{
-			DeliveryID: req.DeliveryID, ClientMsgID: req.ClientMsgID, DeviceID: deviceID,
-			ThreadID: req.ThreadID, Workspace: req.Cwd, Kind: "offline", Status: "queued",
-			OfflineID: om.ID, Preview: preview, AutoSent: false, CreatedAt: nowMS(),
-		})
-		s.hub.broadcast("offline.queue", s.store.listOffline(deviceID))
-		s.hub.broadcast("receipt", r)
-		return SendResult{OK: true, Offline: true, Receipt: r, ThreadID: req.ThreadID}, nil
+	if len(req.Attachments) > AttachmentMaxCount || totalBytes > AttachmentMaxTotal {
+		return SendResult{}, errors.New("attachments exceed limits")
 	}
-
-	tracked := false
-	if info != nil {
-		tracked, _ = info["deliveryReceipts"].(bool)
-	}
-	receipt := DeliveryReceipt{
-		DeliveryID: req.DeliveryID, ClientMsgID: req.ClientMsgID, DeviceID: deviceID,
-		ThreadID: req.ThreadID, Workspace: req.Cwd, Kind: "turn", Status: "pending",
-		Preview: previewText(req.Text, req.Attachments), CreatedAt: nowMS(),
-	}
+	preview := previewText(req.Text, req.Attachments)
+	receipt := DeliveryReceipt{DeliveryID: req.DeliveryID, ClientMsgID: req.ClientMsgID, DeviceID: deviceID, ThreadID: req.ThreadID, Workspace: req.Cwd, Kind: "turn", Status: "pending", Preview: preview, CreatedAt: nowMS()}
 	if req.ThreadID == "" {
 		receipt.Kind = "thread-start"
 	} else if req.Steer {
@@ -279,9 +233,39 @@ func (s *Server) SendMessage(ctx context.Context, deviceID string, req SendReque
 	} else if req.Queue {
 		receipt.Kind = "queue"
 	}
-	receipt = s.store.upsertReceipt(receipt)
-	s.hub.broadcast("receipt", receipt)
-
+	reserved, deduped, err := s.store.reserveReceipt(receipt)
+	if err != nil {
+		return SendResult{}, err
+	}
+	if deduped {
+		return SendResult{OK: reserved.Status != "failed", Deduped: true, Receipt: reserved, ThreadID: reserved.ThreadID, TurnID: reserved.TurnID}, nil
+	}
+	receipt = reserved
+	st := dev.currentState()
+	if !st.Online {
+		if hasUnuploadedFiles || len(req.Attachments) > 0 || req.Steer || !req.AllowOfflineQueue || strings.TrimSpace(req.Text) == "" {
+			receipt.Status = "failed"
+			receipt.Error = "device is offline"
+			if _, perr := s.store.upsertReceiptDurable(receipt); perr != nil {
+				return SendResult{}, perr
+			}
+			return SendResult{OK: false, Receipt: receipt}, errors.New(receipt.Error)
+		}
+		om, err := s.store.addOffline(OfflineMessage{ID: uuid.NewString(), DeliveryID: req.DeliveryID, ClientMsgID: req.ClientMsgID, DeviceID: deviceID, ThreadID: req.ThreadID, Workspace: req.Cwd, Text: req.Text, Model: req.Model, Effort: req.Effort, Sandbox: req.Sandbox, ApprovalPolicy: req.ApprovalPolicy, ProviderID: req.ProviderID, Mode: req.Mode, CollaborationMode: req.CollaborationMode, QueueMode: req.QueueMode, Raw: req.Raw, Steer: req.Steer, ExpectedTurnID: req.ExpectedTurnID, Queue: req.Queue, Attachments: append([]DraftFile(nil), req.Attachments...), Status: "queued"})
+		if err != nil {
+			return SendResult{}, err
+		}
+		receipt.Status, receipt.RemoteStatus, receipt.OfflineID = "queued", "queued", om.ID
+		receipt, err = s.store.upsertReceiptDurable(receipt)
+		if err != nil {
+			return SendResult{}, err
+		}
+		s.hub.broadcast("offline", s.store.listOffline(deviceID))
+		s.hub.broadcast("delivery", receipt)
+		return SendResult{OK: true, Offline: true, Receipt: receipt, ThreadID: req.ThreadID}, nil
+	}
+	tracked := deliveryReceiptsSupported(dev.cachedInfoMap())
+	s.hub.broadcast("delivery", receipt)
 	return s.deliverOnline(ctx, dev, req, receipt, tracked, "")
 }
 
@@ -297,6 +281,37 @@ func previewText(text string, files []DraftFile) string {
 		return "📎 " + files[0].Name
 	}
 	return ""
+}
+
+func remoteDeliveryStatus(raw json.RawMessage) string {
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
+		return ""
+	}
+	var walk func(any) string
+	walk = func(x any) string {
+		switch n := x.(type) {
+		case map[string]any:
+			if st, ok := n["status"].(string); ok {
+				if st == "accepted" || st == "queued" || st == "created" {
+					return st
+				}
+			}
+			for _, child := range n {
+				if st := walk(child); st != "" {
+					return st
+				}
+			}
+		case []any:
+			for _, child := range n {
+				if st := walk(child); st != "" {
+					return st
+				}
+			}
+		}
+		return ""
+	}
+	return walk(v)
 }
 
 func (s *Server) deliverOnline(ctx context.Context, dev *deviceSession, req SendRequest, receipt DeliveryReceipt, tracked bool, offlineItemID string) (SendResult, error) {
@@ -427,7 +442,16 @@ func (s *Server) deliverOnline(ctx context.Context, dev *deviceSession, req Send
 		if req.Effort != "" {
 			params["effort"] = req.Effort
 		}
-		if req.Mode == "plan" {
+		if req.CollaborationMode != nil {
+			params["collaborationMode"] = req.CollaborationMode
+		}
+		if req.QueueMode != nil {
+			params["queueMode"] = req.QueueMode
+		}
+		if req.Raw != nil {
+			params["raw"] = req.Raw
+		}
+		if req.Mode == "plan" && req.CollaborationMode == nil {
 			if req.Model == "" {
 				r := markReceipt("failed", "", threadID, "", "找不到计划模式所需的模型，请选择模型后重试")
 				return SendResult{OK: false, Receipt: r}, errors.New(r.Error)
@@ -535,6 +559,31 @@ func parseTurnID(raw json.RawMessage) string {
 	return res.TurnID
 }
 
+func applyRemoteDeliveryStatus(cur DeliveryReceipt, remoteStatus, threadID, turnID string) DeliveryReceipt {
+	cur.RemoteStatus = remoteStatus
+	if threadID != "" {
+		cur.ThreadID = threadID
+	}
+	if turnID != "" {
+		cur.TurnID = turnID
+	}
+	switch remoteStatus {
+	case "accepted":
+		cur.Status = "confirmed"
+		cur.Error = ""
+	case "created":
+		if cur.Kind == "thread-start" {
+			cur.Status = "pending"
+			cur.RemoteStatus = "created"
+			cur.Error = ""
+		}
+	case "queued":
+		cur.Status = "queued"
+		cur.Error = ""
+	}
+	return cur
+}
+
 // reconcileDelivery queries codexrm/delivery/status and updates the local receipt.
 // It never re-sends user content.
 func (s *Server) reconcileDelivery(ctx context.Context, dev *deviceSession, deliveryID, threadID string) DeliveryReceipt {
@@ -560,7 +609,6 @@ func (s *Server) reconcileDelivery(ctx context.Context, dev *deviceSession, deli
 	if json.Unmarshal(raw, &remote) != nil {
 		return cur
 	}
-	cur.RemoteStatus = remote.Status
 	if remote.ThreadID != "" && cur.ThreadID != "" && remote.ThreadID != cur.ThreadID {
 		cur.Error = "回执会话与投递会话不一致，保持未确认"
 		cur.UpdatedAt = nowMS()
@@ -568,25 +616,7 @@ func (s *Server) reconcileDelivery(ctx context.Context, dev *deviceSession, deli
 		s.hub.broadcast("receipt", saved)
 		return saved
 	}
-	if remote.ThreadID != "" {
-		cur.ThreadID = remote.ThreadID
-	}
-	if remote.TurnID != "" {
-		cur.TurnID = remote.TurnID
-	}
-	switch remote.Status {
-	case "accepted":
-		cur.Status = "confirmed"
-		cur.Error = ""
-	case "created":
-		if cur.Kind == "thread-start" {
-			cur.Status = "confirmed"
-			cur.Error = ""
-		}
-	case "queued":
-		cur.Status = "queued"
-		cur.Error = ""
-	}
+	cur = applyRemoteDeliveryStatus(cur, remote.Status, remote.ThreadID, remote.TurnID)
 	updated := s.store.upsertReceipt(cur)
 	s.hub.broadcast("receipt", updated)
 	return updated
@@ -666,6 +696,33 @@ func sameSendTarget(aThread, aWS, bThread, bWS string) bool {
 	return false
 }
 
+func (s *Server) prepareOfflineDispatch(dev *deviceSession, updated OfflineMessage) (SendRequest, DeliveryReceipt, error) {
+	clientMsgID := updated.ClientMsgID
+	if clientMsgID == "" {
+		clientMsgID = "offline-" + updated.ID
+	}
+	req := SendRequest{
+		ThreadID: updated.ThreadID, Cwd: updated.Workspace, Text: updated.Text,
+		Model: updated.Model, Effort: updated.Effort, Sandbox: updated.Sandbox,
+		ApprovalPolicy: updated.ApprovalPolicy, ProviderID: updated.ProviderID,
+		Mode: updated.Mode, CollaborationMode: updated.CollaborationMode, QueueMode: updated.QueueMode, Raw: updated.Raw,
+		Steer: updated.Steer, ExpectedTurnID: updated.ExpectedTurnID, Queue: updated.Queue, Attachments: append([]DraftFile(nil), updated.Attachments...),
+		ClientMsgID: clientMsgID, DeliveryID: updated.DeliveryID,
+	}
+	r, found := dev.store.getReceiptByDelivery(updated.DeliveryID)
+	if !found || r.DeliveryID == "" {
+		return SendRequest{}, DeliveryReceipt{}, errors.New("offline receipt is missing")
+	}
+	r.OfflineID = ""
+	r.Status = "pending"
+	r.Kind = "offline-flush"
+	persisted, err := dev.store.upsertReceiptDurable(r)
+	if err != nil {
+		return SendRequest{}, DeliveryReceipt{}, err
+	}
+	return req, persisted, nil
+}
+
 func (dev *deviceSession) flushOfflineQueue() {
 	if !dev.offlineFlushMu.TryLock() {
 		return
@@ -695,27 +752,25 @@ func (dev *deviceSession) flushOfflineQueue() {
 		if !dev.currentState().Online {
 			return
 		}
-		updated, ok := dev.store.updateOffline(next.ID, func(m *OfflineMessage) { m.Status = "sending" })
+		updated, ok, claimErr := dev.store.claimOffline(next.ID)
+		if claimErr != nil {
+			dev.srv.setServerErr(claimErr)
+			return
+		}
 		if !ok {
 			continue
 		}
 		dev.srv.hub.broadcast("offline.queue", dev.store.listOffline(dev.id))
 
-		tracked := false
-		if info := dev.cachedInfoMap(); info != nil {
-			tracked, _ = info["deliveryReceipts"].(bool)
+		tracked := deliveryReceiptsSupported(dev.cachedInfoMap())
+		req, r, prepErr := dev.srv.prepareOfflineDispatch(dev, updated)
+		if prepErr != nil {
+			dev.srv.setServerErr(prepErr)
+			if failed, ok, ferr := dev.store.updateOfflineDurable(updated.ID, func(m *OfflineMessage) { m.Status = "failed"; m.Error = prepErr.Error() }); ferr == nil && ok && failed.Status == "failed" {
+				dev.srv.hub.broadcast("offline.queue", dev.store.listOffline(dev.id))
+			}
+			return
 		}
-		req := SendRequest{
-			ThreadID: updated.ThreadID, Cwd: updated.Workspace, Text: updated.Text,
-			Model: updated.Model, Effort: updated.Effort, Sandbox: updated.Sandbox,
-			ApprovalPolicy: updated.ApprovalPolicy, ProviderID: updated.ProviderID,
-			ClientMsgID: "offline-" + updated.ID, DeliveryID: updated.DeliveryID,
-		}
-		r, _ := dev.store.getReceiptByDelivery(updated.DeliveryID)
-		r.OfflineID = "" // once dispatched to transport, cancel no longer applies
-		r.Status = "pending"
-		r.Kind = "offline-flush"
-		r = dev.store.upsertReceipt(r)
 		dev.srv.hub.broadcast("receipt", r)
 
 		_, err := dev.srv.deliverOnline(dev.ctx, dev, req, r, tracked, updated.ID)
@@ -737,19 +792,30 @@ func (dev *deviceSession) flushOfflineQueue() {
 func (s *Server) cancelOffline(id string) (OfflineMessage, error) {
 	cur, ok := s.store.getOffline(id)
 	if !ok {
-		return OfflineMessage{}, errors.New("待发消息不存在")
+		return OfflineMessage{}, errors.New("offline item not found")
 	}
-	if cur.Status != "queued" && cur.Status != "failed" {
-		return OfflineMessage{}, errors.New("消息已发送或正在发送，无法取消")
+	if cur.Status != "queued" {
+		return OfflineMessage{}, errors.New("offline item is already being sent")
 	}
-	updated, _ := s.store.updateOffline(id, func(m *OfflineMessage) { m.Status = "cancelled" })
+	updated, ok, err := s.store.updateOfflineDurable(id, func(m *OfflineMessage) {
+		if m.Status == "queued" {
+			m.Status = "cancelled"
+		}
+	})
+	if err != nil {
+		return OfflineMessage{}, err
+	}
+	if !ok || updated.Status != "cancelled" {
+		return OfflineMessage{}, errors.New("offline item is already being sent")
+	}
 	if r, found := s.store.getReceiptByDelivery(cur.DeliveryID); found && (r.Status == "queued" || r.Status == "pending") {
-		r.Status = "cancelled"
-		r.Error = "已取消"
-		r.OfflineID = ""
-		updatedR := s.store.upsertReceipt(r)
-		s.hub.broadcast("receipt", updatedR)
+		r.Status, r.RemoteStatus, r.Error, r.OfflineID = "cancelled", "", "cancelled", ""
+		updatedR, err := s.store.upsertReceiptDurable(r)
+		if err != nil {
+			return OfflineMessage{}, err
+		}
+		s.hub.broadcast("delivery", updatedR)
 	}
-	s.hub.broadcast("offline.queue", s.store.listOffline(cur.DeviceID))
+	s.hub.broadcast("offline", s.store.listOffline(cur.DeviceID))
 	return updated, nil
 }

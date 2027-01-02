@@ -1,11 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
 import crypto from 'node:crypto'
-import { spawnSync } from 'node:child_process'
+import { Worker } from 'node:worker_threads'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
@@ -14,6 +13,7 @@ import {
   openAsar,
   patchIndexHtml,
   patchRendererChunkForRemoteClient,
+  patchMessagingRoomViewChunk,
   buildCapnwebIife,
   extractWebviewAsar,
 } from './extract-codex-app.mjs'
@@ -45,10 +45,10 @@ function buildMiniAsar(files) {
     const leaf = parts[parts.length - 1]
     const entry = { size: buf.length, offset: String(offset), unpacked: false }
     if (f.withIntegrity !== false) {
-      const blockSize = 4 * 1024 * 1024
+      const blockSize = f.blockSize ?? 4 * 1024 * 1024
       const blocks = []
       for (let p = 0; p < buf.length; p += blockSize) blocks.push(sha256Hex(buf.subarray(p, p + blockSize)))
-      entry.integrity = { algorithm: 'SHA256', hash: sha256Hex(buf), blockSize, blocks }
+      entry.integrity = { algorithm: 'SHA256', hash: sha256Hex(buf), blockSize, blocks, ...f.integrity }
     }
     node[leaf] = entry
     blocksData.push(buf)
@@ -90,7 +90,7 @@ function makeFixtureAsar(t, mutate) {
   ]
   const built = buildMiniAsar(files)
   const asarBuf = mutate ? mutate(Buffer.from(built.buf), built) : built.buf
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crm-asar-test-'))
+  const dir = fs.mkdtempSync(path.join(HERE, 'crm-asar-test-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const asarPath = path.join(dir, 'webview.asar')
   fs.writeFileSync(asarPath, asarBuf)
@@ -163,6 +163,14 @@ test('patchRendererChunkForRemoteClient enables in-process AppServerManager and 
   assert.throws(() => patchRendererChunkForRemoteClient(marker + ' no anchors here'), /anchor/i)
 })
 
+test('patchMessagingRoomViewChunk removes the remote-only load-error fallback', () => {
+  const input = 'errorFallback:(0,o.jsx)(l.W,{className:"h-full",children:(0,r.jsx)(s.s,{id:"restricted.aeonMessaging.loadError",defaultMessage:"Couldn’t load messages"})})'
+  const out = patchMessagingRoomViewChunk(input)
+  assert.equal(out, 'errorFallback:null')
+  assert.equal(patchMessagingRoomViewChunk('const ok = true'), 'const ok = true')
+  assert.throws(() => patchMessagingRoomViewChunk('restricted.aeonMessaging.loadError'), /anchor/i)
+})
+
 test('extractWebviewAsar streams, verifies SHA256 integrity, patches index and stages shim', (t) => {
   const { asarPath, outDir } = makeFixtureAsar(t)
   const summary = extractWebviewAsar(asarPath, outDir, { includeCapnweb: false, appVersion: '26.1218.102019' })
@@ -200,12 +208,41 @@ test('extractWebviewAsar rejects corrupted archive bytes and traversal paths', (
 
   // Path traversal entry -> refused.
   const evil = buildMiniAsar([{ rel: '..\\evil.txt', data: 'bad' }])
-  const evilDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crm-asar-evil-'))
+  const evilDir = fs.mkdtempSync(path.join(HERE, 'crm-asar-evil-'))
   t.after(() => fs.rmSync(evilDir, { recursive: true, force: true }))
   const evilPath = path.join(evilDir, 'webview.asar')
   fs.writeFileSync(evilPath, evil.buf)
   assert.throws(() => extractWebviewAsar(evilPath, path.join(evilDir, 'out'), { includeCapnweb: false }))
   assert.ok(!fs.existsSync(path.join(evilDir, 'evil.txt')))
+})
+
+test('reject tampered HTML, unsigned files and incorrect ASAR block coverage before writing', (t) => {
+  const { asarPath, outDir } = makeFixtureAsar(t)
+  const extract = () => extractWebviewAsar(asarPath, outDir, { includeCapnweb: false })
+  for (const rel of ['index.html', 'other.html', 'binary.dat']) {
+    const files = [{ rel, data: 'abcdef', blockSize: 3 }]
+    if (rel !== 'index.html') files.push({ rel: 'index.html', data: '<html></html>' })
+    const { buf, dataOffset } = buildMiniAsar(files)
+    buf[dataOffset + 4] ^= 1
+    fs.writeFileSync(asarPath, buf)
+    assert.throws(extract, /integrity file hash/)
+    assert.equal(fs.existsSync(path.join(outDir, rel)), false)
+  }
+  const hash = sha256Hex('abc')
+  for (const [overrides, expected] of [
+    [{ withIntegrity: false }, /integrity algorithm/],
+    [{ integrity: { algorithm: 'unknown' } }, /integrity algorithm/],
+    [{ integrity: { hash } }, /file hash/],
+    [{ integrity: { blockSize: 0 } }, /coverage/],
+    [{ integrity: { blocks: [] } }, /coverage/],
+    [{ integrity: { blocks: [hash] } }, /coverage/],
+    [{ integrity: { blocks: [hash, hash, hash] } }, /coverage/],
+    [{ integrity: { blocks: [hash, hash] } }, /block mismatch/],
+  ]) {
+    fs.writeFileSync(asarPath, buildMiniAsar([{ rel: 'index.html', data: 'abcdef', blockSize: 3, ...overrides }]).buf)
+    assert.throws(extract, expected)
+    assert.equal(fs.existsSync(path.join(outDir, 'index.html')), false)
+  }
 })
 
 test('buildCapnwebIife extracts runtime classes dynamically and exposes working bridge API', () => {
@@ -243,18 +280,22 @@ test('buildCapnwebIife extracts runtime classes dynamically and exposes working 
   // Real webview.asar extraction check when Codex runtime is present on this machine.
   const realAsar = 'E:/code/输入预测/runtime/OpenAI.Codex_26.1218.14179.0/app/resources/webview.asar'
   if (fs.existsSync(realAsar)) {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crm-real-capnweb-'))
+    const dir = fs.mkdtempSync(path.join(HERE, 'crm-real-capnweb-'))
     try {
       extractWebviewAsar(realAsar, dir, { includeCapnweb: true, appVersion: '26.1218.102019' })
       const gen = fs.readFileSync(path.join(dir, 'codexrm', 'capnweb-iife.js'), 'utf8')
       assert.ok(gen.includes('createHostSession') && !gen.includes('SourceMappingURL'))
+      const chunk = path.join(dir, 'assets', 'async', '509236.1786ba97b3.js')
+      if (fs.existsSync(chunk)) {
+        assert.match(fs.readFileSync(chunk, 'utf8'), /globalThis\.__crmSwManagers\[i\]=new s2\(\(\)=>r,"client",globalThis\.CodexRM\.accountOwner\(\)\)/)
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
   }
 })
 
-test('preload-shim.js + generated capnweb-iife.js pass full capnweb RPC contract in main realm', () => {
+test('preload-shim.js + generated capnweb-iife.js pass full capnweb RPC contract in main realm', async () => {
   const root = REPO
   const iifePath = path.join(root, 'build', 'bin', 'desktop', 'webview', 'codexrm', 'capnweb-iife.js')
   const shimPath = path.join(root, 'desktop', 'shim', 'preload-shim.js')
@@ -268,19 +309,18 @@ test('preload-shim.js + generated capnweb-iife.js pass full capnweb RPC contract
     return
   }
 
-  // Run inside a fresh child node process with runInThisContext so MessagePort structured-clone Arrays
-  // share one V8 realm (matching WebView2 window main world).
-  const childSource = buildCapnwebChildTest(iifePath, shimPath)
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crm-shim-e2e-'))
-  try {
-    const scriptFile = path.join(dir, 'run.mjs')
-    fs.writeFileSync(scriptFile, childSource, 'utf8')
-    const r = spawnSync(process.execPath, [scriptFile], { encoding: 'utf8', timeout: 30000 })
-    assert.equal(r.status, 0, 'child capnweb shim E2E failed:\nSTDOUT:\n' + r.stdout + '\nSTDERR:\n' + r.stderr)
-    assert.ok(r.stdout.includes('ALL SHIM CAPNWEB CONTRACT CHECKS PASSED'), r.stdout)
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
+  // The runtime and MessagePort clones must share a single realm.
+  const source = buildCapnwebChildTest(iifePath, shimPath)
+  const worker = new Worker(new URL('data:text/javascript,' + encodeURIComponent(source)))
+  const messages = []
+  worker.on('message', m => messages.push(m))
+  const code = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { void worker.terminate(); reject(new Error('Capnweb test timed out')) }, 30000)
+    worker.on('error', reject)
+    worker.on('exit', code => { clearTimeout(timer); resolve(code) })
+  })
+  assert.equal(code, 0, messages.join('\n'))
+  assert.ok(messages.includes('ALL SHIM CAPNWEB CONTRACT CHECKS PASSED'))
 })
 
 function tSkipNote(msg) {
@@ -290,9 +330,9 @@ function tSkipNote(msg) {
 function buildCapnwebChildTest(iifePath, shimPath) {
   return `
 import fs from 'node:fs'
-import { MessageChannel, MessagePort } from 'node:worker_threads'
+import { MessageChannel, MessagePort, parentPort } from 'node:worker_threads'
 import vm from 'node:vm'
-const out = (m) => fs.writeSync(1, String(m) + '\\n')
+const out = (m) => parentPort.postMessage(String(m))
 globalThis.__log = out
 const iife = fs.readFileSync(${JSON.stringify(iifePath.replace(/\\/g, '/'))}, 'utf8')
 const shim = fs.readFileSync(${JSON.stringify(shimPath.replace(/\\/g, '/'))}, 'utf8')
@@ -306,15 +346,21 @@ function customFetch(input, init) {
   if (url.includes('/persisted-atoms')) return Promise.resolve(new Response(JSON.stringify({ state: { 'custom-atom': 42 } }), { status: 200 }))
   if (url.includes('/rpc')) {
     const body = JSON.parse(String(init.body || '{}'))
+    if (body.method === 'thread/read') {
+      return Promise.resolve(Response.json({ ok: false, error: { code: -32098, message: 'unknown', data: { ambiguous: true } } }))
+    }
     if (body.method === 'account/gatewayOAuth/read') {
       return Promise.resolve(new Response(JSON.stringify({ ok: false, error: { code: -32601, message: 'not implemented' } }), { status: 200 }))
     }
     return new Promise(resolve => setTimeout(() => resolve(new Response(JSON.stringify({ ok: true, result: { data: [{ id: 't1' }], nextCursor: null } }), { status: 200 })), 10))
   }
+  if (url.includes('/create-paths')) return Promise.resolve(Response.json({ok:true,result:{cwd:'/work'}}))
+  if (url.includes('/workspaces')) return Promise.resolve(Response.json({ok:true,result:{workspaces:[{path:'/work'}]}}))
   if (url.includes('/respond')) return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }))
   return Promise.resolve(new Response('{}', { status: 200 }))
 }
-class FakeWS { constructor() { this.readyState = 0 } close() {} send() {} }
+let socket
+class FakeWS { constructor() { socket = this; this.readyState = 0 } close() {} send() {} }
 globalThis.window = globalThis
 globalThis.location = { href: 'http://127.0.0.1:19876/', origin: 'http://127.0.0.1:19876', host: '127.0.0.1:19876', hostname: '127.0.0.1', protocol: 'http:', port: '19876', pathname: '/' }
 globalThis.history = { replaceState() {} }
@@ -377,6 +423,7 @@ try {
   const lr = messages.filter(m => m && m.type === 'mcp-response' && m.message && m.message.id === 502)
   if (lr.length !== 1 || !lr[0].message.result || lr[0].message.result.data[0].id !== 't1') throw new Error('thread/list mcp-response bad: ' + JSON.stringify(lr))
 
+  socket.onmessage({data:JSON.stringify({type:'agent.message',payload:{deviceId:'dev-1',message:{method:'item/commandExecution/requestApproval',id:'ap-1',params:{threadId:'t1'}}}})})
   await svcs.appServer.respond({ hostId: 'local', response: { id: 'ap-1', result: { decision: 'accept' } } })
   if (!fetchCalls.some(u => u.includes('/respond'))) throw new Error('respond not sent to backend')
 
@@ -387,6 +434,41 @@ try {
 
   const wr = await svcs.workspaceRoots.read('k')
   if (!wr || !Array.isArray(wr.roots) || wr.roots.length === 0 || typeof svcs.workspaceRoots.cancel !== 'function') throw new Error('workspaceRoots invalid')
+  const dirs = svcs.projectlessThreads.createPaths({directoryName: 'project'})
+  const wsPaths = await dirs.wait()
+  dirs[Symbol.dispose]()
+  if (wsPaths.cwd !== '/work') throw new Error('workspace task did not resolve through CapnWeb')
+  const nativeCalls = []
+  globalThis.__crmSwManagers = {local: {
+    subscribe(opts) {
+      if (opts.type !== 'conversation') throw new Error('unexpected subscription')
+      opts.listener({type: 'reset', value: {turns: []}})
+      return {
+        setHistoryViewport(ids) {nativeCalls.push(['viewport', ...ids])},
+        expandTurn(id) {nativeCalls.push(['expand', id])},
+        collapseTurn(id) {nativeCalls.push(['collapse', id])},
+        setItemDetailsOpen(t, id) {nativeCalls.push(['details', t, id])},
+        unsubscribe() {nativeCalls.push(['disposed'])}
+      }
+    },
+    getTurnCoordinator() {return {sendMessage(e) {return e.text}}},
+  }}
+  const mr = await svcs.appServerManagers.openAccount('local')
+  const events = []
+  const lease = await mr.subscribe({type:'conversation', key:{hostId:'local',threadId:'t1'}, listener: e=>{events.push(e)}})
+  await lease.setHistoryViewport(['turn'])
+  await lease.expandTurn('turn')
+  await lease.collapseTurn('turn')
+  await lease.setItemDetailsOpen('turn','file',true)
+  await lease.unsubscribe()
+  if (events[0]?.type !== 'reset' || nativeCalls.map(a=>a[0]).join(',') !== 'viewport,expand,collapse,details,disposed') throw new Error('broken transcript lease')
+  const coordinator = await mr.getTurnCoordinator()
+  if (await coordinator.sendMessage({text:'test'}) !== 'test') throw new Error('broken turn coordinator')
+  let failure
+  try { await mr.request({method:'thread/read',params:{threadId:'t1'}}) } catch (err) {failure = err}
+  if (failure?.code !== -32098 || !failure.data?.ambiguous) throw new Error('manager error lost in transit: ' + failure)
+  const quota = await mr.request({method:'account/rateLimits/read'})
+  if (quota.rateLimitsByLimitId.codex.limitId !== 'codex') throw new Error('bad quota response')
   const dh = await svcs.executionHosts.getDefaultHost()
   if (!dh || dh.id !== 'local') throw new Error('defaultHost invalid')
   const sentry = await svcs.startup.isSentryEnabled()

@@ -57,25 +57,22 @@ function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex')
 }
 
-function verifyIntegrity(entry, chunks) {
+function verifyIntegrity(entry, bytes) {
   const it = entry.integrity
-  if (!it || (it.algorithm && it.algorithm !== 'SHA256')) return
-  const whole = Buffer.concat(chunks.map(c => c.buf))
-  if (Array.isArray(it.blocks) && it.blocks.length > 0) {
-    const bs = Number(it.blockSize) || 4 * 1024 * 1024
-    for (let i = 0; i < it.blocks.length; i++) {
-      const start = i * bs
-      if (start >= whole.length) break
-      const blockBuf = whole.subarray(start, Math.min(start + bs, whole.length))
-      if (sha256Hex(blockBuf).toLowerCase() !== String(it.blocks[i]).toLowerCase()) {
-        throw new Error('ASAR integrity block mismatch at block ' + i)
-      }
-    }
-    return
+  if (!it || it.algorithm !== 'SHA256') throw new Error('Missing or unsupported ASAR integrity algorithm')
+  const valid = hash => typeof hash === 'string' && /^[a-f0-9]{64}$/i.test(hash)
+  if (!valid(it.hash) || sha256Hex(bytes) !== it.hash.toLowerCase()) {
+    throw new Error('ASAR integrity file hash mismatch')
   }
-  if (it.hash) {
-    if (sha256Hex(whole).toLowerCase() !== String(it.hash).toLowerCase()) {
-      throw new Error('ASAR integrity file hash mismatch')
+  const { blockSize, blocks } = it
+  if (!Number.isSafeInteger(blockSize) || blockSize <= 0 || !Array.isArray(blocks) ||
+      blocks.length !== Math.ceil(bytes.length / blockSize)) {
+    throw new Error('Invalid ASAR integrity block coverage')
+  }
+  for (const [i, hash] of blocks.entries()) {
+    const start = i * blockSize
+    if (!valid(hash) || sha256Hex(bytes.subarray(start, start + blockSize)) !== hash.toLowerCase()) {
+      throw new Error('ASAR integrity block mismatch at block ' + i)
     }
   }
 }
@@ -194,15 +191,19 @@ export function extractCapnwebModuleFromFiles(fileContents) {
 }
 
 function readAsarFileRange(archive, entry) {
-  if (entry.offset === undefined) return Buffer.alloc(0)
+  const base = archive.dataOffset + Number(entry.offset)
+  if (!Number.isSafeInteger(entry.size) || entry.size < 0 || !Number.isSafeInteger(base) ||
+      base < archive.dataOffset || base + entry.size > fs.fstatSync(archive.fd).size) {
+    throw new Error('Invalid ASAR entry range')
+  }
   const b = Buffer.alloc(entry.size)
   let pos = 0
-  const base = archive.dataOffset + Number(entry.offset)
   while (pos < entry.size) {
     const n = fs.readSync(archive.fd, b, pos, Math.min(entry.size - pos, 8 * 1024 * 1024), base + pos)
     if (n <= 0) throw new Error('Unexpected EOF reading ASAR entry')
     pos += n
   }
+  verifyIntegrity(entry, b)
   return b
 }
 
@@ -295,9 +296,24 @@ export function patchRendererChunkForRemoteClient(text) {
   if (text.split(mapAnchor).length - 1 !== 1) {
     throw new Error('Renderer AppServerManager registry anchor missing or ambiguous')
   }
+  // The renderer uses its RPC adapter for conversation opening, hydration and
+  // the turn coordinator. The internal manager alone lacks these methods.
+  const hasAdapter = text.includes('class s2 extends p.T') && text.includes('new s2(()=>')
+  if (!hasAdapter && text.includes('class sw extends p.T')) {
+    throw new Error('Renderer conversation RPC adapter anchor missing')
+  }
+  const adapter = hasAdapter ? 'new s2(()=>r,"client",globalThis.CodexRM.accountOwner())' : 'r'
   let out = text.replace(flagAnchor, 'function Y(){return!0}function Q(e,t){let{port1:n,port2:i}')
   out = out.replace(mapAnchor,
-    '(n.set(cH,i,r),globalThis.__crmSwManagers=globalThis.__crmSwManagers||Object.create(null),globalThis.__crmSwManagers[i]=r)')
+    '(n.set(cH,i,r),globalThis.__crmSwManagers=globalThis.__crmSwManagers||Object.create(null),globalThis.__crmSwManagers[i]=' + adapter + ')')
+  return out
+}
+
+export function patchMessagingRoomViewChunk(text) {
+  if (typeof text !== 'string' || !text.includes('restricted.aeonMessaging.loadError')) return text
+  const pattern = /errorFallback:\(0,[A-Za-z_$][\w$]*\.jsx\)\([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*,\{className:"h-full",children:\(0,[A-Za-z_$][\w$]*\.jsx\)\([A-Za-z_$][\w$]*\.s,\{id:"restricted\.aeonMessaging\.loadError",defaultMessage:"[^"]*"\}\)\}\)/
+  const out = text.replace(pattern, 'errorFallback:null')
+  if (out === text) throw new Error('MessagingRoomView load-error fallback anchor missing or ambiguous')
   return out
 }
 
@@ -310,83 +326,42 @@ export function extractWebviewTree(archive, outDir, opts = {}) {
   fs.mkdirSync(outDir, { recursive: true })
   let copied = 0
   let totalBytes = 0
-  const scratch = Buffer.alloc(4 * 1024 * 1024)
   let capnwebChunkMap = null
   const wantCapnweb = opts.includeCapnweb !== false
+  const pendingWrites = []
 
   for (const { rel, entry } of files) {
     if (rel === 'index.html') continue // patched below
     const dest = path.join(outDir, rel.split('/').join(path.sep))
     if (!withinBase(outDir, dest)) throw new Error('Unsafe path in ASAR: ' + rel)
-    fs.mkdirSync(path.dirname(dest), { recursive: true })
 
-    const isHtml = rel.endsWith('.html')
-    if (isHtml) {
-      const buf = readAsarFileRange(archive, entry)
-      let text = buf.toString('utf8')
-      if (rel === 'index.html') text = patchIndexHtml(text, { mainCssHref: mainCssRel, appVersion })
-      fs.writeFileSync(dest, text, 'utf8')
-      copied++
-      totalBytes += entry.size || 0
-      continue
-    }
-
-    // Optional chunk collection for ZG9f while writing to disk (zero extra I/O).
-    const mayHaveCapnweb = wantCapnweb && rel.endsWith('.js') &&
-      rel.startsWith('assets/async/') &&
-      entry.size >= 20000 && entry.size < 22000000
-
-    const outFd = fs.openSync(dest, 'w')
-    const chunks = entry.integrity ? [] : null
-    const capnwebBuf = mayHaveCapnweb ? Buffer.alloc(entry.size) : null
-    try {
-      let pos = 0
-      let chunkIdx = 0
-      const bs = entry.integrity?.blockSize || 4 * 1024 * 1024
-      const base = archive.dataOffset + Number(entry.offset)
-      while (pos < entry.size) {
-        const want = Math.min(scratch.length, entry.size - pos)
-        const n = fs.readSync(archive.fd, scratch, 0, want, base + pos)
-        if (n <= 0) throw new Error('Unexpected EOF in ASAR entry ' + rel)
-        fs.writeSync(outFd, scratch, 0, n)
-        if (chunks) chunks.push({ start: pos, end: pos + n, buf: Buffer.from(scratch.subarray(0, n)) })
-        if (capnwebBuf) scratch.copy(capnwebBuf, pos, 0, n)
-        pos += n
-        void chunkIdx
-        void bs
+    // Validate the original bytes before decoding, patching or writing any entry.
+    let bytes = readAsarFileRange(archive, entry)
+    if (rel.endsWith('.js')) {
+      let text = bytes.toString('utf8')
+      if (wantCapnweb && rel.startsWith('assets/') &&
+          text.includes('Desktop host did not provide its AppServerManager service')) {
+        text = patchRendererChunkForRemoteClient(text)
       }
-      if (mayHaveCapnweb && capnwebBuf) {
-        const s = capnwebBuf.toString('utf8')
-        if (!capnwebChunkMap && s.includes('__webpack_modules__') && (s.includes('ZG9f:(function') || s.includes('ZG9f:function') || s.includes('"ZG9f":'))) {
-          capnwebChunkMap = { path: rel, text: s }
-        }
-        void s
+      if (text.includes('AeonMessagingRoomView') && text.includes('restricted.aeonMessaging.loadError')) {
+        text = patchMessagingRoomViewChunk(text)
       }
-    } finally {
-      fs.closeSync(outFd)
+      bytes = Buffer.from(text)
     }
-    if (entry.integrity) verifyIntegrity(entry, chunks)
-    if (mayHaveCapnweb && capnwebBuf) {
-      const s = capnwebBuf.toString('utf8')
-      if (s.indexOf('Desktop host did not provide its AppServerManager service') !== -1) {
-        const patched = patchRendererChunkForRemoteClient(s)
-        if (patched !== s) fs.writeFileSync(dest, patched, 'utf8')
-      }
+    if (wantCapnweb && !capnwebChunkMap && rel.endsWith('.js') && bytes.includes('__webpack_modules__') &&
+        (bytes.includes('ZG9f:(function') || bytes.includes('ZG9f:function') || bytes.includes('"ZG9f":'))) {
+      capnwebChunkMap = { path: rel, text: bytes.toString('utf8') }
     }
+    pendingWrites.push({ dest, bytes })
     copied++
     totalBytes += entry.size || 0
   }
 
-  let indexHtml
   const rawIndexEntry = files.find(f => f.rel === 'index.html')
-  if (rawIndexEntry) {
-    indexHtml = readAsarFileRange(archive, rawIndexEntry.entry).toString('utf8')
-  } else {
-    // Synthetic fixture fallback (e.g. small test archives).
-    indexHtml = '<!doctype html><html><head><meta charset="UTF-8"><title>ChatGPT</title></head><body><div id="root"></div><script type="module" src="/assets/entry.js"></script></body></html>'
-  }
+  if (!rawIndexEntry) throw new Error('Missing ASAR index.html')
+  let indexHtml = readAsarFileRange(archive, rawIndexEntry.entry).toString('utf8')
   indexHtml = patchIndexHtml(indexHtml, { mainCssHref: mainCssRel, appVersion })
-  fs.writeFileSync(path.join(outDir, 'index.html'), indexHtml, 'utf8')
+  pendingWrites.push({ dest: path.join(outDir, 'index.html'), bytes: Buffer.from(indexHtml) })
   copied++
   totalBytes += Buffer.byteLength(indexHtml)
 
@@ -401,7 +376,12 @@ export function extractWebviewTree(archive, outDir, opts = {}) {
     }
     if (!found) throw new Error('Could not locate capnweb module ZG9f in webview.asar chunks')
     const iife = buildCapnwebIife(found.fnSrc)
-    fs.writeFileSync(path.join(bridgeDir, 'capnweb-iife.js'), iife, 'utf8')
+    pendingWrites.push({ dest: path.join(bridgeDir, 'capnweb-iife.js'), bytes: Buffer.from(iife) })
+  }
+
+  for (const { dest, bytes } of pendingWrites) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true })
+    fs.writeFileSync(dest, bytes)
   }
 
   const shimSrcDir = opts.shimSrcDir || path.join(REPO_ROOT, 'desktop', 'shim')

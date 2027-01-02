@@ -5,9 +5,27 @@
   #error Specify AppVersion using package-desktop-setup.ps1.
 #endif
 #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
+#define InstallationsKey "Software\CodexRM.Desktop.Installations"
 #ifndef AppIdOverride
   #define AppIdOverride "CodexRM.Desktop"
+  #define InstallSuffix ""
+  #define PrimaryDesktop
+#else
+  ; The override is also a file name component and a Run value name.
+  #define LowerId LowerCase(AppIdOverride)
+  #if Len(LowerId) < 1 || Len(LowerId) > 80 || LowerId == "codexrm" || LowerId == "codexrm.agent" || LowerId == "codexrm.desktop" || Copy(LowerId, Len(LowerId)) == "."
+    #error Specify a unique Desktop AppIdOverride (1-80 characters).
+  #endif
+  #define IdIndex
+  #sub ValidateIdCharacter
+    #if Pos(Copy(AppIdOverride, IdIndex, 1), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == 0
+      #error AppIdOverride may contain only ASCII letters, digits, dots, hyphens and underscores.
+    #endif
+  #endsub
+  #for {IdIndex = 1; IdIndex <= Len(LowerId); IdIndex++} ValidateIdCharacter
+  #define InstallSuffix " (" + AppIdOverride + ")"
 #endif
+#define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\" + AppIdOverride + "_is1"
 #ifndef StartMenuName
   #define StartMenuName "CodexRM"
 #endif
@@ -17,18 +35,18 @@
 
 [Setup]
 AppId={#AppIdOverride}
-AppName=CodexRM Desktop
+AppName=CodexRM Desktop{#InstallSuffix}
 AppPublisher=CodexRM
 AppVersion={#AppVersion}
-DefaultDirName={localappdata}\CodexRM Desktop
+DefaultDirName={localappdata}\CodexRM Desktop{#InstallSuffix}
 DisableDirPage=no
 DisableProgramGroupPage=yes
-DefaultGroupName=CodexRM Desktop
+DefaultGroupName=CodexRM Desktop{#InstallSuffix}
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
-SetupMutex=CodexRM.Desktop.Setup.{#AppIdOverride}
+SetupMutex=CodexRM.Desktop.Setup.{#LowerCase(AppIdOverride)}
 SetupIconFile=..\..\internal\tray\icon.ico
 UninstallDisplayIcon={app}\bin\CodexRM.exe
 UninstallFilesDir={app}\.desktop-uninstall
@@ -57,11 +75,13 @@ AutoStartDesktop=Start CodexRM Desktop in the notification area when I sign in
 LaunchDesktop=Launch CodexRM Desktop
 MissingRuntime=Microsoft Edge WebView2 Runtime was not detected. Install the runtime before launching CodexRM Desktop.%nhttps://developer.microsoft.com/microsoft-edge/webview2/
 AgentConflict=This directory already contains CodexRM Agent. Choose a different directory for CodexRM Desktop.
+DesktopConflict=This directory or app ID is already in use by another installation.
 CloseDesktop=Please quit CodexRM Desktop and try again.
 chinesesimplified.AutoStartDesktop=登录 Windows 时将 CodexRM Desktop 启动到系统托盘
 chinesesimplified.LaunchDesktop=启动 CodexRM Desktop
 chinesesimplified.MissingRuntime=未检测到 Microsoft Edge WebView2 运行时。请在启动 CodexRM Desktop 前安装运行时。%nhttps://developer.microsoft.com/microsoft-edge/webview2/
 chinesesimplified.AgentConflict=该目录已安装 CodexRM Agent。请为 CodexRM Desktop 选择其他目录。
+chinesesimplified.DesktopConflict=该目录或应用标识已由其他安装占用。
 chinesesimplified.CloseDesktop=请先退出 CodexRM Desktop，然后重试。
 
 [Files]
@@ -71,25 +91,26 @@ Source: "{#DesktopDir}\WebView2Loader.dll"; DestDir: "{app}\bin"; Flags: ignorev
 Source: "{#DesktopDir}\webview\*"; DestDir: "{app}\bin\webview"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{userprograms}\{#StartMenuName}"; Filename: "{app}\bin\CodexRM.exe"; WorkingDir: "{app}"
-Name: "{userdesktop}\{#DesktopName}"; Filename: "{app}\bin\CodexRM.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userprograms}\{#StartMenuName}{#InstallSuffix}"; Filename: "{app}\bin\CodexRM.exe"; WorkingDir: "{app}"
+Name: "{userdesktop}\{#DesktopName}{#InstallSuffix}"; Filename: "{app}\bin\CodexRM.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "CodexRM.Desktop"; ValueData: """{app}\bin\CodexRM.exe"" --hidden-start"; Flags: uninsdeletevalue; Tasks: autostart
-Root: HKCU; Subkey: "{#RunKey}"; ValueName: "CodexRM.Desktop"; Flags: deletevalue; Tasks: not autostart
-Root: HKCU; Subkey: "Software\Classes\codexrm"; ValueType: string; ValueName: ""; ValueData: "URL:CodexRM Protocol"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\codexrm"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\codexrm\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\bin\CodexRM.exe,0"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\codexrm\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\bin\CodexRM.exe"" ""%1"""; Flags: uninsdeletekey
+; Direct launches, shortcuts and Run all resolve the same installation identity.
+Root: HKCU; Subkey: "{#InstallationsKey}"; ValueType: string; ValueName: "{app}\bin"; ValueData: "{#AppIdOverride}"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "{#AppIdOverride}"; ValueData: """{app}\bin\CodexRM.exe"" --hidden-start"; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "{#RunKey}"; ValueName: "{#AppIdOverride}"; Flags: deletevalue; Tasks: not autostart
+#ifdef PrimaryDesktop
+; codexrm:// is a single per-user association. Secondary installs never claim it.
+Root: HKCU; Subkey: "Software\Classes\codexrm"; ValueType: string; ValueName: ""; ValueData: "URL:CodexRM Protocol"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\codexrm"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\codexrm\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\bin\CodexRM.exe,0"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\codexrm\shell"; Flags: uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\codexrm\shell\open"; Flags: uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\codexrm\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\bin\CodexRM.exe"" ""%1"""; Flags: uninsdeletevalue uninsdeletekeyifempty
+#endif
 
 [InstallDelete]
-Type: files; Name: "{userdesktop}\{#DesktopName}.lnk"; Tasks: not desktopicon; Check: IsDesktopUpgrade
-Type: filesandordirs; Name: "{app}\bin\webview"
-
-[UninstallDelete]
-Type: filesandordirs; Name: "{localappdata}\CodexRM-Client"
-Type: filesandordirs; Name: "{app}\bin\webview"
-Type: dirifempty; Name: "{app}\bin"
+Type: files; Name: "{userdesktop}\{#DesktopName}{#InstallSuffix}.lnk"; Tasks: not desktopicon; Check: IsDesktopUpgrade
 
 [Run]
 Filename: "{app}\bin\CodexRM.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchDesktop}"; Flags: postinstall nowait skipifsilent
@@ -127,8 +148,25 @@ begin
 end;
 
 function IsDesktopUpgrade: Boolean;
+var
+  Location: String;
 begin
-  Result := FileExists(ExpandConstant('{app}\bin\CodexRM.exe'));
+  Result := RegQueryStringValue(HKCU, '{#UninstallKey}', 'InstallLocation', Location) and
+    (CompareText(AddBackslash(Location), ExpandConstant('{app}\')) = 0);
+end;
+
+function HasDesktopConflict: Boolean;
+var
+  Owner: String;
+begin
+  Result := RegQueryStringValue(HKCU, '{#InstallationsKey}', ExpandConstant('{app}\bin'), Owner) and
+            (CompareText(Owner, '{#AppIdOverride}') <> 0);
+  if Result or IsDesktopUpgrade then Exit;
+  { Never overwrite a different app's registration or delete its Run value
+    when autostart is unchecked. A second directory needs its own AppId. }
+  Result := RegKeyExists(HKCU, '{#UninstallKey}') or RegValueExists(HKCU, '{#RunKey}', '{#AppIdOverride}') or
+            FileExists(ExpandConstant('{app}\bin\CodexRM.exe')) or
+            DirExists(ExpandConstant('{app}\.desktop-uninstall'));
 end;
 
 function GetWindowThreadProcessId(Wnd: HWND; var ProcessId: Cardinal): Cardinal;
@@ -141,7 +179,7 @@ function WaitForSingleObject(Process: THandle; Timeout: Cardinal): Cardinal;
   external 'WaitForSingleObject@kernel32.dll stdcall';
 function CloseHandle(Handle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
-function FindWindowEx(Parent, After: HWND; ClassName, WindowName: String): HWND;
+function FindWindowEx(Parent, After: HWND; ClassName: String; WindowName: NativeInt): HWND;
   external 'FindWindowExW@user32.dll stdcall';
 
 function StopDesktop: Boolean;
@@ -157,7 +195,7 @@ begin
   PrevWnd := 0;
   Count := 0;
   while Count < 16 do begin
-    Wnd := FindWindowEx(0, PrevWnd, 'CodexRM.Desktop.Window', '');
+    Wnd := FindWindowEx(0, PrevWnd, 'CodexRM.Desktop.Window', 0);
     if Wnd = 0 then Break;
     PrevWnd := Wnd;
     GetWindowThreadProcessId(Wnd, Id);
@@ -190,6 +228,8 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   if HasAgentConflict(ExpandConstant('{app}')) then
     Result := CustomMessage('AgentConflict')
+  else if HasDesktopConflict then
+    Result := CustomMessage('DesktopConflict')
   else if not StopDesktop then
     Result := CustomMessage('CloseDesktop')
   else
@@ -204,26 +244,13 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  I: Integer;
-  AppDir, ClientDataDir: String;
 begin
-  { Remove all remaining files, WebView2 runtime caches, and empty directories after
-    log removal so uninstall leaves zero files and zero empty directories behind. }
+  { [Files] records individual files, including nested webview assets.
+    RemoveDir succeeds only for empty directories. Client data is never owned. }
   if CurUninstallStep = usPostUninstall then begin
+    RemoveDir(ExpandConstant('{app}\bin\webview'));
+    RemoveDir(ExpandConstant('{app}\bin'));
     RemoveDir(ExpandConstant('{app}\.desktop-uninstall'));
-    AppDir := ExpandConstant('{app}');
-    ClientDataDir := ExpandConstant('{localappdata}\CodexRM-Client');
-    for I := 1 to 12 do begin
-      if DirExists(ClientDataDir) then
-        DelTree(ClientDataDir, True, True, True);
-      if DirExists(AppDir) then
-        DelTree(AppDir, True, True, True);
-      if (not DirExists(ClientDataDir)) and (not DirExists(AppDir)) then
-        Break;
-      Sleep(500);
-    end;
-    RemoveDir(ClientDataDir);
-    RemoveDir(AppDir);
+    RemoveDir(ExpandConstant('{app}'));
   end;
 end;

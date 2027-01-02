@@ -63,11 +63,11 @@ func (r *relayClient) kick() {
 	}
 }
 
-func (r *relayClient) setParked(parked bool) {
+func (r *relayClient) setParkedState(parked bool) (bool, *websocket.Conn) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.closed || r.parked == parked {
-		r.mu.Unlock()
-		return
+		return false, nil
 	}
 	r.parked = parked
 	conn := r.conn
@@ -76,11 +76,16 @@ func (r *relayClient) setParked(parked bool) {
 		r.secureReady = false
 		r.ch = nil
 	}
-	r.mu.Unlock()
-	if parked {
-		if conn != nil {
-			_ = conn.Close()
-		}
+	return true, conn
+}
+
+func (r *relayClient) setParked(parked bool) {
+	changed, conn := r.setParkedState(parked)
+	if !changed {
+		return
+	}
+	if parked && conn != nil {
+		_ = conn.Close()
 	}
 	r.kick()
 	r.dev.recomputeState()
@@ -192,6 +197,97 @@ func lowerASCII(s string) string {
 	return string(b)
 }
 
+func (r *relayClient) setAgentOnline(online bool) bool {
+	r.mu.Lock()
+	wasOnline := r.agentOnline
+	r.agentOnline = online
+	transitionedOnline := online && !wasOnline
+	if !online || transitionedOnline {
+		r.secureReady = false
+		r.ch = nil
+	}
+	r.mu.Unlock()
+	if !online {
+		r.dev.failAllPending(errOffline)
+	}
+	r.dev.recomputeState()
+	return transitionedOnline
+}
+
+func (r *relayClient) renegotiateNoise(ctx context.Context, conn *websocket.Conn, d PairedDevice, sec deviceSecrets) (*securechannel.Channel, error) {
+	key, ok := secureKeyOf(sec.Key)
+	if !ok {
+		return nil, errors.New("device credentials missing")
+	}
+	h, err := securechannel.Handshake(true, d.ClientID, "", key)
+	if err != nil {
+		return nil, err
+	}
+	hello, _, _, err := h.WriteMessage(nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.writeEnvelope(protocol.Envelope{Type: protocol.TypeSecure, Secure: &protocol.SecureFrame{Step: protocol.SecureHello, Data: hello}}); err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	_ = conn.SetReadDeadline(deadline)
+	defer conn.SetReadDeadline(time.Time{})
+	var ch *securechannel.Channel
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var env protocol.Envelope
+		if err := conn.ReadJSON(&env); err != nil {
+			return nil, errors.New("secure channel renegotiation interrupted")
+		}
+		switch env.Type {
+		case protocol.TypePing:
+			if err := r.writeEnvelope(protocol.Envelope{Type: protocol.TypePong, PingID: env.PingID}); err != nil {
+				return nil, err
+			}
+		case protocol.TypeWelcome, protocol.TypeAgentStatus:
+			if env.Status != "connected" {
+				r.setAgentOnline(false)
+				return nil, errOffline
+			}
+		case protocol.TypeSecure:
+			f := env.Secure
+			if f == nil {
+				continue
+			}
+			switch f.Step {
+			case protocol.SecureReply:
+				if ch != nil {
+					continue
+				}
+				_, up, down, rerr := h.ReadMessage(nil, f.Data)
+				if rerr != nil {
+					return nil, errors.New("secure channel authentication failed")
+				}
+				ch = securechannel.InitiatorChannel(up, down)
+				sealed, serr := ch.Seal([]byte("ready"))
+				if serr != nil {
+					return nil, serr
+				}
+				if serr = r.writeEnvelope(protocol.Envelope{Type: protocol.TypeSecure, Secure: &protocol.SecureFrame{Step: protocol.SecureConfirm, Data: sealed}}); serr != nil {
+					return nil, serr
+				}
+			case protocol.SecureConfirm:
+				if ch == nil {
+					continue
+				}
+				plain, oerr := ch.Open(f.Data)
+				if oerr != nil || string(plain) != "ready" {
+					return nil, errors.New("secure channel confirmation failed")
+				}
+				return ch, nil
+			}
+		}
+	}
+}
+
 func (r *relayClient) session(ctx context.Context) error {
 	dev := r.dev
 	d, sec, ok := dev.infoAndSecrets()
@@ -274,9 +370,7 @@ func (r *relayClient) session(ctx context.Context) error {
 				_ = r.writeEnvelope(protocol.Envelope{Type: protocol.TypePong, PingID: env.PingID})
 			case protocol.TypeWelcome, protocol.TypeAgentStatus:
 				online := env.Status == "connected"
-				r.mu.Lock()
-				r.agentOnline = online
-				r.mu.Unlock()
+				r.setAgentOnline(online)
 				if online {
 					if err := sendHello(); err != nil {
 						return err
@@ -371,9 +465,19 @@ func (r *relayClient) session(ctx context.Context) error {
 			continue
 		case protocol.TypeWelcome, protocol.TypeAgentStatus:
 			online := env.Status == "connected"
-			r.mu.Lock()
-			r.agentOnline = online
-			r.mu.Unlock()
+			transitionedOnline := r.setAgentOnline(online)
+			if online && transitionedOnline && d.Secure {
+				fresh, herr := r.renegotiateNoise(sessCtx, conn, d, sec)
+				if herr != nil {
+					return herr
+				}
+				r.mu.Lock()
+				r.ch = fresh
+				r.secureReady = true
+				r.agentOnline = true
+				r.mu.Unlock()
+				dev.onRelayAuthenticated()
+			}
 			dev.recomputeState()
 		case protocol.TypeP2P:
 			if env.P2P != nil {

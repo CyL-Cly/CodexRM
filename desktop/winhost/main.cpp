@@ -15,12 +15,90 @@
 namespace {
 constexpr char version[] = AS_TEXT(DESKTOP_VERSION);
 constexpr wchar_t windowClass[] = L"CodexRM.Desktop.Window";
+constexpr wchar_t senderClass[] = L"CodexRM.Desktop.PairingSender";
+constexpr ULONG_PTR pairMessage = 0x43524D31; // CRM1, cbData is UTF-8 bytes without a terminator.
 constexpr UINT activateInstance = WM_USER + 101;
 constexpr UINT dispatchBridge = WM_APP + 2;
 constexpr UINT shutdownHost = WM_APP + 3;
 constexpr UINT_PTR smokeTimer = 1, backendTimer = 2;
 constexpr COLORREF darkColor = RGB(24, 24, 24);
 constexpr COLORREF lightColor = RGB(250, 250, 250);
+
+wstring instanceScope(const Options& opt) {
+    auto dir = binaryDir() + L"|" + absolute(opt.stateDir());
+    CharLowerBuffW(dir.data(), DWORD(dir.size()));
+    uint64_t hash = 14695981039346656037ull;
+    for (wchar_t ch : dir) { hash ^= uint64_t(ch); hash *= 1099511628211ull; }
+    wchar_t hex[24];
+    swprintf_s(hex, L"%016llx", static_cast<unsigned long long>(hash));
+    return wstring(L"Local\\CodexRM.Desktop.Instance.") + hex;
+}
+
+bool isOwnHostWindow(HWND hwnd, const wchar_t* expectedClass) {
+    wchar_t name[64]{};
+    if (!GetClassNameW(hwnd, name, int(std::size(name))) || wcscmp(name, expectedClass)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return false;
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!process) return false;
+    wchar_t path[32768]{};
+    DWORD n = DWORD(std::size(path));
+    if (!QueryFullProcessImageNameW(process.h, 0, path, &n) ||
+        _wcsicmp(path, (binaryDir() + L"\\CodexRM.exe").c_str())) return false;
+
+    // A different Windows account can launch the same installed binary.
+    struct User { TOKEN_USER info; BYTE sid[SECURITY_MAX_SID_SIZE]; } local{}, remote{};
+    Handle ours, theirs;
+    DWORD bytes = 0;
+    return OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &ours.h) &&
+           OpenProcessToken(process.h, TOKEN_QUERY, &theirs.h) &&
+           GetTokenInformation(ours.h, TokenUser, &local, sizeof local, &bytes) &&
+           GetTokenInformation(theirs.h, TokenUser, &remote, sizeof remote, &bytes) &&
+           EqualSid(local.info.User.Sid, remote.info.User.Sid);
+}
+
+bool sendCopy(HWND target, HWND sender, const COPYDATASTRUCT* data, UINT timeout) {
+    DWORD_PTR result = 0;
+    // Leave sent messages enabled: the receiving host confirms the exact payload
+    // with our short-lived sender window while this call is in progress.
+    return SendMessageTimeoutW(target, WM_COPYDATA, reinterpret_cast<WPARAM>(sender),
+                               reinterpret_cast<LPARAM>(data), SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                               timeout, &result) && result == TRUE;
+}
+
+struct PairSender {
+    HWND target;
+    const string& link;
+
+    static LRESULT CALLBACK procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_NCCREATE) {
+            auto params = reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(params));
+        } else if (msg == WM_COPYDATA) {
+            auto self = reinterpret_cast<PairSender*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            auto data = reinterpret_cast<const COPYDATASTRUCT*>(lp);
+            return self && self->target == reinterpret_cast<HWND>(wp) && data && data->dwData == pairMessage &&
+                   data->lpData && data->cbData == self->link.size() &&
+                   std::memcmp(data->lpData, self->link.data(), data->cbData) == 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    bool forward() {
+        WNDCLASSW cls{};
+        cls.lpfnWndProc = procedure;
+        cls.lpszClassName = senderClass;
+        cls.hInstance = GetModuleHandleW(nullptr);
+        if (!validPairLink(link) || !RegisterClassW(&cls)) return false;
+        HWND sender = CreateWindowExW(0, senderClass, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                      nullptr, cls.hInstance, this);
+        if (!sender) return false;
+        COPYDATASTRUCT data{pairMessage, DWORD(link.size()), const_cast<char*>(link.data())};
+        bool ok = sendCopy(target, sender, &data, 3000);
+        DestroyWindow(sender);
+        return ok;
+    }
+};
 
 bool chinese() { return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE; }
 bool systemDark() {
@@ -72,14 +150,16 @@ class Desktop {
     bool dark = true, focused = false, toTray = true, quitting = false, maximized = false;
     bool reported = false, pageLoaded = false, backendExited = false;
     int exitCode = 0;
-    wstring placementFile;
+    wstring placementFile, scope;
+    UINT64 navigationId = 0;
     Destination page;
     Backend backend;
     shell::Tray tray;
+    ComPtr<ICoreWebView2Environment> environment;
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> web;
     std::deque<Json> pending;
-    wstring pendingPairLink;
+    std::deque<string> pendingPairLinks;
 
     int scale(int n) const { return MulDiv(n, GetDpiForWindow(hwnd), 96); }
     COLORREF background() const { return dark ? darkColor : lightColor; }
@@ -168,6 +248,33 @@ class Desktop {
         if (web) web->PostWebMessageAsJson(wide(json.dump()).c_str());
     }
     void push(const char* name, Obj data) { post(Obj{{"event", name}, {"payload", std::move(data)}}); }
+    bool onShell() const {
+        TaskString source;
+        return web && SUCCEEDED(web->get_Source(&source.p)) && page.allows(source.get());
+    }
+    void deliverPairLinks() {
+        if (quitting || navigationId || !pageLoaded || pendingPairLinks.empty() || !onShell()) return;
+        while (!pendingPairLinks.empty()) {
+            const auto& link = pendingPairLinks.front();
+            push("app:deepLink", {{"url", link}});
+            // The currently shipped overlay listens for the original event.
+            push("deep:link", {{"input", link}});
+            pendingPairLinks.pop_front();
+        }
+    }
+    LRESULT acceptPairLink(HWND sender, const COPYDATASTRUCT* data) {
+        if (quitting || scope.empty() || !data || data->dwData != pairMessage || !data->lpData ||
+            !data->cbData || data->cbData > maxPairLinkBytes || pendingPairLinks.size() >= 16) return FALSE;
+        std::string_view link(static_cast<const char*>(data->lpData), data->cbData);
+        // wParam alone is not proof of origin. Require the same user's sender
+        // executable and confirmation of these bytes for this destination.
+        if (!validPairLink(link) || !isOwnHostWindow(sender, senderClass) ||
+            !sendCopy(sender, hwnd, data, 750)) return FALSE;
+        pendingPairLinks.emplace_back(link);
+        // Return from synchronous IPC before invoking WebView2 on the UI thread.
+        PostMessageW(hwnd, activateInstance, 0, 0);
+        return TRUE;
+    }
     void state() { push("window:state", {{"maximized", zoomed()}, {"focused", focused}}); }
     void trayAction(LPARAM event) {
         UINT cmd;
@@ -299,8 +406,7 @@ class Desktop {
         if (quitting || pending.empty()) return;
         auto msg = std::move(pending.front());
         pending.pop_front();
-        TaskString source;
-        if (!web || FAILED(web->get_Source(&source.p)) || !page.allows(source.get())) return;
+        if (!onShell()) return;
         const auto& id = msg["id"];
         if (id.isObject() || (!id.isString() && !id.isNumber() && id.dump() != "null")) return;
         try {
@@ -326,33 +432,62 @@ class Desktop {
             keys->put_AreBrowserAcceleratorKeysEnabled(opt.devtools);
 
         EventRegistrationToken token{};
-        HRESULT hr = web->add_NavigationStarting(WV_CALLBACK(ICoreWebView2NavigationStartingEventHandler,
+        // WebView2 can start a document request before navigation cancellation.
+        // Suppress it too, without interfering with fetches or asset requests.
+        if (FAILED(web->AddWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT)))
+            return false;
+        HRESULT hr = web->add_WebResourceRequested(WV_CALLBACK(ICoreWebView2WebResourceRequestedEventHandler,
+            [this](auto*, auto* args) {
+                ComPtr<ICoreWebView2WebResourceRequest> request;
+                TaskString uri;
+                if (SUCCEEDED(args->get_Request(request.GetAddressOf())) && SUCCEEDED(request->get_Uri(&uri.p))) {
+                    const auto target = uri.get();
+                    if (page.allows(target) || page.allowsFrame(target)) return S_OK;
+                }
+                ComPtr<ICoreWebView2WebResourceResponse> blocked;
+                HRESULT result = environment->CreateWebResourceResponse(
+                    nullptr, 204, L"No Content", L"Cache-Control: no-store", blocked.GetAddressOf());
+                return FAILED(result) ? result : args->put_Response(blocked.Get());
+            }), &token);
+        if (FAILED(hr)) return false;
+        hr = web->add_NavigationStarting(WV_CALLBACK(ICoreWebView2NavigationStartingEventHandler,
             [this](auto*, auto* args) {
                 args->put_Cancel(TRUE);
                 TaskString uri;
-                if (SUCCEEDED(args->get_Uri(&uri.p)) && page.allows(uri.get())) {
-                    pageLoaded = false;
+                if (SUCCEEDED(args->get_Uri(&uri.p)) && page.allows(uri.get()) &&
+                    SUCCEEDED(args->get_NavigationId(&navigationId))) {
                     pending.clear();
                     args->put_Cancel(FALSE);
                 }
                 return S_OK;
             }), &token);
         if (FAILED(hr)) return false;
+        // A denied redirect leaves the old shell in place. Only forget it
+        // once a new document actually begins replacing it.
+        hr = web->add_ContentLoading(WV_CALLBACK(ICoreWebView2ContentLoadingEventHandler,
+            [this](auto*, auto* args) {
+                UINT64 id = 0;
+                if (SUCCEEDED(args->get_NavigationId(&id)) && id == navigationId) pageLoaded = false;
+                return S_OK;
+            }), &token);
+        if (FAILED(hr)) return false;
         hr = web->add_NavigationCompleted(WV_CALLBACK(ICoreWebView2NavigationCompletedEventHandler,
             [this](auto*, auto* args) {
+                UINT64 id = 0;
+                if (FAILED(args->get_NavigationId(&id)) || id != navigationId) return S_OK;
+                navigationId = 0;
                 BOOL success = FALSE;
-                pageLoaded = SUCCEEDED(args->get_IsSuccess(&success)) && success;
-                if (pageLoaded && !pendingPairLink.empty()) {
-                    push("deep:link", {{"input", utf8(pendingPairLink)}});
-                    pendingPairLink.clear();
-                }
+                pageLoaded = (pageLoaded || (SUCCEEDED(args->get_IsSuccess(&success)) && success)) && onShell();
+                deliverPairLinks();
                 return S_OK;
             }), &token);
         if (FAILED(hr)) return false;
         hr = web->add_FrameNavigationStarting(WV_CALLBACK(ICoreWebView2NavigationStartingEventHandler,
             [this](auto*, auto* args) {
+                args->put_Cancel(TRUE);
                 TaskString uri;
-                args->put_Cancel(FAILED(args->get_Uri(&uri.p)) || !page.allowsFrame(uri.get()));
+                if (SUCCEEDED(args->get_Uri(&uri.p)) && page.allowsFrame(uri.get()))
+                    args->put_Cancel(FALSE);
                 return S_OK;
             }), &token);
         if (FAILED(hr)) return false;
@@ -393,14 +528,24 @@ class Desktop {
         setTheme(dark);
         sizeView();
         if (opt.devtools) web->OpenDevToolsWindow();
-        // The page owns titlebar mousedown and double-click. A second injected
-        // listener would post another drag and consume the maximize gesture.
-        if (opt.report.empty()) {
-            if (FAILED(web->Navigate(page.url.c_str()))) fail("Cannot navigate to the desktop page");
-            return;
-        }
+        // FrameNavigationStarting has no sandbox flags. Only an opaque-origin
+        // child may run frame content. Cancel renderer-initiated departures
+        // early too, including about:srcdoc which has no network request.
+        wstring script = LR"JS(
+            if (self !== top) {
+                if (self.origin !== 'null') self.stop();
+            } else {
+                self.navigation?.addEventListener('navigate', e => {
+                    if (!e.cancelable) return;
+                    const u = new URL(e.destination.url);
+                    if (u.origin !== location.origin || !['/', '/index.html'].includes(u.pathname))
+                        e.preventDefault();
+                });
+            }
+        )JS";
+        if (!opt.report.empty()) script += L"if (self === top) self.__CODEXRM_SMOKE_TEST__ = true;";
         HRESULT hr = web->AddScriptToExecuteOnDocumentCreated(
-            L"if (window === top) window.__CODEXRM_SMOKE_TEST__ = true;",
+            script.c_str(),
             WV_CALLBACK(ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler,
             [this](HRESULT status, LPCWSTR) {
                 if (!quitting && (FAILED(status) || FAILED(web->Navigate(page.url.c_str()))))
@@ -413,12 +558,13 @@ class Desktop {
         page.set(std::move(url));
         // Apply before the browser process creates its first surface.
         SetEnvironmentVariableW(L"WEBVIEW2_DEFAULT_BACKGROUND_COLOR", L"FF181818");
-        auto profile = opt.userData.empty() ? dataDir() + L"\\WebView2" : opt.userData;
+        auto profile = opt.profileDir();
         if (!ensureDir(profile)) throw std::runtime_error("Cannot create WebView2 profile");
         HRESULT hr = runtime.create(nullptr, profile.c_str(), nullptr,
             WV_CALLBACK(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
             [this](HRESULT result, ICoreWebView2Environment* env) {
                 if (quitting) return S_OK;
+                environment = env;
                 if (FAILED(result) || !env || FAILED(env->CreateCoreWebView2Controller(hwnd,
                     WV_CALLBACK(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
                     [this](HRESULT status, ICoreWebView2Controller* view) {
@@ -511,7 +657,8 @@ class Desktop {
             return 0;
         case Backend::exitedMessage: onBackendExit(); return 0;
         case shell::Tray::message: trayAction(lp); return 0;
-        case activateInstance: show(); return 0;
+        case WM_COPYDATA: return acceptPairLink(reinterpret_cast<HWND>(wp), reinterpret_cast<const COPYDATASTRUCT*>(lp));
+        case activateInstance: show(); deliverPairLinks(); return 0;
         case dispatchBridge: dispatch(); return 0;
         case WM_CLOSE: close(false); return 0;
         case WM_QUERYENDSESSION: savePlacement(); return TRUE;
@@ -536,7 +683,9 @@ class Desktop {
         catch (const std::exception& e) { self->fail(e.what()); return 0; }
     }
 public:
-    Desktop(const Options& o, const Runtime& r) : opt(o), runtime(r), pendingPairLink(o.pairLink) {}
+    Desktop(const Options& o, const Runtime& r, wstring name) : opt(o), runtime(r), scope(std::move(name)) {
+        if (!o.pairLink.empty()) pendingPairLinks.push_back(o.pairLink);
+    }
     ~Desktop() {
         quitting = true;
         tray.remove();
@@ -544,7 +693,10 @@ public:
         web.Reset();
         controller.Reset();
         backend.stop();
-        if (hwnd) DestroyWindow(hwnd);
+        if (hwnd) {
+            if (!scope.empty()) RemovePropW(hwnd, scope.c_str());
+            DestroyWindow(hwnd);
+        }
         if (brush) DeleteObject(brush);
     }
     int run(HINSTANCE instance) {
@@ -565,6 +717,8 @@ public:
                              (work.right+work.left-w)/2, (work.bottom+work.top-h)/2,
                              w, h, nullptr, nullptr, instance, this))
             throw std::runtime_error("Cannot create desktop window");
+        if (!scope.empty() && !SetPropW(hwnd, scope.c_str(), reinterpret_cast<HANDLE>(1)))
+            throw std::runtime_error("Cannot register desktop instance");
         setTheme(true);
         if (opt.persist()) {
             placementFile = opt.stateDir() + L"\\window.json";
@@ -591,32 +745,7 @@ public:
     }
 };
 
-wstring instanceScope() {
-    auto dir = binaryDir();
-    for (auto& ch : dir) ch = wchar_t(towlower(ch));
-    uint64_t hash = 14695981039346656037ull;
-    for (wchar_t ch : dir) { hash ^= uint64_t(ch); hash *= 1099511628211ull; }
-    wchar_t hex[24];
-    swprintf_s(hex, L"%016llx", static_cast<unsigned long long>(hash));
-    return wstring(hex);
-}
-bool isOwnHostWindow(HWND hwnd) {
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (!pid) return false;
-    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-    if (!process) return false;
-    wchar_t path[32768]{};
-    DWORD n = DWORD(std::size(path));
-    if (!QueryFullProcessImageNameW(process.h, 0, path, &n)) return false;
-    wstring expected = binaryDir() + L"\\CodexRM.exe";
-    wstring actual(path, n);
-    for (auto& ch : actual) ch = wchar_t(towlower(ch));
-    for (auto& ch : expected) ch = wchar_t(towlower(ch));
-    return actual == expected;
-}
-bool existingInstance(Handle& mutex) {
-    wstring name = L"Local\\CodexRM.Desktop.Instance." + instanceScope();
+bool existingInstance(Handle& mutex, const wstring& name, const string& link) {
     HANDLE handle = CreateMutexW(nullptr, FALSE, name.c_str());
     bool existing = GetLastError() == ERROR_ALREADY_EXISTS;
     if (!handle) throw std::runtime_error("Cannot create instance mutex");
@@ -625,11 +754,15 @@ bool existingInstance(Handle& mutex) {
     for (int i = 0; i < 40; ++i) {
         HWND prev = nullptr;
         while ((prev = FindWindowExW(nullptr, prev, windowClass, nullptr)) != nullptr) {
-            if (isOwnHostWindow(prev)) {
+            if (GetPropW(prev, name.c_str()) && isOwnHostWindow(prev, windowClass)) {
                 DWORD pid = 0;
                 GetWindowThreadProcessId(prev, &pid);
                 AllowSetForegroundWindow(pid);
-                PostMessageW(prev, activateInstance, 0, 0);
+                if (link.empty()) PostMessageW(prev, activateInstance, 0, 0);
+                else if (!PairSender{prev, link}.forward()) {
+                    PostMessageW(prev, activateInstance, 0, 0);
+                    throw std::runtime_error("Cannot forward pairing link to the running desktop");
+                }
                 return true;
             }
         }
@@ -670,11 +803,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
         if (FAILED(init)) throw std::runtime_error("Cannot initialize COM");
         Handle mutex;
-        if (!opt.multi && existingInstance(mutex)) {
+        const auto scope = opt.multi ? wstring{} : instanceScope(opt);
+        if (!scope.empty() && existingInstance(mutex, scope, opt.pairLink)) {
             if (!opt.report.empty()) throw std::runtime_error("Already running. Use --allow-multi for isolated tests.");
             return 0;
         }
-        Desktop desktop(opt, runtime);
+        Desktop desktop(opt, runtime, scope);
         return desktop.run(instance);
     } catch (const std::exception& error) {
         if (!opt.report.empty()) saveJson(opt.report, Obj{{"ok", false}, {"errors", Json::Array{error.what()}}});

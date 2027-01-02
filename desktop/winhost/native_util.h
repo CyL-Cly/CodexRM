@@ -65,6 +65,20 @@ inline wstring binaryDir() {
     path.resize(n);
     return parent(path);
 }
+// The installer registers the binary directory so that even launching the EXE
+// directly uses the correct profile. Portable and primary builds keep their path.
+inline wstring installationSuffix(const wstring& bin) {
+    wchar_t id[81]{};
+    DWORD bytes = sizeof id;
+    auto status = RegGetValueW(HKEY_CURRENT_USER, L"Software\\CodexRM.Desktop.Installations",
+                               bin.c_str(), RRF_RT_REG_SZ, nullptr, id, &bytes);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return {};
+    if (status != ERROR_SUCCESS || !*id || id[wcslen(id) - 1] == L'.' ||
+        wcsspn(id, L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") != wcslen(id))
+        throw std::runtime_error("Invalid desktop installation identity");
+    if (!_wcsicmp(id, L"CodexRM.Desktop")) return {};
+    return wstring(L".") + id;
+}
 inline wstring dataDir() {
     DWORD n = GetEnvironmentVariableW(L"CODEXRM_CLIENT_DATA_DIR", nullptr, 0);
     if (n > 1) {
@@ -78,7 +92,7 @@ inline wstring dataDir() {
     TaskString path;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &path.p)))
         throw std::runtime_error("Cannot locate LocalAppData");
-    return path.get() + L"\\CodexRM-Client";
+    return path.get() + L"\\CodexRM-Client" + installationSuffix(binaryDir());
 }
 inline bool ensureDir(const wstring& path) {
     int result = SHCreateDirectoryExW(nullptr, path.c_str(), nullptr);
@@ -110,14 +124,30 @@ inline Json readPlacement(const wstring& path) {
     return {};
 }
 
+constexpr size_t maxPairLinkBytes = 8192;
+inline bool validPairLink(std::string_view value) {
+    constexpr std::string_view scheme = "codexrm://";
+    if (value.size() <= scheme.size() || value.size() > maxPairLinkBytes ||
+        _strnicmp(value.data(), scheme.data(), scheme.size()) != 0) return false;
+    for (unsigned char ch : value)
+        if (ch <= 0x20 || ch == 0x7f || ch == '"' || ch == '\\') return false;
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), int(value.size()), nullptr, 0) > 0;
+}
+
 struct Options {
-    wstring backend, webDir, userData, config, report, url, pairLink;
+    wstring backend, webDir, userData, config, report, url;
+    string pairLink;
     bool mock = false, devtools = false, noTray = false, hidden = false, multi = false, version = false;
 
+    void setPairLink(std::wstring_view value) {
+        if (value.size() > maxPairLinkBytes) return;
+        auto link = utf8(value);
+        if (validPairLink(link)) pairLink = std::move(link);
+    }
     void parse(int argc, LPWSTR* argv) {
         for (int i = 1; i < argc; ++i) {
             wstring flag = argv[i];
-            if (flag.rfind(L"codexrm://", 0) == 0 || flag.rfind(L"CODEXRM://", 0) == 0) { pairLink = flag; continue; }
+            if (flag.find(L':') != flag.npos) { setPairLink(flag); continue; }
             if (flag == L"--mock") mock = true;
             else if (flag == L"--no-tray") noTray = true;
             else if (flag == L"--devtools") devtools = true;
@@ -132,16 +162,23 @@ struct Options {
                 else if (flag == L"--config") config = absolute(argv[i]);
                 else if (flag == L"--smoke-test") report = absolute(argv[i]);
                 else if (flag == L"--url") url = argv[i];
-                else if (flag == L"--pair-link") pairLink = argv[i];
+                else if (flag == L"--pair-link") setPairLink(argv[i]);
                 else throw std::invalid_argument("Unknown option");
             }
         }
     }
     bool persist() const { return url.empty() && report.empty(); }
+    wstring clientDataDir() const {
+        if (!userData.empty()) return userData;
+        if (!config.empty()) return parent(config);
+        return dataDir();
+    }
+    wstring profileDir() const {
+        return userData.empty() ? clientDataDir() + L"\\WebView2" : userData;
+    }
     wstring stateDir() const {
         if (!config.empty()) return parent(config);
-        if (!report.empty() && !userData.empty()) return userData + L"\\.state";
-        return dataDir() + L"\\.state";
+        return clientDataDir() + L"\\.state";
     }
 };
 
@@ -149,46 +186,54 @@ struct Options {
 // and compare the complete scheme + host + effective port, never a URL prefix.
 inline wstring httpOrigin(const wstring& url) {
     size_t start = url.find(L"://");
-    if (start == wstring::npos || url.find_first_of(L"\\\r\n\t") != wstring::npos) return {};
+    if (start == wstring::npos || url.find_first_of(L"\\\r\n\t") != wstring::npos ||
+        url.find(L'\0') != wstring::npos) return {};
     start += 3;
     wstring origin = url.substr(0, url.find_first_of(L"/?#", start));
     if (origin.size() <= start || origin.find_first_of(L" @%\"") != wstring::npos) return {};
     CharLowerBuffW(origin.data(), DWORD(origin.size()));
     bool https = origin.rfind(L"https://", 0) == 0;
     if (!https && origin.rfind(L"http://", 0) != 0) return {};
-    auto port = origin.find_last_of(L':');
-    if (port >= start && (origin.substr(port) == (https ? L":443" : L":80"))) origin.resize(port);
+    auto port = origin.find(L':', origin[start] == L'[' ? origin.find(L']', start) : start);
+    if (port == start) return {};
+    if (port != origin.npos && origin.substr(port) == (https ? L":443" : L":80")) origin.resize(port);
     return origin;
 }
-inline wstring filePath(const wstring& url) {
-    if (_wcsnicmp(url.c_str(), L"file:///", 8)) return {};
-    wstring path(32768, 0);
-    DWORD n = DWORD(path.size());
-    if (FAILED(PathCreateFromUrlW(url.substr(0, url.find_first_of(L"?#")).c_str(), path.data(), &n, 0)))
-        return {};
-    path.resize(n);
-    return absolute(path);
+inline bool loopbackOrigin(const wstring& origin) {
+    if (origin.empty()) return false;
+    auto host = origin.substr(origin.find(L"://") + 3);
+    if (host.empty()) return false;
+    auto port = host.find(L':', host.front() == L'[' ? host.find(L']') : 0);
+    if (port != host.npos) {
+        auto number = host.substr(port + 1);
+        if (number.empty() || number.size() > 5 || number.front() == L'0' ||
+            number.find_first_not_of(L"0123456789") != number.npos || std::stoul(number) > 65535) return false;
+        host.resize(port);
+    }
+    return host == L"127.0.0.1" || host == L"[::1]" || host == L"localhost";
 }
 struct Destination {
-    wstring url, origin, file;
+    wstring url, origin;
     void set(wstring value) {
-        if (!PathIsURLW(value.c_str()) || (value.size() > 1 && value[1] == L':')) {
-            url.resize(32768);
-            DWORD n = DWORD(url.size());
-            if (FAILED(UrlCreateFromPathW(absolute(value).c_str(), url.data(), &n, 0)))
-                throw std::invalid_argument("Invalid local page");
-            url.resize(n);
-        } else url = std::move(value);
+        url = std::move(value);
         origin = httpOrigin(url);
-        file = filePath(url);
-        if (origin.empty() && file.empty()) throw std::invalid_argument("Expected an HTTP(S) URL or local file");
+        if (!loopbackOrigin(origin) || !allows(url))
+            throw std::invalid_argument("Expected the loopback desktop app shell");
+    }
+    // Compare raw paths. Never decode a route, accept a prefix, or grant the
+    // native bridge to a transfer, preview or other API response on this origin.
+    std::wstring_view path(const wstring& candidate) const {
+        if (origin.empty() || httpOrigin(candidate) != origin) return {};
+        auto start = candidate.find_first_of(L"/?#", candidate.find(L"://") + 3);
+        if (start == candidate.npos || candidate[start] != L'/') return L"/";
+        return std::wstring_view(candidate).substr(start, candidate.find_first_of(L"?#", start) - start);
     }
     bool allows(const wstring& candidate) const {
-        if (!origin.empty()) return httpOrigin(candidate) == origin;
-        return !file.empty() && filePath(candidate) == file;
+        auto p = path(candidate);
+        return p == L"/" || p == L"/index.html";
     }
     bool allowsFrame(const wstring& candidate) const {
-        return candidate == L"about:srcdoc" || candidate == L"about:blank" || allows(candidate) ||
-               (!origin.empty() && candidate.rfind(L"blob:" + origin + L"/", 0) == 0);
+        return candidate == L"about:srcdoc" || candidate == L"about:blank" ||
+               path(candidate) == L"/api/client/visualization/frame";
     }
 };

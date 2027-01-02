@@ -3,6 +3,7 @@ package remoteclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -29,19 +30,30 @@ func (s *Server) revocationsPath() string {
 	return filepath.Join(s.stateDir, "pending-revocations.dat")
 }
 
-func (s *Server) loadRevocations() []pendingRevocation {
+func (s *Server) readRevocations() ([]pendingRevocation, error) {
 	raw, err := os.ReadFile(s.revocationsPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return []pendingRevocation{}, nil
+	}
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	plain, err := unprotectSecret(raw)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var list []pendingRevocation
-	if json.Unmarshal(plain, &list) != nil {
-		return nil
+	if err := json.Unmarshal(plain, &list); err != nil {
+		return nil, err
 	}
+	if list == nil {
+		list = []pendingRevocation{}
+	}
+	return list, nil
+}
+
+func (s *Server) loadRevocations() []pendingRevocation {
+	list, _ := s.readRevocations()
 	return list
 }
 
@@ -60,27 +72,38 @@ func (s *Server) saveRevocations(list []pendingRevocation) error {
 	return writeAtomic(s.revocationsPath(), enc, 0600)
 }
 
-func (s *Server) enqueueRevocation(server, token string) {
+func (s *Server) enqueueRevocation(server, secret string) error {
 	server = strings.TrimRight(strings.TrimSpace(server), "/")
-	token = strings.TrimSpace(token)
-	if server == "" || token == "" {
-		return
+	secret = strings.TrimSpace(secret)
+	if server == "" || secret == "" {
+		err := errors.New("invalid revocation target")
+		s.revMu.Lock()
+		s.revocationFailed = true
+		s.revMu.Unlock()
+		return err
 	}
 	s.revMu.Lock()
-	list := s.loadRevocations()
-	found := false
+	defer s.revMu.Unlock()
+	list, err := s.readRevocations()
+	if err != nil {
+		s.revocationFailed = true
+		return err
+	}
 	for _, item := range list {
-		if item.Server == server && item.Token == token {
-			found = true
-			break
+		if item.Server == server && item.Token == secret {
+			return nil
 		}
 	}
-	if !found {
-		list = append(list, pendingRevocation{Server: server, Token: token, AddedAt: nowMS()})
-		_ = s.saveRevocations(list)
+	list = append(list, pendingRevocation{Server: server, Token: secret, AddedAt: nowMS()})
+	if err := s.saveRevocations(list); err != nil {
+		s.revocationFailed = true
+		return err
 	}
-	s.revMu.Unlock()
-	s.kickRevocations()
+	select {
+	case s.revWake <- struct{}{}:
+	default:
+	}
+	return nil
 }
 
 func (s *Server) kickRevocations() {
@@ -110,48 +133,90 @@ func executeRevoke(ctx context.Context, server, token string) revokeResult {
 	if (resp.StatusCode >= 200 && resp.StatusCode < 300) || resp.StatusCode == http.StatusUnauthorized {
 		return revokeResult{Outcome: "done", Status: resp.StatusCode}
 	}
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return revokeResult{Outcome: "wait_for_network", Status: resp.StatusCode}
+	}
 	return revokeResult{Outcome: "failed", Status: resp.StatusCode}
 }
 
 func (s *Server) processRevocations(ctx context.Context) {
 	s.revMu.Lock()
-	list := s.loadRevocations()
+	snapshot, readErr := s.readRevocations()
+	if readErr != nil {
+		s.revocationFailed = true
+		s.revMu.Unlock()
+		return
+	}
+	snapshot = append([]pendingRevocation(nil), snapshot...)
 	s.revMu.Unlock()
-	if len(list) == 0 {
+	if len(snapshot) == 0 {
 		return
 	}
 	now := nowMS()
-	var remaining []pendingRevocation
-	changed := false
-	for _, item := range list {
+	type processed struct {
+		item   pendingRevocation
+		result revokeResult
+	}
+	results := map[string]processed{}
+	for _, item := range snapshot {
 		if item.NextTryAt > now {
-			remaining = append(remaining, item)
 			continue
 		}
 		res := executeRevoke(ctx, item.Server, item.Token)
-		changed = true
-		switch res.Outcome {
-		case "done":
-			continue
-		case "wait_for_network":
+		if res.Outcome == "wait_for_network" {
 			item.Attempts++
-			delaySec := 30 << min(item.Attempts-1, 3) // 30s, 60s, 120s, 240s cap
-			if delaySec > 300 {
-				delaySec = 300
+			delay := 30 << min(item.Attempts-1, 3)
+			if delay > 300 {
+				delay = 300
 			}
-			item.NextTryAt = nowMS() + int64(delaySec)*1000
-			remaining = append(remaining, item)
-		default: // failed
-			s.revMu.Lock()
-			s.revocationFailed = true
-			s.revMu.Unlock()
+			item.NextTryAt = nowMS() + int64(delay)*1000
 		}
+		results[item.Server+"\x00"+item.Token] = processed{item: item, result: res}
 	}
-	if changed {
-		s.revMu.Lock()
-		_ = s.saveRevocations(remaining)
+	if len(results) == 0 {
+		return
+	}
+	s.revMu.Lock()
+	latest, readErr := s.readRevocations()
+	if readErr != nil {
+		s.revocationFailed = true
 		s.revMu.Unlock()
+		return
 	}
+	merged := make([]pendingRevocation, 0, len(latest)+len(results))
+	seen := map[string]bool{}
+	for _, item := range latest {
+		key := item.Server + "\x00" + item.Token
+		if done, ok := results[key]; ok {
+			seen[key] = true
+			if done.result.Outcome == "done" {
+				continue
+			}
+			if done.result.Outcome == "failed" {
+				s.revocationFailed = true
+				continue
+			}
+			item = done.item
+		}
+		merged = append(merged, item)
+	}
+	for key, done := range results {
+		if seen[key] {
+			continue
+		}
+		if done.result.Outcome == "done" {
+			continue
+		}
+		if done.result.Outcome == "failed" {
+			s.revocationFailed = true
+			continue
+		}
+		merged = append(merged, done.item)
+	}
+	if err := s.saveRevocations(merged); err != nil {
+		s.revocationFailed = true
+	}
+	s.revMu.Unlock()
 }
 
 func (s *Server) revocationLoop(ctx context.Context) {

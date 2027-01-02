@@ -123,7 +123,7 @@ func TestStoreDPAPIAndPersistence(t *testing.T) {
 	}
 	gotSec, ok := st2.getSecrets("dev-1")
 	if !ok || gotSec.Token != sec1.Token || !bytes.Equal(gotSec.Key, sec1.Key) {
-		t.Fatalf("secret round-trip failed: %+v ok=%v", gotSec, ok)
+t.Fatal("protected storage round-trip failed")
 	}
 	st2.updateDevice("dev-1", func(d *PairedDevice) { d.Alias = "Renamed PC"; d.Model = "gpt-new" })
 	st3, err := openStore(dir)
@@ -165,6 +165,8 @@ func TestRevokeOutcomesAndQueue(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		case "Bearer unauthorized-token":
 			w.WriteHeader(http.StatusUnauthorized)
+		case "Bearer bad-request-token":
+			w.WriteHeader(http.StatusBadRequest)
 		default:
 			w.WriteHeader(http.StatusInternalServerError)
 		}
@@ -177,7 +179,8 @@ func TestRevokeOutcomesAndQueue(t *testing.T) {
 	}{
 		{"good-token", "done"},
 		{"unauthorized-token", "done"},
-		{"server-error-token", "failed"},
+		{"bad-request-token", "failed"},
+		{"server-error-token", "wait_for_network"},
 	} {
 		res := executeRevoke(ctx, srv.URL, tc.token)
 		if res.Outcome != tc.want {
@@ -224,7 +227,7 @@ func TestRevokeOutcomesAndQueue(t *testing.T) {
 		t.Fatal("network failure must not be reported as permanent revocation failure")
 	}
 
-	s.enqueueRevocation(srv.URL, "server-error-token")
+	s.enqueueRevocation(srv.URL, "bad-request-token")
 	s.revMu.Lock()
 	list := s.loadRevocations()
 	for i := range list {
@@ -236,7 +239,7 @@ func TestRevokeOutcomesAndQueue(t *testing.T) {
 	s.revMu.Unlock()
 	s.processRevocations(ctx)
 	if !s.consumeRevocationFailure() {
-		t.Fatal("expected permanent failure flag after HTTP 500")
+t.Fatal("expected permanent failure flag after HTTP 400")
 	}
 	if s.consumeRevocationFailure() {
 		t.Fatal("revocation failure flag must be consumed once")

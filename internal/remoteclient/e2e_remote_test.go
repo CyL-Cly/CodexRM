@@ -248,7 +248,7 @@ func TestRemoteClientEndToEnd(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(strings.TrimRight(clientSrv.URL(), "/"), "http") + "/api/client/ws"
 	wsDialer := &websocket.Dialer{Subprotocols: []string{"codexrm-client"}, HandshakeTimeout: 10 * time.Second}
 	wsConn, wsResp, err := wsDialer.Dial(wsURL, http.Header{
-		"Authorization": []string{"Bearer " + clientSrv.Token()},
+ "Cookie": []string{sessionCookieName+"="+clientSrv.Token()},
 		"Origin":        []string{strings.TrimRight(clientSrv.URL(), "/")},
 	})
 	if err != nil {

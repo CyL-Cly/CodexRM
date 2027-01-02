@@ -95,8 +95,7 @@ public:
             const auto root = desktopInstallRoot(parent(exe));
             if (!root.empty() && standaloneAgentAbsent()) command += L" --update-dir " + quoteArg(root);
         }
-        const wstring dataRoot = !opt.userData.empty() ? opt.userData : dataDir();
-        command += L" --client-data-dir " + quoteArg(dataRoot);
+        command += L" --client-data-dir " + quoteArg(opt.clientDataDir());
         command += L" --client-state-dir " + quoteArg(stateDir);
         wstring web = opt.webDir.empty() ? binaryDir() + L"\\webview" : opt.webDir;
         command += L" --client-web-dir " + quoteArg(web);

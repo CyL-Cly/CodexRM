@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/CyL-Cly/CodexRM/p2p"
 	"github.com/CyL-Cly/CodexRM/protocol"
 	"github.com/CyL-Cly/CodexRM/securechannel"
@@ -56,7 +58,9 @@ func (a *activeLink) close() {
 }
 
 type negotiation struct {
-	id         string // assigned by server in start.ID
+	mu         sync.Mutex
+	id         string
+	early      []protocol.P2PSignal // assigned by server in start.ID
 	startCh    chan protocol.P2PSignal
 	offerCh    chan protocol.P2PSignal
 	readyCh    chan struct{}
@@ -64,6 +68,33 @@ type negotiation struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	stopReason atomic.Pointer[string]
+}
+
+func (n *negotiation) setID(id string) []protocol.P2PSignal {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.id = id
+	queued := n.early
+	n.early = nil
+	return queued
+}
+
+func (n *negotiation) routeSignal(sig protocol.P2PSignal) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.id == "" {
+		if len(n.early) < 16 {
+			n.early = append(n.early, sig)
+		}
+		return false
+	}
+	return sig.ID == n.id
+}
+
+func (n *negotiation) matches(id string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.id != "" && n.id == id
 }
 
 func (n *negotiation) fail(reason string) {
@@ -98,6 +129,8 @@ type directManager struct {
 	detachTimer      *time.Timer
 	lanAttempting    bool
 	lastLANAttempt   time.Time
+	linkGeneration   uint64
+	natMu            sync.Mutex
 	natSignals       chan protocol.P2PSignal
 
 	negWake chan struct{}
@@ -170,6 +203,15 @@ func (d *directManager) setMode(mode string) {
 		d.kick()
 	}
 	d.dev.recomputeState()
+}
+
+func (d *directManager) retry() {
+	d.mu.Lock()
+	d.lastBeginAt = time.Time{}
+	d.lastLANAttempt = time.Time{}
+	d.lanAttempting = false
+	d.mu.Unlock()
+	d.kick()
 }
 
 func (d *directManager) kick() {
@@ -265,6 +307,7 @@ func (d *directManager) tryIndependentLAN(parentCtx context.Context) {
 	}
 	d.lanAttempting = true
 	d.lastLANAttempt = time.Now()
+	d.attempts++
 	d.mu.Unlock()
 
 	go func() {
@@ -383,7 +426,26 @@ func (d *directManager) runP2PNegotiation(neg *negotiation) {
 		return
 	}
 
-	neg.id = start.ID
+	queuedSignals := neg.setID(start.ID)
+	for _, sig := range queuedSignals {
+		switch sig.Kind {
+		case protocol.P2PKindOffer:
+			select {
+			case neg.offerCh <- sig:
+			default:
+			}
+		case protocol.P2PKindReady:
+			select {
+			case neg.readyCh <- struct{}{}:
+			default:
+			}
+		case protocol.P2PKindActive:
+			select {
+			case neg.activeCh <- struct{}{}:
+			default:
+			}
+		}
+	}
 	if start.ForceRelay {
 		finish("force_relay")
 		return
@@ -517,6 +579,8 @@ func (d *directManager) adoptLink(link *p2p.Link, sessionID string, persistent, 
 	}
 	old := d.current
 	d.current = al
+	d.linkGeneration++
+	generation := d.linkGeneration
 	d.directSuccesses++
 	d.lastDirectReason = ""
 	if d.neg != nil {
@@ -532,15 +596,12 @@ func (d *directManager) adoptLink(link *p2p.Link, sessionID string, persistent, 
 		ms := time.Now().Add(parkDelay).UnixMilli()
 		d.detachAt = &ms
 		d.detachTimer = time.AfterFunc(parkDelay, func() {
-			d.mu.Lock()
-			stillCurrent := d.current == al
-			mode := d.mode
-			if stillCurrent {
-				d.detachAt = nil
-			}
-			d.mu.Unlock()
-			if stillCurrent && mode == "auto" {
-				d.dev.relay.setParked(true)
+			parked, conn := d.parkIfCurrent(al, generation, true)
+			if parked {
+				if conn != nil {
+					_ = conn.Close()
+				}
+				d.dev.relay.kick()
 				d.dev.recomputeState()
 			}
 		})
@@ -615,6 +676,44 @@ func (d *directManager) leaseRenewer(al *activeLink) {
 	}
 }
 
+func (d *directManager) parkIfCurrent(al *activeLink, generation uint64, clearTimer bool) (bool, *websocket.Conn) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.current != al || d.linkGeneration != generation || d.mode != "auto" {
+		return false, nil
+	}
+	if clearTimer {
+		d.detachAt = nil
+		d.detachTimer = nil
+	}
+	return d.dev.relay.setParkedState(true)
+}
+
+func (d *directManager) rescheduleLANDetach(delay time.Duration) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	al := d.current
+	if al == nil || d.mode != "auto" {
+		return
+	}
+	if d.detachTimer != nil {
+		d.detachTimer.Stop()
+	}
+	generation := d.linkGeneration
+	when := time.Now().Add(delay).UnixMilli()
+	d.detachAt = &when
+	d.detachTimer = time.AfterFunc(delay, func() {
+		parked, conn := d.parkIfCurrent(al, generation, true)
+		if parked {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			d.dev.relay.kick()
+			d.dev.recomputeState()
+		}
+	})
+}
+
 func (d *directManager) clearLink(al *activeLink, reason string) {
 	d.mu.Lock()
 	if d.current != al {
@@ -622,6 +721,7 @@ func (d *directManager) clearLink(al *activeLink, reason string) {
 		return
 	}
 	d.current = nil
+	d.linkGeneration++
 	if reason != "" {
 		d.lastDirectReason = reason
 	}
@@ -681,7 +781,7 @@ func (d *directManager) onSignal(sig *protocol.P2PSignal) {
 		d.mu.Lock()
 		neg := d.neg
 		d.mu.Unlock()
-		if neg != nil && neg.id != "" && sig.ID == neg.id {
+		if neg != nil && neg.routeSignal(*sig) {
 			select {
 			case neg.offerCh <- *sig:
 			default:
@@ -691,7 +791,7 @@ func (d *directManager) onSignal(sig *protocol.P2PSignal) {
 		d.mu.Lock()
 		neg := d.neg
 		d.mu.Unlock()
-		if neg != nil && sig.ID == neg.id {
+		if neg != nil && neg.routeSignal(*sig) {
 			select {
 			case neg.readyCh <- struct{}{}:
 			default:
@@ -701,7 +801,7 @@ func (d *directManager) onSignal(sig *protocol.P2PSignal) {
 		d.mu.Lock()
 		neg := d.neg
 		d.mu.Unlock()
-		if neg != nil && sig.ID == neg.id {
+		if neg != nil && neg.routeSignal(*sig) {
 			select {
 			case neg.activeCh <- struct{}{}:
 			default:
@@ -714,7 +814,7 @@ func (d *directManager) onSignal(sig *protocol.P2PSignal) {
 		if cur != nil && sig.ID == cur.sessionID {
 			d.clearLink(cur, "peer_stop")
 		}
-		if neg != nil && sig.ID == neg.id {
+		if neg != nil && neg.matches(sig.ID) {
 			neg.fail("peer_stop")
 		}
 	case protocol.P2PKindBusy:

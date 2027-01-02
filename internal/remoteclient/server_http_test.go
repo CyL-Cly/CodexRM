@@ -92,7 +92,7 @@ func doTestRequest(t *testing.T, method, fullURL string, body []byte, contentTyp
 func TestGuardAuthAndStaticRoutes(t *testing.T) {
 	s := startTestServer(t, Options{})
 	base := strings.TrimRight(s.URL(), "/")
-	bearer := map[string]string{"Authorization": "Bearer " + s.Token()}
+	bearer := map[string]string{"Authorization": "Bearer " + s.Token(), "X-CodexRM-CSRF": "1"}
 
 	// 1. Unauthorized bootstrap -> 401.
 	code, _, _ := doTestRequest(t, "GET", base+"/api/client/bootstrap", nil, "", nil)
@@ -107,7 +107,7 @@ func TestGuardAuthAndStaticRoutes(t *testing.T) {
 	}
 
 	// 3. Wrong token auth -> 401, correct token -> 200 + HttpOnly SameSite cookie.
-	code, _, _ = doTestRequest(t, "POST", base+"/api/client/auth", []byte(`{"token":"wrong"}`), "application/json", nil)
+	code, _, _ = doTestRequest(t, "POST", base+"/api/client/auth", []byte(`{"token":"wrong"}`), "application/json", map[string]string{"Origin":base})
 	if code != http.StatusUnauthorized {
 		t.Fatalf("wrong token auth = %d, want 401", code)
 	}
@@ -117,7 +117,7 @@ func TestGuardAuthAndStaticRoutes(t *testing.T) {
 	}
 	setCookie := strings.Join(hdr.Values("Set-Cookie"), "; ")
 	if !strings.Contains(setCookie, sessionCookieName+"=") || !strings.Contains(strings.ToLower(setCookie), "httponly") || !strings.Contains(strings.ToLower(setCookie), "samesite=strict") {
-		t.Fatalf("session cookie flags wrong: %s", setCookie)
+t.Fatal("session flags wrong")
 	}
 
 	// Cookie auth works without Bearer.

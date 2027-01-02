@@ -1,7 +1,6 @@
 package remoteclient
 
 import (
-	"bytes"
 	"compress/gzip"
 	"io"
 	"io/fs"
@@ -98,49 +97,44 @@ func resolveWebDir(requested string) string {
 func (s *Server) staticHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.WriteHeader(http.StatusMethodNotAllowed)
+			writeMethodNotAllowed(w, http.MethodGet, http.MethodHead)
 			return
 		}
 		upath := r.URL.Path
-		if upath == "" || upath == "/" {
+		if upath == "/" || upath == "/index.html" {
 			s.serveIndex(w, r)
 			return
 		}
 		cleaned := path.Clean("/" + upath)
 		rel := strings.TrimPrefix(cleaned, "/")
-		if strings.Contains(rel, "..") {
+		if rel == "" || strings.Contains(rel, "\\") || strings.HasPrefix(rel, "../") || rel == ".." {
 			http.NotFound(w, r)
 			return
 		}
 		if s.webDir != "" {
-			full := filepath.Join(s.webDir, filepath.FromSlash(rel))
-			if !withinDir(s.webDir, full) {
-				http.NotFound(w, r)
-				return
-			}
-			if fi, err := os.Stat(full); err == nil && !fi.IsDir() {
-				s.serveStaticFile(w, r, full, rel)
-				return
+			root, err := os.OpenRoot(s.webDir)
+			if err == nil {
+				defer root.Close()
+				if fi, err := root.Stat(filepath.ToSlash(rel)); err == nil && !fi.IsDir() {
+					s.serveStaticFile(w, r, root, filepath.ToSlash(rel))
+					return
+				}
 			}
 		}
 		if s.opts.EmbeddedWeb != nil {
-			fsys := s.opts.EmbeddedWeb
-			f, err := fsys.Open(rel)
-			if err == nil {
+			if f, err := s.opts.EmbeddedWeb.Open(rel); err == nil {
 				defer f.Close()
 				if st, serr := f.Stat(); serr == nil && !st.IsDir() {
-					data, rerr := io.ReadAll(f)
-					if rerr == nil {
+					if data, rerr := io.ReadAll(f); rerr == nil {
 						w.Header().Set("Content-Type", mimeForStatic(path.Ext(rel)))
-						w.Header().Set("Cache-Control", "public, max-age=86400")
+						w.Header().Set("X-Content-Type-Options", "nosniff")
 						_, _ = w.Write(data)
 						return
 					}
 				}
 			}
 		}
-		// SPA fallback for non-asset routes (never mask unknown API endpoints with HTML).
-		if !strings.HasPrefix(rel, "api") && !strings.HasPrefix(rel, "assets/") && !strings.HasPrefix(rel, "codexrm/") && !strings.HasPrefix(rel, "_octane/") {
+		if !strings.HasPrefix(rel, "api/") && !strings.HasPrefix(rel, "ws/") && !strings.HasPrefix(rel, "assets/") && !strings.Contains(path.Base(rel), ".") {
 			s.serveIndex(w, r)
 			return
 		}
@@ -160,15 +154,25 @@ func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
 	var data []byte
 	var err error
 	if s.webDir != "" {
-		data, err = os.ReadFile(filepath.Join(s.webDir, "index.html"))
-	}
-	if err != nil || len(data) == 0 {
-		if s.opts.EmbeddedWeb != nil {
-			data, err = fs.ReadFile(s.opts.EmbeddedWeb, "index.html")
+		if root, rootErr := os.OpenRoot(s.webDir); rootErr == nil {
+			f, openErr := root.Open("index.html")
+			if openErr == nil {
+				data, err = io.ReadAll(f)
+				_ = f.Close()
+			} else {
+				err = openErr
+			}
+			_ = root.Close()
+		} else {
+			err = rootErr
 		}
+	}
+	if (err != nil || len(data) == 0) && s.opts.EmbeddedWeb != nil {
+		data, err = fs.ReadFile(s.opts.EmbeddedWeb, "index.html")
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", webviewCSP)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-cache")
 	if err != nil || len(data) == 0 {
 		w.WriteHeader(http.StatusOK)
@@ -187,7 +191,7 @@ func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
 			html = inject + html
 		}
 	}
-	if !strings.Contains(html, `/codexrm/overlay.js`) {
+	if !strings.Contains(html, "/codexrm/overlay.js") {
 		overlayTag := `<script type="module" src="/codexrm/overlay.js"></script>`
 		if idx := strings.Index(html, "</body>"); idx >= 0 {
 			html = html[:idx] + overlayTag + html[idx:]
@@ -198,56 +202,51 @@ func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(html))
 }
 
-func (s *Server) serveStaticFile(w http.ResponseWriter, r *http.Request, full, rel string) {
-	ext := strings.ToLower(filepath.Ext(full))
-	if ext == ".gz" && strings.HasSuffix(strings.ToLower(full), ".codex-gzip") {
-		f, err := os.Open(full)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		defer f.Close()
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			http.Error(w, "gzip error", http.StatusInternalServerError)
+func (s *Server) serveStaticFile(w http.ResponseWriter, r *http.Request, root *os.Root, rel string) {
+	f, err := root.Open(rel)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	lower := strings.ToLower(rel)
+	ext := strings.ToLower(path.Ext(rel))
+	if strings.HasSuffix(lower, ".codex-gzip") {
+		gz, zerr := gzip.NewReader(f)
+		if zerr != nil {
+			http.Error(w, "invalid compressed asset", http.StatusInternalServerError)
 			return
 		}
 		defer gz.Close()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		_, _ = io.Copy(w, gz)
 		return
 	}
-	if strings.HasSuffix(full, ".codex-gzip") {
-		f, err := os.Open(full)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		defer f.Close()
-		gz, err := gzip.NewReader(f)
-		if err == nil {
-			defer gz.Close()
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			_, _ = io.Copy(w, gz)
-			return
-		}
-	}
 	if ext == ".html" {
-		data, err := os.ReadFile(full)
-		if err == nil {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Content-Security-Policy", webviewCSP)
-			w.Header().Set("Cache-Control", "no-cache")
-			_, _ = io.Copy(w, bytes.NewReader(data))
+		data, rerr := io.ReadAll(f)
+		if rerr != nil {
+			http.Error(w, "asset read failed", http.StatusInternalServerError)
 			return
 		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", webviewCSP)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(data)
+		return
 	}
 	w.Header().Set("Content-Type", mimeForStatic(ext))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if strings.HasPrefix(rel, "codexrm/") {
 		w.Header().Set("Cache-Control", "no-cache")
 	} else {
 		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
 	}
-	http.ServeFile(w, r, full)
+	if st, serr := f.Stat(); serr == nil {
+		http.ServeContent(w, r, path.Base(rel), st.ModTime(), f)
+		return
+	}
+	_, _ = io.Copy(w, f)
 }

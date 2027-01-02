@@ -13,11 +13,9 @@ const STATE = {
   offline: [],
   transfers: [],
   inbox: {},
-  presets: [],
   update: null,
   deviceStatuses: {}, // deviceId -> TransportState
   capabilities: {},   // deviceId -> info map
-  threadDeleteCapable: false,
   ui: {
     open: false,
     tab: 'devices',
@@ -33,53 +31,21 @@ const STATE = {
     showPairQr: false,
     qrDataUrl: '',
     qrText: '',
-    models: null,
-    modelsLoading: false,
-    modelQuery: '',
     transportMode: 'auto',
     nat: null,
     natLoading: false,
-    threads: [],
-    threadsCursor: null,
-    threadsCwd: '',
-    threadsArchived: false,
-    threadsLoading: false,
-    threadsCached: false,
-    threadSearch: '',
-    threadPins: new Set(),
-    currentThreadId: '',
-    currentThreadTitle: '',
-    currentThreadWorkspace: '',
-    threadTurns: [],
-    threadReadOnly: false,
-    threadConflict: false,
-    threadLoading: false,
-    composeText: '',
-    composeModel: '',
-    composeEffort: '',
-    composeSandbox: 'workspace-write',
-    composeApproval: 'on-request',
-    composeProvider: '',
-    composeMode: 'default', // default | plan
-    composeSteer: false,
-    composeQueue: false,
-    composeAllowOffline: true,
-    composeExpectedTurnId: '',
-    composeFiles: [], // DraftFile list (staged)
-    composeBusy: false,
-    lastSendInfo: '',
-    stagingBusy: false,
+    workspaceList: null,
+    workspacePath: '',
+    conflict: null,
     toasts: [],
   },
 };
 
-const imageCache = new Map();
 let root = null;
 let dockEl = null;
 let panelEl = null;
 let toastStackEl = null;
 let panelRenderTimer = null;
-let pendingOpenThread = null;
 
 function esc(v) {
   return String(v == null ? '' : v)
@@ -118,8 +84,10 @@ async function api(path, opts = {}) {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(body);
   }
+  const method = opts.method || (body !== undefined ? 'POST' : 'GET');
+  if (/^(POST|PUT|PATCH|DELETE)$/i.test(method)) headers['X-CodexRM-CSRF'] = '1';
   const resp = await window.CodexRM.nativeFetch(path, {
-    method: opts.method || (body !== undefined ? 'POST' : 'GET'),
+    method,
     headers,
     body,
     credentials: 'same-origin',
@@ -127,6 +95,12 @@ async function api(path, opts = {}) {
   let data = null;
   try { data = await resp.json(); } catch (_) { data = { ok: false, error: 'HTTP ' + resp.status }; }
   if (data === null || typeof data !== 'object') data = { ok: false, error: '响应格式异常' };
+  if (!resp.ok) return { ...data, ok: false, status: resp.status };
+  return data;
+}
+
+function checked(data) {
+  if (!data?.ok) throw new Error(data?.error?.message || data?.error || data?.message || '远程操作失败');
   return data;
 }
 
@@ -165,8 +139,148 @@ function playSound(file) {
   } catch (_) {}
 }
 
+// Reply speech is opt-in per click. Only the two controls are persisted.
+const speechKey = 'codexrm:replySpeech';
+const speechRates = [0.75, 1, 1.25, 1.5, 2];
+const speechPrefs = { enabled: true, rate: 1 };
+try {
+  const saved = JSON.parse(window.localStorage.getItem(speechKey));
+  if (typeof saved?.enabled === 'boolean') speechPrefs.enabled = saved.enabled;
+  if (speechRates.includes(saved?.rate)) speechPrefs.rate = saved.rate;
+} catch (_) {} // Storage can be disabled by the host.
+
+let speechJob = null;
+
+function stopSpeech() {
+  const job = speechJob;
+  if (!job) return;
+  speechJob = null; // cancel() can synchronously dispatch callbacks for the old utterance.
+  job.stopWaiting?.();
+  if (job.utterance) {
+    try { job.engine.cancel(); } catch (_) {}
+  }
+  renderDock();
+}
+
+function speechLanguage(text) {
+  const letters = text.slice(0, 1000).replace(/[^\p{L}]/gu, '').slice(0, 500);
+  if (/[\u3040-\u30ff]/.test(letters)) return 'ja';
+  if (/[\uac00-\ud7af]/.test(letters)) return 'ko';
+  if ((letters.match(/[\u3400-\u9fff]/g) || []).length * 4 > letters.length) return 'zh';
+  if (/^[a-z]+$/i.test(letters)) return 'en';
+  return (window.navigator?.language || 'zh').split('-')[0].toLowerCase();
+}
+
+function* speechChunks(text) {
+  // Keep each request short, preferring sentence boundaries and intact UTF-16 pairs.
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(start + 240, text.length);
+    if (end < text.length) {
+      for (let i = end; i > start + 120; i--) {
+        if (/[\s。！？；.!?;]/.test(text[i - 1])) { end = i; break; }
+      }
+      if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+    }
+    const part = text.slice(start, end).trim();
+    if (part) yield part;
+    start = end;
+  }
+}
+
+function speakText(text) {
+  stopSpeech();
+  if (!speechPrefs.enabled) return false;
+  text = String(text || '').trim();
+  if (!text) {
+    toast('没有可朗读的正文', '请选择文字，或打开包含助手回复的页面。', 'info');
+    return false;
+  }
+  const job = { parts: speechChunks(text) };
+  speechJob = job;
+  const fail = (message = '请检查系统朗读服务是否可用。') => {
+    if (speechJob !== job) return;
+    stopSpeech();
+    toast('无法朗读回复', message, 'warn');
+  };
+  function next() {
+    if (speechJob !== job) return;
+    try {
+      const { value, done } = job.parts.next();
+      if (done) {
+        speechJob = null;
+        renderDock();
+        return;
+      }
+      const utterance = new window.SpeechSynthesisUtterance(value);
+      utterance.voice = job.voice;
+      utterance.lang = job.voice.lang;
+      utterance.rate = speechPrefs.rate;
+      utterance.onend = next;
+      utterance.onerror = () => fail();
+      job.utterance = utterance;
+      job.engine.speak(utterance);
+    } catch (_) { fail(); }
+  }
+  function start(waitForVoices) {
+    if (speechJob !== job || job.utterance) return;
+    try {
+      const engine = job.engine;
+      const voices = engine.getVoices();
+      // Chromium may only populate the voice list after the first getVoices().
+      if (!voices.length && waitForVoices && engine.addEventListener) {
+        const retry = () => start(false);
+        const timer = setTimeout(retry, 1500);
+        job.stopWaiting = () => {
+          clearTimeout(timer);
+          engine.removeEventListener?.('voiceschanged', retry);
+          job.stopWaiting = null;
+        };
+        engine.addEventListener('voiceschanged', retry);
+        return;
+      }
+      job.stopWaiting?.();
+      const language = speechLanguage(text);
+      job.voice = voices.find(v => v.localService && v.lang.toLowerCase().split(/[-_]/)[0] === language);
+      if (!job.voice) return fail('系统没有匹配的离线语音，请在系统朗读设置中安装对应语言的语音包。');
+      next();
+    } catch (_) { fail(); }
+  }
+  try {
+    job.engine = window.speechSynthesis;
+    if (!job.engine?.speak || !job.engine.cancel || !window.SpeechSynthesisUtterance) {
+      fail('当前环境不支持系统朗读。');
+    } else {
+      start(true);
+    }
+  } catch (_) { fail(); }
+  if (speechJob === job) renderDock();
+  return speechJob === job;
+}
+
+function selectedOrLatestReply() {
+  const selection = window.getSelection?.();
+  if (selection && !root?.contains(selection.anchorNode) && !root?.contains(selection.focusNode)) {
+    const text = selection.toString().trim();
+    if (text) return text;
+  }
+  const replies = document.querySelectorAll(
+    '[data-local-conversation-final-assistant], [data-chatgpt-assistant-response], [data-message-author-role="assistant"]'
+  );
+  for (let i = replies.length - 1; i >= 0; i--) {
+    const reply = replies[i];
+    if (!reply.getClientRects().length || reply.closest('[aria-hidden="true"], [inert]')) continue;
+    const body = reply.cloneNode(true);
+    body.querySelectorAll('button, pre, img, svg, [hidden], [aria-hidden="true"], [data-markdown-copy="exclude"]').forEach(el => el.remove());
+    body.querySelectorAll('p, li, br, h1, h2, h3, h4, h5, h6').forEach(el => el.after('\n'));
+    return body.textContent.trim();
+  }
+  return '';
+}
+
+Object.assign(window.CodexRM ||= {}, { speakText, stopSpeech });
+
 function activeDeviceEntry() {
-  return STATE.devices.find(d => d.device && d.device.id === STATE.activeDeviceId) || STATE.devices[0] || null;
+  return STATE.devices.find(d => d.device && d.device.id === STATE.activeDeviceId) || null;
 }
 
 function activeDevice() {
@@ -236,7 +350,6 @@ function themeIsLight() {
 const TABS = [
   { id: 'devices', label: '设备' },
   { id: 'transport', label: '链路 / NAT' },
-  { id: 'threads', label: '会话与发送' },
   { id: 'transfers', label: '文件助手' },
   { id: 'queue', label: '回执与离线队列' },
   { id: 'settings', label: '设置' },
@@ -244,6 +357,13 @@ const TABS = [
 
 function mount() {
   if (root) return;
+  if (document.head && !document.querySelector('link[rel~="icon"]')) {
+    const icon = document.createElement('link');
+    icon.rel = 'icon';
+    icon.href = 'data:image/svg+xml,' + encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#3054cc"/><path d="m7 10 6 6-6 6m9 0h9" fill="none" stroke="white" stroke-width="3"/></svg>');
+    document.head.appendChild(icon);
+  }
   root = document.createElement('div');
   root.id = 'codexrm-root';
   if (themeIsLight()) root.classList.add('crm-light');
@@ -257,10 +377,24 @@ function mount() {
   panelEl = root.querySelector('#crm-panel');
   toastStackEl = root.querySelector('#crm-toast-stack');
 
+  dockEl.addEventListener('mousedown', e => {
+    // Preserve the renderer selection until the read button receives its click.
+    if (e.target.closest('[data-dock="speech"]')) e.preventDefault();
+  });
   dockEl.addEventListener('click', onDockClick);
   panelEl.addEventListener('click', onPanelClick);
   panelEl.addEventListener('change', onPanelChange);
+  window.matchMedia?.('(prefers-color-scheme: light)').addEventListener?.('change', () => {
+    if (STATE.prefs.theme !== 'system') return;
+    window.CodexRM.setTheme('system');
+    root.classList.toggle('crm-light', themeIsLight());
+  });
   panelEl.addEventListener('input', onPanelInput);
+  panelEl.addEventListener('paste', e => {
+    if (e.target.dataset.field !== 'pairInput') return;
+    const image = Array.from(e.clipboardData?.files || []).find(f => f.type.startsWith('image/'));
+    if (image) { e.preventDefault(); void decodeQrFromImageFile(image); }
+  });
   panelEl.addEventListener('keydown', e => {
     if (e.key === 'Enter' && e.target && e.target.dataset && e.target.dataset.enterAction) {
       e.preventDefault();
@@ -273,12 +407,18 @@ function mount() {
     openPanel((e.detail && e.detail.panel) || 'devices');
   });
   window.addEventListener('codexrm:close-panel', () => closePanel());
+  window.addEventListener('pagehide', stopOverlayMedia);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) closeQrCamera();
+  });
   window.addEventListener('keydown', e => {
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'R' || e.key === 'r')) {
       e.preventDefault();
       STATE.ui.open ? closePanel() : openPanel(STATE.ui.tab || 'devices');
-    } else if (e.key === 'Escape' && STATE.ui.open) {
-      closePanel();
+    } else if (e.key === 'Escape') {
+      if (qrCamera) { e.preventDefault(); closeQrCamera(); }
+      else if (STATE.ui.open) closePanel();
+      else stopSpeech();
     }
   });
 
@@ -289,16 +429,20 @@ function onDockClick(e) {
   const btn = e.target.closest('button[data-dock]');
   if (!btn) return;
   const k = btn.dataset.dock;
+  if (k === 'speech') {
+    if (speechJob) stopSpeech();
+    else speakText(selectedOrLatestReply());
+    return;
+  }
   if (k === 'toggle-collapse') {
     STATE.ui.dockCollapsed = !STATE.ui.dockCollapsed;
+    if (STATE.ui.dockCollapsed) stopSpeech();
     renderDock();
     return;
   }
   if (k === 'hide-dock') {
     STATE.ui.dockCollapsed = true;
-    STATE.ui.open = false;
-    renderDock();
-    renderPanel();
+    closePanel();
     toast('CodexRM 面板已收起', '按 Ctrl+Shift+R 可随时打开 CodexRM 面板', 'info');
     return;
   }
@@ -312,8 +456,9 @@ function onDockClick(e) {
 }
 
 function openPanel(tab, opts = {}) {
+  closeQrCamera();
   STATE.ui.open = true;
-  if (tab) STATE.ui.tab = tab;
+  STATE.ui.tab = TABS.some(t => t.id === tab) ? tab : 'devices';
   if (opts.wide !== undefined) STATE.ui.wide = opts.wide;
   notice(null, '');
   renderDock();
@@ -322,33 +467,39 @@ function openPanel(tab, opts = {}) {
 }
 
 function closePanel() {
+  stopOverlayMedia();
   STATE.ui.open = false;
   renderDock();
   renderPanel();
 }
 
+function stopOverlayMedia() {
+  closeQrCamera();
+  stopSpeech();
+}
+
+function setActiveDevice(id) {
+  if (STATE.activeDeviceId !== id) stopOverlayMedia();
+  STATE.activeDeviceId = id;
+}
+
 function hydrateAfterOpen() {
   const tab = STATE.ui.tab;
-  if (tab === 'devices') loadModelsIfNeeded();
-  else if (tab === 'transport') { /* status comes from WS + bootstrap */ }
-  else if (tab === 'threads') {
-    if (!STATE.ui.currentThreadId) loadThreads(false);
-    else if (!STATE.ui.threadTurns.length) loadThreadDetail(STATE.ui.currentThreadId, false);
-    loadModelsIfNeeded();
+  if (tab === 'transport' && STATE.activeDeviceId && !STATE.ui.workspaceList) {
+    browseWorkspace().catch(e => toast('工作区读取失败', e.message, 'warn'));
   } else if (tab === 'queue') loadReceiptsAndOffline();
   else if (tab === 'settings') { api('/api/client/update').then(u => { STATE.update = u; updateDynamicSections(); }).catch(() => {}); }
-  else if (tab === 'transfers') { /* live transfers in state */ }
 }
 
 function renderDock() {
   if (!dockEl) return;
   dockEl.classList.toggle('crm-collapsed', STATE.ui.dockCollapsed);
-  if (themeIsLight()) dockEl.classList.add('crm-light'); else dockEl.classList.remove('crm-light');
+  root.classList.toggle('crm-light', themeIsLight());
   const st = deviceStatus(STATE.activeDeviceId);
   const tl = transportLabel(st);
   const dev = activeDevice();
   const devCount = STATE.devices.length;
-  const runningTransfers = STATE.transfers.filter(t => t.status === 'running' || t.status === 'queued').length;
+  const runningTransfers = STATE.transfers.filter(t => t.deviceId === STATE.activeDeviceId && (t.status === 'running' || t.status === 'queued')).length;
   const unconfirmed = STATE.receipts.filter(r => r.status === 'pending' && (!STATE.activeDeviceId || r.deviceId === STATE.activeDeviceId)).length;
   const offlineCount = STATE.offline.filter(o => o.status === 'queued' && (!STATE.activeDeviceId || o.deviceId === STATE.activeDeviceId)).length;
   const dotCls = st.online ? 'ok' : (st.transport === 'connecting' ? 'warn' : 'off');
@@ -364,7 +515,7 @@ function renderDock() {
 
   dockEl.innerHTML = `
     <button data-dock="devices" class="${STATE.ui.open && STATE.ui.tab === 'devices' ? 'crm-active' : ''}" title="多设备切换与配对">
-      <span class="crm-dot ${dotCls}"></span><span class="crm-dock-label">${esc(dev ? dev.alias : '未配对')}</span>
+      <span class="crm-dot ${dotCls}"></span><span class="crm-dock-label">${esc(dev ? dev.alias || dev.agentName : '未配对')}</span>
       <span class="crm-count-pill">${devCount}</span>
     </button>
     <button data-dock="transport" class="${STATE.ui.open && STATE.ui.tab === 'transport' ? 'crm-active' : ''}" title="连接链路与 NAT 诊断">
@@ -372,7 +523,6 @@ function renderDock() {
       ${st.rttMs > 0 ? `<span style="opacity:.8;font-size:11px">${Number(st.rttMs)}ms</span>` : ''}
       ${detachText ? `<span style="font-size:11px;color:var(--crm-amber)">${esc(detachText)}</span>` : ''}
     </button>
-    <button data-dock="threads" class="${STATE.ui.open && STATE.ui.tab === 'threads' ? 'crm-active' : ''}" title="远程会话、提示菜单与模型选择">会话</button>
     <button data-dock="transfers" class="${STATE.ui.open && STATE.ui.tab === 'transfers' ? 'crm-active' : ''}" title="文件传输助手">
       <span class="crm-dock-label">收发</span>
       ${runningTransfers ? `<span class="crm-count-pill">${runningTransfers}</span>` : ''}
@@ -381,6 +531,7 @@ function renderDock() {
       <span class="crm-dock-label">队列</span>
       ${unconfirmed + offlineCount ? `<span class="crm-count-pill">${unconfirmed + offlineCount}</span>` : ''}
     </button>
+    ${speechPrefs.enabled ? `<button data-dock="speech" class="${speechJob ? 'crm-active' : ''}" aria-pressed="${!!speechJob}" title="${speechJob ? '停止朗读' : '朗读选中文字或最新助手回复'}">${speechJob ? '停止朗读' : '朗读回复'}</button>` : ''}
     <button data-dock="settings" class="${STATE.ui.open && STATE.ui.tab === 'settings' ? 'crm-active' : ''}" title="外观、壁纸、声音与更新">设置</button>
     <button data-dock="toggle-collapse" title="收起快捷栏" style="padding:5px 7px">▾</button>
   `;
@@ -399,7 +550,7 @@ function detachCountdownText(st) {
 function renderPanel() {
   if (!panelEl) return;
   panelEl.style.display = STATE.ui.open ? 'flex' : 'none';
-  panelEl.classList.toggle('crm-wide', STATE.ui.wide || (STATE.ui.tab === 'threads' && !!STATE.ui.currentThreadId));
+  panelEl.classList.toggle('crm-wide', STATE.ui.wide);
   if (!STATE.ui.open) return;
 
   const currentTab = TABS.find(t => t.id === STATE.ui.tab) || TABS[0];
@@ -423,9 +574,6 @@ function renderPanel() {
       <span>Ctrl+Shift+R</span>
     </div>
   `;
-  hydrateVisualizations(panelEl);
-  hydrateInlineImages(panelEl);
-  if (STATE.ui.tab === 'devices') updatePairQrPreviewIfNeeded();
 }
 
 function renderHeaderBadge() {
@@ -440,7 +588,6 @@ function renderTabContent() {
   switch (STATE.ui.tab) {
     case 'devices': return noticeHtml + renderDevicesTab();
     case 'transport': return noticeHtml + renderTransportTab();
-    case 'threads': return noticeHtml + renderThreadsTab();
     case 'transfers': return noticeHtml + renderTransfersTab();
     case 'queue': return noticeHtml + renderQueueTab();
     case 'settings': return noticeHtml + renderSettingsTab();
@@ -465,7 +612,7 @@ function scheduleSoftRefresh() {
   if (panelRenderTimer) return;
   panelRenderTimer = setTimeout(() => {
     panelRenderTimer = null;
-    if (!STATE.ui.open) return;
+    if (!STATE.ui.open || panelEl?.querySelector('details[open]') || panelEl?.querySelector('input:focus,textarea:focus,select:focus')) return;
     const scroll = panelEl.querySelector('#crm-panel-body')?.scrollTop || 0;
     renderPanel();
     const body = panelEl.querySelector('#crm-panel-body');
@@ -509,10 +656,9 @@ function renderDevicesTab() {
           <button class="crm-btn crm-xs ${active ? 'crm-primary' : ''}" data-act="switch-device" data-id="${esc(d.id)}">${active ? '当前选中' : '切换到此电脑'}</button>
           <button class="crm-btn crm-xs" data-act="toggle-connect" data-id="${esc(d.id)}">${st.online || st.relayConnected || st.transport === 'connecting' ? '断开' : '连接'}</button>
           <button class="crm-btn crm-xs" data-act="rename-device" data-id="${esc(d.id)}">重命名</button>
-          <button class="crm-btn crm-xs" data-act="open-device-threads" data-id="${esc(d.id)}">查看会话</button>
           <button class="crm-btn crm-xs crm-danger" data-act="remove-device" data-id="${esc(d.id)}" title="撤销该设备在中继上的授权并移除">移除并撤销</button>
         </div>
-        <details style="margin-top:8px" ${active ? '' : ''}>
+        <details style="margin-top:8px">
           <summary style="cursor:pointer;font-size:12px;color:var(--crm-muted)">模型 / 推理强度 / 沙盒默认值</summary>
           <div class="crm-grid2">
             <div>
@@ -596,6 +742,7 @@ function renderDevicesTab() {
         <button class="crm-btn" data-act="pair-preview" ${STATE.ui.pairBusy ? 'disabled' : ''}>解析预览</button>
         <button class="crm-btn" data-act="paste-pair" ${STATE.ui.pairBusy ? 'disabled' : ''}>粘贴剪贴板</button>
         <button class="crm-btn" data-act="scan-qr-file" ${STATE.ui.pairBusy ? 'disabled' : ''}>从二维码图片识别</button>
+        <button class="crm-btn" data-act="scan-qr-camera" aria-haspopup="dialog" ${STATE.ui.pairBusy ? 'disabled' : ''}>摄像头扫码</button>
         <button class="crm-btn crm-primary" data-act="do-pair" ${STATE.ui.pairBusy ? 'disabled' : ''}>${STATE.ui.pairBusy ? '配对加密握手中…' : '配对并连接'}</button>
         <button class="crm-btn crm-ghost" data-act="toggle-pair-qr">${STATE.ui.showPairQr ? '收起二维码' : '显示二维码'}</button>
       </div>
@@ -605,27 +752,69 @@ function renderDevicesTab() {
   `;
 }
 
-function updatePairQrPreviewIfNeeded() {
-  if (STATE.ui.showPairQr && !STATE.ui.qrDataUrl && (STATE.ui.qrText || STATE.ui.pairInput)) {
-    // Do not auto-generate on each keystroke; wait for explicit button or leave blank.
+// ---------- Transport & NAT ----------
+
+async function browseWorkspace(path = '') {
+  const deviceId = STATE.activeDeviceId;
+  if (!deviceId) return;
+  const params = new URLSearchParams(path ? { path } : { rootsOnly: '1' });
+  const seq = STATE.ui.browseSequence = (STATE.ui.browseSequence || 0) + 1;
+  const result = checked(await api(`/api/client/devices/${encodeURIComponent(deviceId)}/fs?${params}`));
+  if (deviceId !== STATE.activeDeviceId || seq !== STATE.ui.browseSequence) return;
+  STATE.ui.workspaceList = result.result || result;
+  STATE.ui.workspacePath = STATE.ui.workspaceList.path || '';
+  renderPanel();
+}
+
+function renderWorkspacePicker() {
+  const page = STATE.ui.workspaceList;
+  const current = STATE.ui.workspacePath;
+  const entries = page?.path ? page.directories : page?.roots;
+  const dirs = (entries || page?.workspacesRaw?.workspaces || []).map(dir =>
+    `<button class="crm-btn crm-xs" data-act="workspace-browse" data-path="${esc(dir.path)}" title="${esc(dir.path)}">${esc(dir.name || dir.path)}</button>`
+  ).join('');
+  return `
+    <div class="crm-card">
+      <div class="crm-card-title">远程工作区
+        <button class="crm-btn crm-xs" data-act="workspace-browse">查看盘符</button>
+      </div>
+      ${page?.manualFallback ? '<div class="crm-sub">目录浏览不可用，可输入电脑上的完整路径。</div>' : ''}
+      ${page?.path ? `<button class="crm-btn crm-xs" data-act="workspace-browse" data-path="${esc(page.parent || '')}">上一级</button>` : ''}
+      <div class="crm-row-tight crm-directories">${dirs}</div>
+      <div class="crm-row">
+        <input class="crm-input" data-field="workspacePath" aria-label="远程工作区" value="${esc(current)}" placeholder="电脑上的完整目录路径">
+        <button class="crm-btn crm-xs crm-primary" data-act="workspace-select">设为默认</button>
+      </div>
+      <div class="crm-sub">保存后重新载入，新对话使用所选目录。</div>
+    </div>`;
+}
+
+async function retryDirect(deviceId) {
+  if (!deviceId || STATE.ui.retrying) return;
+  STATE.ui.retrying = true;
+  renderPanel();
+  const base = `/api/client/devices/${encodeURIComponent(deviceId)}/transport`;
+  try {
+    // A relay-only device must opt into auto mode first. Changing the mode
+    // already wakes the negotiator. In auto mode use the explicit retry flag.
+    const body = deviceStatus(deviceId).mode === 'relay' ? { mode: 'auto' } : { mode: 'auto', retry: true };
+    checked(await api(base, { method: 'POST', body }));
+    toast('正在重新协商直连', '', 'info');
+  } finally {
+    STATE.ui.retrying = false;
+    await refreshBootstrap();
+    renderPanel();
   }
 }
 
-async function loadModelsIfNeeded(force = false) {
-  if (STATE.ui.modelsLoading) return;
-  if (STATE.ui.models && !force) return;
-  const devId = STATE.activeDeviceId || (activeDevice() && activeDevice().id);
-  if (!devId) return;
-  STATE.ui.modelsLoading = true;
-  try {
-    const res = await api(`/api/client/devices/${encodeURIComponent(devId)}/models`);
-    if (res && res.ok) STATE.ui.models = res;
-  } catch (_) {}
-  STATE.ui.modelsLoading = false;
-  if (STATE.ui.open && (STATE.ui.tab === 'threads' || STATE.ui.tab === 'devices')) renderPanel();
+async function verifyOwnership(deviceId, threadId) {
+  const reply = checked(await api(`/api/client/devices/${encodeURIComponent(deviceId)}/rpc`, {
+    method: 'POST', body: { method: 'thread/resume', params: { threadId, excludeTurns: true }, allowCached: false },
+  }));
+  const result = reply.result;
+  return !reply.cached && !reply.readOnly && !reply.conflict && !result?.readOnly && !result?.conflict &&
+    result?.thread?.id === threadId && !result.thread.readOnly && !result.thread.codexrmProviderUnavailable;
 }
-
-// ---------- Transport & NAT ----------
 
 function renderTransportTab() {
   const dev = activeDevice();
@@ -641,7 +830,7 @@ function renderTransportTab() {
     <div class="crm-card crm-accent">
       <div class="crm-card-title"><span>当前链路：${esc(tl.text)}</span><span class="crm-badge ${tl.cls}">${st.online ? '可用' : '未就绪'}</span></div>
       <div class="crm-kv">
-        <div>当前设备</div><div>${esc(dev ? (dev.alias + ' · ' + dev.server) : '未选择设备')}</div>
+        <div>当前设备</div><div>${esc(dev ? ((dev.alias || dev.agentName) + ' · ' + dev.server) : '未选择设备')}</div>
         <div>中继连接</div><div>${st.relayConnected ? '已连接' : '未连接'} ${st.relayParked ? '（已为直连脱钩）' : ''}</div>
         <div>Noise 加密</div><div>${st.secureReady ? '已建立端到端加密通道' : '未就绪'}</div>
         <div>电脑 Agent</div><div>${st.agentOnline ? '在线' : '离线 / 未知'}</div>
@@ -659,7 +848,7 @@ function renderTransportTab() {
       <div class="crm-row">
         <button class="crm-btn crm-xs" data-act="transport-mode" data-mode="auto" ${mode === 'auto' ? 'disabled' : ''}>设为自动直连</button>
         <button class="crm-btn crm-xs" data-act="transport-mode" data-mode="relay" ${mode === 'relay' ? 'disabled' : ''}>强制仅中继</button>
-        <button class="crm-btn crm-xs" data-act="reconnect-direct">重新协商直连</button>
+        <button class="crm-btn crm-xs" data-act="reconnect-direct" ${STATE.ui.retrying || !dev ? 'disabled' : ''}>重试直连</button>
       </div>
     </div>
 
@@ -673,6 +862,7 @@ function renderTransportTab() {
       <div id="crm-nat-result" style="margin-top:10px">${renderNatResult()}</div>
     </div>
 
+    ${dev ? renderWorkspacePicker() : ''}
     <div class="crm-card">
       <div class="crm-card-title">会话被电脑端 Codex 占用？</div>
       <div class="crm-sub">当某个会话正在被电脑上的 Codex 桌面应用写入时，本客户端会自动回退到只读快照查看。需要在此设备继续对话时，可关闭电脑上的 Codex 桌面应用。</div>
@@ -716,532 +906,15 @@ function renderNatResult() {
     (n.reason ? `<div class="crm-sub">诊断说明：${esc(n.reason)}</div>` : '');
 }
 
-// ---------- Threads, Models, Prompts, Visualize, Images ----------
-
-function modelOptionsHtml(selectedModel, query) {
-  const m = STATE.ui.models;
-  if (!m) return `<option value="">默认模型</option>`;
-  const q = (query || '').toLowerCase();
-  let html = `<option value="" ${!selectedModel ? 'selected' : ''}>默认模型</option>`;
-  if (Array.isArray(m.providers)) {
-    for (const p of m.providers) {
-      const models = Array.isArray(p.models) ? p.models : [];
-      const filtered = models.filter(mod => {
-        const label = `${mod.displayName || ''} ${mod.id || mod.model || ''}`.toLowerCase();
-        return !q || label.includes(q) || String(p.name || p.id || '').toLowerCase().includes(q);
-      });
-      if (!filtered.length) continue;
-      html += `<optgroup label="${esc(p.name || p.id || p.runtimeId || 'Provider')}">`;
-      for (const mod of filtered) {
-        if (mod.hidden) continue;
-        const val = mod.id || mod.model || '';
-        html += `<option value="${esc(val)}" ${selectedModel === val ? 'selected' : ''}>${esc(mod.displayName || val)}</option>`;
-      }
-      html += `</optgroup>`;
-    }
-  } else if (Array.isArray(m.data)) {
-    for (const mod of m.data) {
-      const val = mod.id || mod.model || '';
-      html += `<option value="${esc(val)}" ${selectedModel === val ? 'selected' : ''}>${esc(mod.displayName || val)}</option>`;
-    }
-  }
-  return html;
-}
-
-function selectedModelEntry() {
-  const m = STATE.ui.models;
-  const sel = STATE.ui.composeModel;
-  if (!m || !sel) return null;
-  if (Array.isArray(m.providers)) {
-    for (const p of m.providers) {
-      for (const mod of (p.models || [])) {
-        if ((mod.id || mod.model) === sel) return mod;
-      }
-    }
-  } else if (Array.isArray(m.data)) {
-    for (const mod of m.data) if ((mod.id || mod.model) === sel) return mod;
-  }
-  return null;
-}
-
-function effortOptionsHtml() {
-  const mod = selectedModelEntry();
-  let efforts = ['low', 'medium', 'high', 'xhigh'];
-  if (mod && Array.isArray(mod.supportedReasoningEfforts) && mod.supportedReasoningEfforts.length) {
-    efforts = mod.supportedReasoningEfforts.map(e => (typeof e === 'string' ? e : e.reasoningEffort)).filter(Boolean);
-  }
-  return ['', ...efforts].map(v => `<option value="${esc(v)}" ${STATE.ui.composeEffort === v ? 'selected' : ''}>${v || '默认推理强度'}</option>`).join('');
-}
-
-function providerOptionsHtml() {
-  const m = STATE.ui.models;
-  let html = `<option value="" ${!STATE.ui.composeProvider ? 'selected' : ''}>默认模型提供商</option>`;
-  if (m && Array.isArray(m.providers)) {
-    for (const p of m.providers) {
-      const id = p.id || p.runtimeId || '';
-      if (!id) continue;
-      html += `<option value="${esc(id)}" ${STATE.ui.composeProvider === id ? 'selected' : ''}>${esc(p.name || id)}</option>`;
-    }
-  }
-  return html;
-}
-
-function renderThreadsTab() {
-  if (STATE.ui.currentThreadId) return renderThreadDetailView();
-
-  const rows = STATE.ui.threads.map(t => {
-    const tid = t.id || t.threadId || '';
-    const name = t.name || t.title || (t.preview ? String(t.preview).slice(0, 40) : '') || tid.slice(0, 12);
-    const pinned = STATE.ui.threadPins.has(tid);
-    const archived = !!t.archived;
-    const statusType = t.status && t.status.type ? t.status.type : '';
-    return `
-      <div class="crm-thread-row" data-thread-open="${esc(tid)}">
-        <div class="crm-thread-main">
-          <div class="crm-thread-title">${pinned ? '📌 ' : ''}${esc(name)}</div>
-          <div class="crm-thread-preview">${esc(t.preview || t.cwd || '')}</div>
-          <div class="crm-sub">${esc(t.cwd || '')} · ${t.updatedAt ? fmtTime(t.updatedAt) : ''} ${statusType === 'active' ? '· 运行中' : ''}</div>
-        </div>
-        <div class="crm-thread-actions">
-          <button class="crm-btn crm-xs" data-act="thread-pin" data-id="${esc(tid)}" data-pinned="${pinned ? '1' : '0'}" title="置顶/取消置顶">${pinned ? '取消顶' : '置顶'}</button>
-          <button class="crm-btn crm-xs" data-act="thread-rename" data-id="${esc(tid)}" title="重命名">改名</button>
-          <button class="crm-btn crm-xs" data-act="thread-archive" data-id="${esc(tid)}" data-archived="${archived ? '1' : '0'}">${archived ? '取消归档' : '归档'}</button>
-          ${STATE.threadDeleteCapable ? `<button class="crm-btn crm-xs crm-danger" data-act="thread-delete" data-id="${esc(tid)}">永久删除</button>` : ''}
-        </div>
-      </div>
-    `;
-  }).join('');
-
-  return `
-    <div class="crm-card">
-      <div class="crm-card-title"><span>远程会话列表</span><span class="crm-badge ${deviceStatus(STATE.activeDeviceId).online ? 'green' : 'amber'}">${deviceStatus(STATE.activeDeviceId).online ? '在线' : '离线/缓存'}</span></div>
-      <div class="crm-grid2">
-        <div>
-          <label class="crm-label">工作目录过滤 (cwd，可选)</label>
-          <input class="crm-input" id="crm-thread-cwd" data-field="threadsCwd" value="${esc(STATE.ui.threadsCwd)}" placeholder="按项目目录过滤" />
-        </div>
-        <div>
-          <label class="crm-label">关键词搜索（电脑 Agent 索引）</label>
-          <input class="crm-input" id="crm-thread-search" data-field="threadSearch" value="${esc(STATE.ui.threadSearch)}" placeholder="搜索会话标题/内容" />
-        </div>
-      </div>
-      <div class="crm-row-tight">
-        <label class="crm-check"><input type="checkbox" id="crm-thread-archived" data-field="threadsArchived" ${STATE.ui.threadsArchived ? 'checked' : ''} /> 显示已归档会话</label>
-      </div>
-      <div class="crm-row">
-        <button class="crm-btn crm-xs crm-primary" data-act="load-threads">查询会话</button>
-        <button class="crm-btn crm-xs" data-act="new-thread-compose">＋ 新会话</button>
-        <button class="crm-btn crm-xs" data-act="refresh-workspaces">工作区列表</button>
-        ${STATE.ui.threadsCached ? '<span class="crm-badge amber">本地离线缓存</span>' : ''}
-      </div>
-    </div>
-
-    ${renderConflictBanner()}
-
-    <div class="crm-card">
-      <div class="crm-card-title">提示菜单预设</div>
-      <div class="crm-row-tight">
-        ${(STATE.presets || []).map(p => `<button class="crm-btn crm-xs" data-act="apply-preset" data-id="${esc(p.id)}" title="${esc(p.subtitle || '')}">${esc(p.title)}</button>`).join('')}
-      </div>
-      <div class="crm-sub" style="margin-top:6px">点击预设可填入下方输入框或直接打开输入面板编辑；「计划模式」切换 Plan 协作模式，不会立即发送。</div>
-    </div>
-
-    ${renderQuickComposer(false)}
-
-    <div class="crm-card">
-      <div class="crm-card-title"><span>会话列表 (${STATE.ui.threads.length})</span>${STATE.ui.threadsCursor ? '<button class="crm-btn crm-xs" data-act="load-more-threads">加载更多</button>' : ''}</div>
-      <div id="crm-threads-list">${rows || '<div class="crm-empty">点击「查询会话」加载远程电脑上的会话。</div>'}</div>
-    </div>
-  `;
-}
-
-function renderConflictBanner() {
-  if (!STATE.ui.threadConflict) return '';
-  return `
-    <div class="crm-banner warn">
-      <div><b>会话正被电脑端 Codex 桌面应用占用（只读模式）</b></div>
-      <div style="margin-top:4px">当前展示只读快照，不会与电脑端 Codex 争抢写入权。您可以在电脑上切换会话，或点击下方按钮关闭电脑端 Codex 桌面应用后在此继续。</div>
-      <div class="crm-row-tight">
-        <button class="crm-btn crm-xs" data-act="reload-readonly">刷新只读快照</button>
-        <button class="crm-btn crm-xs crm-primary" data-act="close-desktop-codex">关闭桌面 Codex</button>
-        <button class="crm-btn crm-xs crm-ghost" data-act="dismiss-conflict">知道了</button>
-      </div>
-    </div>
-  `;
-}
-
-function renderQuickComposer(inThread) {
-  const filesHtml = STATE.ui.composeFiles.map((f, i) => `
-    <span class="crm-chip">${esc(f.name)} (${fmtBytes(f.size)}) <button class="crm-btn crm-xs crm-ghost" data-act="remove-compose-file" data-idx="${i}" style="padding:0 4px">✕</button></span>
-  `).join('');
-
-  return `
-    <div class="crm-card">
-      <div class="crm-card-title">
-        <span>${inThread ? '在此会话中发送消息' : '发送远程消息 / 新建会话'}</span>
-        ${STATE.ui.composeMode === 'plan' ? '<span class="crm-badge blue">计划模式 Plan</span>' : ''}
-        ${STATE.ui.composeSteer ? '<span class="crm-badge amber">Steer 立即补充</span>' : ''}
-      </div>
-      ${!inThread ? `
-      <div class="crm-grid2">
-        <div>
-          <label class="crm-label">目标会话 ID（留空自动新建会话）</label>
-          <input class="crm-input" data-field="currentThreadTarget" value="${esc(STATE.ui.targetThreadId || '')}" placeholder="留空新建会话" />
-        </div>
-        <div>
-          <label class="crm-label">工作目录 cwd（新建会话时使用）</label>
-          <input class="crm-input" data-field="composeCwd" value="${esc(STATE.ui.composeCwd || '')}" placeholder="默认使用电脑 Agent 工作目录" />
-        </div>
-      </div>` : ''}
-      <label class="crm-label">消息内容</label>
-      <textarea class="crm-input" id="crm-compose-text" data-field="composeText" placeholder="输入要发送给远程 Codex 的指令…（离线时纯文本消息会进入可取消的发送队列）">${esc(STATE.ui.composeText)}</textarea>
-      ${filesHtml ? `<div style="margin-top:4px">${filesHtml}</div>` : ''}
-      <div class="crm-row-tight">
-        <button class="crm-btn crm-xs" data-act="pick-compose-files" ${STATE.ui.stagingBusy ? 'disabled' : ''}>添加附件 (P2P/图片)</button>
-        <button class="crm-btn crm-xs" data-act="open-model-selector">选择模型 / 强度</button>
-        <button class="crm-btn crm-xs ${STATE.ui.composeMode === 'plan' ? 'crm-primary' : ''}" data-act="toggle-plan-mode">计划模式</button>
-      </div>
-      <div class="crm-grid2">
-        <div>
-          <label class="crm-label">模型（按提供商分组）</label>
-          <select class="crm-input" id="crm-compose-model" data-field="composeModel">${modelOptionsHtml(STATE.ui.composeModel, '')}</select>
-        </div>
-        <div>
-          <label class="crm-label">推理强度</label>
-          <select class="crm-input" data-field="composeEffort">${effortOptionsHtml()}</select>
-        </div>
-        <div>
-          <label class="crm-label">沙盒</label>
-          <select class="crm-input" data-field="composeSandbox">
-            ${['workspace-write', 'read-only', 'danger-full-access'].map(v => `<option value="${v}" ${STATE.ui.composeSandbox === v ? 'selected' : ''}>${v}</option>`).join('')}
-          </select>
-        </div>
-        <div>
-          <label class="crm-label">审批策略</label>
-          <select class="crm-input" data-field="composeApproval">
-            ${['on-request', 'on-failure', 'untrusted', 'never'].map(v => `<option value="${v}" ${STATE.ui.composeApproval === v ? 'selected' : ''}>${v}</option>`).join('')}
-          </select>
-        </div>
-      </div>
-      <details style="margin-top:8px">
-        <summary style="cursor:pointer;font-size:12px;color:var(--crm-muted)">更多发送选项（模型提供商、搜索模型、Steer / 队列）</summary>
-        <div class="crm-grid2">
-          <div>
-            <label class="crm-label">模型搜索过滤</label>
-            <input class="crm-input" id="crm-model-search" data-field="modelQuery" value="${esc(STATE.ui.modelQuery)}" placeholder="搜索模型名称…" />
-          </div>
-          <div>
-            <label class="crm-label">模型提供商 (codexrmProvider)</label>
-            <select class="crm-input" data-field="composeProvider">${providerOptionsHtml()}</select>
-          </div>
-        </div>
-        <div id="crm-model-filtered-list" style="margin-top:4px">
-          ${STATE.ui.modelQuery ? `<div class="crm-row-tight">${filteredModelButtonsHtml()}</div>` : ''}
-        </div>
-        <div class="crm-row-tight">
-          <label class="crm-check"><input type="checkbox" data-field="composeSteer" ${STATE.ui.composeSteer ? 'checked' : ''} /> Steer 补充当前任务</label>
-          <label class="crm-check"><input type="checkbox" data-field="composeQueue" ${STATE.ui.composeQueue ? 'checked' : ''} /> 加入电脑端排队队列</label>
-          <label class="crm-check"><input type="checkbox" data-field="composeAllowOffline" ${STATE.ui.composeAllowOffline ? 'checked' : ''} /> 离线时入队</label>
-        </div>
-        ${STATE.ui.composeSteer ? `
-          <label class="crm-label">预期正在运行的 Turn ID（Steer 必填）</label>
-          <input class="crm-input" data-field="composeExpectedTurnId" value="${esc(STATE.ui.composeExpectedTurnId)}" placeholder="turn_…" />
-        ` : ''}
-      </details>
-      <div class="crm-row">
-        <button class="crm-btn crm-primary" data-act="send-message" ${STATE.ui.composeBusy ? 'disabled' : ''}>${STATE.ui.composeBusy ? '发送中…' : '发送消息'}</button>
-        <button class="crm-btn crm-xs" data-act="apply-preset" data-id="code-review">代码审查预设</button>
-        <button class="crm-btn crm-xs" data-act="apply-preset" data-id="goal">目标预设</button>
-        <button class="crm-btn crm-xs" data-act="insert-into-native-composer">填入 Codex 原生输入框</button>
-      </div>
-      ${STATE.ui.lastSendInfo ? `<div class="crm-sub" style="margin-top:6px">${esc(STATE.ui.lastSendInfo)}</div>` : ''}
-      <input type="file" id="crm-compose-file-input" multiple style="display:none" />
-    </div>
-  `;
-}
-
-function filteredModelButtonsHtml() {
-  const q = STATE.ui.modelQuery.toLowerCase();
-  const out = [];
-  const m = STATE.ui.models;
-  const scan = (p, mod) => {
-    const id = mod.id || mod.model || '';
-    const label = `${mod.displayName || ''} ${id} ${(p && (p.name || p.id)) || ''}`.toLowerCase();
-    if (label.includes(q) && id && out.length < 12) {
-      out.push(`<button class="crm-btn crm-xs" data-act="choose-model" data-model="${esc(id)}" data-effort="${esc((mod.defaultReasoningEffort || ''))}">${esc(mod.displayName || id)}${p ? ' · ' + esc(p.name || p.id) : ''}</button>`);
-    }
-  };
-  if (m && Array.isArray(m.providers)) {
-    for (const p of m.providers) for (const mod of (p.models || [])) scan(p, mod);
-  } else if (m && Array.isArray(m.data)) {
-    for (const mod of m.data) scan(null, mod);
-  }
-  return out.join('') || '<span class="crm-sub">无匹配模型</span>';
-}
-
-function renderThreadDetailView() {
-  const threadId = STATE.ui.currentThreadId;
-  const receiptsHere = STATE.receipts.filter(r =>
-    r.deviceId === STATE.activeDeviceId &&
-    (r.threadId === threadId || (!r.threadId && r.workspace && r.workspace === STATE.ui.currentThreadWorkspace))
-  ).slice(0, 8).reverse();
-
-  const offlineHere = STATE.offline.filter(o =>
-    o.deviceId === STATE.activeDeviceId &&
-    (o.status === 'queued' || o.status === 'unconfirmed' || o.status === 'sending') &&
-    (o.threadId === threadId || (!o.threadId && o.workspace && o.workspace === STATE.ui.currentThreadWorkspace))
-  );
-
-  const turnsHtml = STATE.ui.threadTurns.map(turn => {
-    const items = Array.isArray(turn.items) ? turn.items : [];
-    const inner = items.map(it => renderTurnItem(it, threadId)).join('');
-    const st = turn.status || '';
-    return `<div style="margin-bottom:10px"><div class="crm-sub" style="margin-bottom:4px">Turn ${esc(String(turn.id || '').slice(0, 10))} · ${esc(st)}</div>${inner}</div>`;
-  }).join('');
-
-  const receiptsBadges = receiptsHere.map(r => {
-    const map = {
-      confirmed: ['green', '✓ 已送达确认'],
-      queued: ['blue', '已排队 ✓'],
-      pending: ['amber', '⏳ 待核对回执'],
-      failed: ['red', '未确认/发送失败'],
-      cancelled: ['', '已取消'],
-      unknown: ['amber', '未确认'],
-    };
-    const [cls, label] = map[r.status] || ['', r.status];
-    return `<button class="crm-badge ${cls}" style="cursor:pointer" data-act="refresh-receipt" data-delivery="${esc(r.deliveryId)}" title="${esc(r.error || r.preview || '点击核对投递回执（只查状态，不重发）')}">${label} ${esc((r.preview || '').slice(0, 14))}</button>`;
-  }).join(' ');
-
-  const offlineBubbles = offlineHere.map(o => `
-    <div class="crm-msg offline">
-      <div class="crm-msg-meta">
-        <span>⏳ 离线待发送（FIFO 按目标顺序自动补发，绝不重复）· ${fmtTime(o.createdAt)}</span>
-        ${(o.status === 'queued' || o.status === 'failed') ? `<button class="crm-btn crm-xs crm-danger" data-act="cancel-offline" data-id="${esc(o.id)}">取消待发</button>` : '<span>正在发送/核实</span>'}
-      </div>
-      <div>${esc(o.text)}</div>
-    </div>
-  `).join('');
-
-  return `
-    <div class="crm-card">
-      <div class="crm-row-tight">
-        <button class="crm-btn crm-xs" data-act="back-to-threads">← 返回会话列表</button>
-        <button class="crm-btn crm-xs" data-act="reload-thread">刷新会话</button>
-        <button class="crm-btn crm-xs" data-act="thread-fork" data-id="${esc(threadId)}">Fork 分支</button>
-      </div>
-      <div class="crm-card-title" style="margin-top:8px;margin-bottom:0">${esc(STATE.ui.currentThreadTitle || threadId)}</div>
-      <div class="crm-sub">${esc(STATE.ui.currentThreadWorkspace || '')} · <span class="crm-mono">${esc(threadId)}</span></div>
-    </div>
-
-    ${STATE.ui.threadConflict ? renderConflictBanner() : (STATE.ui.threadReadOnly ? `
-      <div class="crm-banner warn" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-        <span>只读快照模式（未抢占电脑端写入权）。若电脑端 Codex 正在占用此会话，可关闭桌面 Codex 后发送。</span>
-        <button class="crm-btn crm-xs" data-act="close-desktop-codex">关闭桌面 Codex</button>
-      </div>` : '')}
-
-    <div class="crm-card" style="max-height:none">
-      <div class="crm-card-title">对话内容 (${STATE.ui.threadTurns.length} turns)${STATE.ui.threadLoading ? '<span class="crm-sub">加载中…</span>' : ''}</div>
-      <div id="crm-thread-turns">
-        ${turnsHtml || '<div class="crm-empty">此会话暂无消息记录，或正在加载。</div>'}
-        ${offlineBubbles}
-      </div>
-    </div>
-
-    ${receiptsBadges ? `<div class="crm-card"><div class="crm-sub" style="margin-bottom:5px">投递回执（点击「待核对」仅向电脑查询状态，绝不自动重发）：</div><div class="crm-row-tight" style="margin-top:2px">${receiptsBadges}</div></div>` : ''}
-
-    ${renderQuickComposer(true)}
-  `;
-}
-
-const ATTACH_MARKER = '[CodexRM attachment] ';
-
-function extractContentText(item) {
-  if (!item) return '';
-  if (typeof item.text === 'string') return item.text;
-  const c = item.content;
-  if (typeof c === 'string') return c;
-  if (Array.isArray(c)) {
-    return c.map(part => {
-      if (typeof part === 'string') return part;
-      if (part && typeof part.text === 'string') return part.text;
-      return '';
-    }).filter(Boolean).join('\n');
-  }
-  return '';
-}
-
-function parseVisualizationRefs(text) {
-  const paths = [];
-  const s = String(text || '');
-  // Format 1: U+E200 "visualize" U+E202 {json/path} U+E201
-  const re1 = new RegExp('\\uE200visualize\\uE202([\\s\\S]*?)\\uE201', 'g');
-  let m;
-  while ((m = re1.exec(s)) !== null) {
-    const inner = m[1].trim();
-    let p = inner;
-    try { const j = JSON.parse(inner); if (j && typeof j.path === 'string') p = j.path; } catch (_) {}
-    if (p && !paths.includes(p.trim())) paths.push(p.trim());
-  }
-  // Format 2: ::codex-inline-vis{file="..."}
-  const re2 = /::codex-inline-vis\{([^}]*)\}/g;
-  while ((m = re2.exec(s)) !== null) {
-    const body = m[1];
-    const fm = body.match(/file\s*=\s*"([^"]+)"/) || body.match(/file\s*=\s*'([^']+)'/) || body.match(/file\s*=\s*([^\s]+)/);
-    if (fm && fm[1] && !paths.includes(fm[1])) paths.push(fm[1]);
-  }
-  return paths;
-}
-
-function renderInlineFormatting(escapedText) {
-  // fenced code blocks -> <pre>, inline `code` -> <code>, paragraphs keep whitespace
-  return escapedText
-    .replace(/```([\w+-]*)\n([\s\S]*?)```/g, (_m, _lang, code) => `<pre>${code}</pre>`)
-    .replace(/`([^`\n]+)`/g, '<code>$1</code>');
-}
-
-function renderTurnItem(it, threadId) {
-  if (!it || typeof it !== 'object') return '';
-  const type = String(it.type || '');
-
-  if (type === 'localImage' || type === 'image' || (it.path && /image/i.test(it.type || ''))) {
-    const p = it.path || (it.url && /^data:/.test(it.url) ? null : it.path);
-    if (p) return `<div class="crm-inline-img-slot" data-img-path="${esc(p)}" data-thread="${esc(threadId)}"><div class="crm-sub">正在加载图片…</div></div>`;
-    if (it.url && /^data:image\//.test(it.url)) return `<img class="crm-inline-img" src="${esc(it.url)}" alt="image"/>`;
-  }
-
-  if (type === 'userMessage' || type === 'user' || type === 'agentMessage' || type === 'assistant' || type === 'message' || type === 'agent') {
-    let text = extractContentText(it);
-    const visPaths = parseVisualizationRefs(text);
-    const attChips = [];
-    // Strip CodexRM attachment JSON lines into neat download chips.
-    text = text.split('\n').map(line => {
-      if (line.startsWith(ATTACH_MARKER)) {
-        try {
-          const j = JSON.parse(line.slice(ATTACH_MARKER.length));
-          if (j && j.path) {
-            attChips.push(`<div class="crm-row-tight"><span class="crm-chip">📎 ${esc(j.name || '附件')}</span><button class="crm-btn crm-xs" data-act="download-mentioned-file" data-path="${esc(j.path)}" data-thread="${esc(threadId)}">下载附件</button></div>`);
-            return '';
-          }
-        } catch (_) {}
-      }
-      return line;
-    }).filter(Boolean).join('\n');
-
-    // Remove visual markup tokens from prose; render rich widgets beneath.
-    text = text
-      .replace(/\uE200visualize\uE202[\s\S]*?\uE201/g, '')
-      .replace(new RegExp('\\uE200visualize\\uE202[\\s\\S]*?\\uE201', 'g'), '')
-      .replace(/::codex-inline-vis\{[^}]*\}/g, '')
-      .trim();
-
-    const roleClass = (type === 'userMessage' || type === 'user') ? 'user' : 'assistant';
-    const roleLabel = roleClass === 'user' ? '我' : 'Codex';
-    const visHtml = visPaths.map(vp => `<div class="crm-vis-box" data-vis-path="${esc(vp)}" data-vis-thread="${esc(threadId)}"><div style="padding:14px;color:#444;font-size:12px">正在加载互动图表…</div></div>`).join('');
-
-    // Inline local image mentions (image blocks inside userMessage content).
-    let imgsHtml = '';
-    if (Array.isArray(it.content)) {
-      for (const part of it.content) {
-        if (part && (part.type === 'localImage' || part.type === 'image') && part.path) {
-          imgsHtml += `<div class="crm-inline-img-slot" data-img-path="${esc(part.path)}" data-thread="${esc(threadId)}"><div class="crm-sub">正在加载图片…</div></div>`;
-        }
-      }
-    }
-
-    return `<div class="crm-msg ${roleClass}">
-      <div class="crm-msg-meta"><span>${roleLabel}</span></div>
-      <div>${renderInlineFormatting(esc(text))}</div>
-      ${attChips.join('')}
-      ${imgsHtml}
-      ${visHtml}
-    </div>`;
-  }
-
-  // Structured activity items (commands, file changes, reasoning, tools).
-  let summary = type || 'item';
-  let detail = '';
-  if (it.command) detail = typeof it.command === 'string' ? it.command : JSON.stringify(it.command, null, 2);
-  else if (it.summary) detail = typeof it.summary === 'string' ? it.summary : JSON.stringify(it.summary, null, 2);
-  else if (it.text) detail = String(it.text);
-  else if (it.changes) detail = JSON.stringify(it.changes, null, 2).slice(0, 1500);
-  if (it.status) summary += ' · ' + it.status;
-  if (it.exitCode !== undefined && it.exitCode !== null) summary += ' (exit ' + it.exitCode + ')';
-  return `<div class="crm-sub" style="margin:4px 0"><details><summary style="cursor:pointer;color:var(--crm-muted)">⚙ ${esc(summary)}</summary>${detail ? `<pre style="white-space:pre-wrap;font-size:11px;background:rgba(127,127,127,.12);padding:6px;border-radius:6px;margin-top:4px">${esc(detail.slice(0, 2000))}</pre>` : ''}</details></div>`;
-}
-
-const visTicketUrls = new Map(); // key deviceId:threadId:path -> frame url
-
-async function hydrateVisualizations(scope) {
-  if (!scope || !scope.querySelectorAll) return;
-  const boxes = scope.querySelectorAll('.crm-vis-box[data-vis-path]');
-  for (const box of boxes) {
-    if (box.dataset.loaded === '1' || box.dataset.loading === '1') continue;
-    box.dataset.loading = '1';
-    const path = box.dataset.visPath;
-    const threadId = box.dataset.visThread || STATE.ui.currentThreadId;
-    const devId = STATE.activeDeviceId;
-    const cacheKey = `${devId}:${threadId}:${path}`;
-    try {
-      let frameUrl = visTicketUrls.get(cacheKey);
-      if (!frameUrl) {
-        const res = await api(`/api/client/devices/${encodeURIComponent(devId)}/visualization`, {
-          method: 'POST', body: { threadId, path },
-        });
-        if (!res || !res.ok) throw new Error((res && res.error) || '图表读取失败');
-        frameUrl = res.url;
-        visTicketUrls.set(cacheKey, frameUrl);
-      }
-      if (!box.isConnected) continue;
-      box.innerHTML = '';
-      const iframe = document.createElement('iframe');
-      iframe.setAttribute('sandbox', 'allow-scripts');
-      iframe.setAttribute('referrerpolicy', 'no-referrer');
-      iframe.src = frameUrl;
-      box.appendChild(iframe);
-      box.dataset.loaded = '1';
-    } catch (e) {
-      box.dataset.loading = '';
-      box.innerHTML = `<div class="crm-vis-fallback">互动图表暂不可读取：${esc(e.message || e)}<div class="crm-sub" style="margin-top:4px">路径：${esc(path)}（电脑端文件存在后即可内联渲染，无需开启远程文件管理）</div></div>`;
-    }
-  }
-}
-
-async function hydrateInlineImages(scope) {
-  if (!scope || !scope.querySelectorAll) return;
-  const slots = scope.querySelectorAll('.crm-inline-img-slot[data-img-path]');
-  for (const slot of slots) {
-    if (slot.dataset.loaded === '1' || slot.dataset.loading === '1') continue;
-    slot.dataset.loading = '1';
-    const path = slot.dataset.imgPath;
-    const threadId = slot.dataset.thread || STATE.ui.currentThreadId;
-    const devId = STATE.activeDeviceId;
-    const key = `${devId}:${threadId}:${path}`;
-    try {
-      let dataUrl = imageCache.get(key);
-      if (!dataUrl) {
-        const res = await api(`/api/client/devices/${encodeURIComponent(devId)}/images/read`, {
-          method: 'POST', body: { threadId, path },
-        });
-        if (!res || !res.ok || !res.dataUrl) throw new Error((res && res.error) || '图片读取失败');
-        dataUrl = res.dataUrl;
-        imageCache.set(key, dataUrl);
-      }
-      if (!slot.isConnected) continue;
-      slot.innerHTML = `<img class="crm-inline-img" src="${esc(dataUrl)}" alt="inline image" />`;
-      slot.dataset.loaded = '1';
-    } catch (e) {
-      slot.dataset.loading = '';
-      slot.innerHTML = `<div class="crm-sub">图片暂不可预览：${esc(e.message || e)}</div>`;
-    }
-  }
-}
-
-// ---------- File Transfer Assistant ----------
-
 function renderTransfersTab() {
   const devId = STATE.activeDeviceId;
-  const items = STATE.transfers.slice().sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 60);
+  const items = STATE.transfers.filter(t => t.deviceId === devId).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 60);
   const inboxEntries = (STATE.inbox[devId] || []);
+  const links = window.CodexRM.mentionedFiles().filter(f => f.deviceId === devId).map(f =>
+    `<div class="crm-row-tight">
+      <span class="crm-file-name" title="${esc(f.path)}">${esc(f.title)}</span>
+      <button class="crm-btn crm-xs" data-act="download-mentioned-file" data-device="${esc(devId)}" data-thread="${esc(f.threadId)}" data-path="${esc(f.path)}">下载</button>
+    </div>`).join('');
 
   const itemHtml = items.map(t => {
     const dirIcon = t.direction === 'send' ? '⬆' : '⬇';
@@ -1288,10 +961,11 @@ function renderTransfersTab() {
         <button class="crm-btn" data-act="sync-inbox">同步电脑收件箱</button>
       </div>
       <label class="crm-check"><input type="checkbox" id="crm-auto-receive" data-field="autoReceiveFiles" ${STATE.prefs.autoReceiveFiles ? 'checked' : ''} /> 自动接收电脑发来的文件到本机缓存</label>
-      <div class="crm-sub" style="margin-top:6px">本机接收目录：<span class="crm-mono">%LOCALAPPDATA%\CodexRM-Client\received\…</span></div>
+      <div class="crm-sub" style="margin-top:6px">本机接收目录：<span class="crm-mono">%LOCALAPPDATA%\\CodexRM-Client\\received\\…</span></div>
       <input type="file" id="crm-assistant-file-input" multiple style="display:none" />
     </div>
 
+    ${links ? `<div class="crm-card"><div class="crm-card-title">AI 回复中的文件</div>${links}</div>` : ''}
     ${inboxEntries.length ? `
       <div class="crm-card">
         <div class="crm-card-title">电脑待接收收件箱 (${inboxEntries.length})</div>
@@ -1330,7 +1004,7 @@ function renderBrowseResults() {
   const b = STATE.ui.browseData;
   if (!b) return '';
   if (b.directRequired) return `<div class="crm-banner warn" style="margin-top:8px">需建立 P2P / 局域网直连后才能直接浏览电脑文件。可在「链路」中切换为自动模式。${b.error ? ' (' + esc(b.error) + ')' : ''}</div>`;
-  if (b.allowed === false) return `<div class="crm-banner warn" style="margin-top:8px">电脑端未开启远程文件管理。仍可在上方输入会话中提及的文件名并通过下方按钮下载，或在会话列表中下载附件。${b.error ? '<br/>' + esc(b.error) : ''}</div>`;
+  if (b.allowed === false) return `<div class="crm-banner warn" style="margin-top:8px">电脑端未开启远程文件管理。可下载上方 AI 回复中的文件。${b.error ? '<br/>' + esc(b.error) : ''}</div>`;
   const entries = (b.result && Array.isArray(b.result.entries)) ? b.result.entries : (Array.isArray(b.entries) ? b.entries : []);
   const rows = entries.slice(0, 120).map(e => {
     const nm = e.name || e.Name || '';
@@ -1345,14 +1019,21 @@ function renderBrowseResults() {
 
 // ---------- Receipts & Offline Queue ----------
 
+function receiptBadge(r) {
+  if (r.status === 'cancelled') return ['', '已取消'];
+  if (r.status === 'failed') return ['red', '投递失败'];
+  if (r.offline || r.kind === 'offline' || (r.offlineId && !r.autoSent && r.status === 'queued')) return ['amber', '本机待发'];
+  if (r.remoteStatus === 'accepted') return ['green', '✓ 电脑已接收'];
+  if (r.remoteStatus === 'queued') return ['blue', '✓ 电脑已排队'];
+  if (r.remoteStatus === 'created') return ['amber', '已创建，待确认'];
+  if (r.offlineId || r.status === 'queued') return ['amber', '本机待发'];
+  return ['amber', '待核对'];
+}
+
 function renderQueueTab() {
-  const receipts = STATE.receipts.slice(0, 80);
+  const receipts = STATE.receipts.filter(r => r.deviceId === STATE.activeDeviceId).slice(0, 80);
   const rHtml = receipts.map(r => {
-    const map = {
-      confirmed: ['green', '✓ 已确认'], queued: ['blue', '已排队'], pending: ['amber', '⏳ 待核对'],
-      failed: ['red', '失败/未投递'], cancelled: ['', '已取消'], unknown: ['amber', '未确认'],
-    };
-    const [cls, label] = map[r.status] || ['', r.status];
+    const [cls, label] = receiptBadge(r);
     return `
       <div class="crm-card">
         <div class="crm-card-title" style="font-size:12px">
@@ -1361,7 +1042,7 @@ function renderQueueTab() {
         </div>
         <div class="crm-sub">回执 ID <span class="crm-mono">${esc(String(r.deliveryId || '').slice(0, 18))}…</span> · ${fmtTime(r.updatedAt || r.createdAt)}${r.remoteStatus ? ' · 电脑回执状态: ' + esc(r.remoteStatus) : ''}</div>
         ${r.error ? `<div class="crm-sub" style="color:${r.status === 'pending' ? 'var(--crm-amber)' : 'var(--crm-red)'}">${esc(r.error)}</div>` : ''}
-        ${r.status === 'pending' ? `
+        ${r.status === 'pending' || r.remoteStatus === 'created' ? `
           <div class="crm-row-tight">
             <button class="crm-btn crm-xs" data-act="refresh-receipt" data-delivery="${esc(r.deliveryId)}">核对回执状态（不重发）</button>
           </div>` : ''}
@@ -1369,12 +1050,12 @@ function renderQueueTab() {
     `;
   }).join('');
 
-  const oItems = STATE.offline.filter(o => o.status !== 'sent' && o.status !== 'cancelled');
+  const oItems = STATE.offline.filter(o => o.deviceId === STATE.activeDeviceId && o.status !== 'sent' && o.status !== 'cancelled');
   const oHtml = oItems.map(o => `
-    <div class="crm-msg offline">
-      <div class="crm-msg-meta">
+    <div class="crm-card crm-offline">
+      <div class="crm-card-title">
         <span>${esc(o.status)} · 目标 ${esc(o.threadId || o.workspace || '新会话').slice(0, 24)} · ${fmtTime(o.createdAt)}</span>
-        ${(o.status === 'queued' || o.status === 'failed') ? `<button class="crm-btn crm-xs crm-danger" data-act="cancel-offline" data-id="${esc(o.id)}">取消</button>` : ''}
+        ${o.status === 'queued' ? `<button class="crm-btn crm-xs crm-danger" data-act="cancel-offline" data-id="${esc(o.id)}">取消</button>` : ''}
       </div>
       <div>${esc(o.text)}</div>
       ${o.error ? `<div class="crm-sub" style="color:var(--crm-amber);margin-top:4px">${esc(o.error)}</div>` : ''}
@@ -1394,7 +1075,7 @@ function renderQueueTab() {
 
     <div class="crm-card">
       <div class="crm-card-title"><span>投递回执记录 (${receipts.length})</span><button class="crm-btn crm-xs" data-act="refresh-receipts">刷新</button></div>
-      <div class="crm-sub" style="margin-bottom:8px">每条消息带有 <span class="crm-mono">codexrmDeliveryId</span> 防重键。显式成功即确认；超时、断连或 -32098 进入「待核对」并轮询 <span class="crm-mono">codexrm/delivery/status</span> 核实。</div>
+      <div class="crm-sub" style="margin-bottom:8px">只有电脑确认接收或排队才显示对勾。结果未知时可核对回执，无需重新发送。</div>
       <div id="crm-receipt-list">${rHtml || '<div class="crm-empty">暂无投递回执记录。</div>'}</div>
     </div>
   `;
@@ -1433,6 +1114,13 @@ function renderSettingsTab() {
 
     <div class="crm-card">
       <div class="crm-card-title">声音与通知</div>
+      <label class="crm-check"><input type="checkbox" data-field="speechEnabled" ${speechPrefs.enabled ? 'checked' : ''} /> 朗读回复</label>
+      <div class="crm-sub">点击快捷栏的「朗读回复」，使用系统离线语音朗读选中文字或最新助手回复。再次点击即可停止。</div>
+      <label class="crm-label" for="crm-speech-rate">朗读速度</label>
+      <select class="crm-input" id="crm-speech-rate" data-field="speechRate" ${speechPrefs.enabled ? '' : 'disabled'}>
+        ${speechRates.map(rate => `<option value="${rate}" ${rate === speechPrefs.rate ? 'selected' : ''}>${rate}×</option>`).join('')}
+      </select>
+      <div class="crm-hr"></div>
       <label class="crm-check"><input type="checkbox" data-field="prefSoundEnabled" ${p.soundEnabled ? 'checked' : ''} /> 回复完成 / 审批提示音</label>
       <label class="crm-label">提示音量 (${Math.round((p.soundVolume || 0.7) * 100)}%)</label>
       <input type="range" min="0" max="1" step="0.05" value="${Number(p.soundVolume || 0.7)}" data-field="prefSoundVolume" style="width:100%" />
@@ -1493,16 +1181,14 @@ async function refreshBootstrap() {
         if (d.status.info) STATE.capabilities[d.device.id] = d.status.info;
       }
     }
-    STATE.activeDeviceId = b.activeDeviceId || STATE.activeDeviceId;
+    setActiveDevice(b.activeDeviceId || null);
     STATE.prefs = Object.assign({}, STATE.prefs, b.prefs || {});
     STATE.receipts = Array.isArray(b.receipts) ? b.receipts : [];
     STATE.offline = Array.isArray(b.offline) ? b.offline : [];
     STATE.transfers = Array.isArray(b.transfers) ? b.transfers : [];
     STATE.inbox = b.inbox || {};
-    STATE.presets = Array.isArray(b.promptPresets) ? b.promptPresets : [];
     STATE.update = b.update || STATE.update;
     window.CodexRM.applyPrefs(STATE.prefs);
-    initComposeDefaultsFromDevice();
     scheduleSoftRefresh();
     loadCapabilities(STATE.activeDeviceId);
   } catch (e) {
@@ -1516,255 +1202,9 @@ async function loadCapabilities(deviceId) {
     const ov = await api(`/api/client/devices/${encodeURIComponent(deviceId)}/overview`);
     if (ov && ov.ok && ov.info) {
       STATE.capabilities[deviceId] = ov.info;
-      STATE.threadDeleteCapable = STATE.activeDeviceId === deviceId ? !!ov.info.threadDelete : STATE.threadDeleteCapable;
       scheduleSoftRefresh();
     }
   } catch (_) {}
-}
-
-function initComposeDefaultsFromDevice() {
-  const d = activeDevice();
-  if (!d) return;
-  if (!STATE.ui.composeModel && d.model) STATE.ui.composeModel = d.model;
-  if (!STATE.ui.composeEffort && d.effort) STATE.ui.composeEffort = d.effort;
-  if (d.sandbox) STATE.ui.composeSandbox = d.sandbox;
-  if (d.approvalPolicy) STATE.ui.composeApproval = d.approvalPolicy;
-  if (d.providerId !== undefined && !STATE.ui.composeProvider) STATE.ui.composeProvider = d.providerId || '';
-  if (STATE.activeDeviceId) {
-    loadPinsForActive();
-  }
-}
-
-async function loadPinsForActive() {
-  const devId = STATE.activeDeviceId;
-  if (!devId) return;
-  try {
-    const r = await rpcCall('codexrm/thread/pins', {}, devId);
-    const raw = r && (r.result || r);
-    let ids = [];
-    if (Array.isArray(raw)) ids = raw.map(x => typeof x === 'string' ? x : (x && (x.threadId || x.id)));
-    else if (raw && Array.isArray(raw.threadIds)) ids = raw.threadIds;
-    else if (raw && Array.isArray(raw.ids)) ids = raw.ids;
-    else if (raw && Array.isArray(raw.pins)) ids = raw.pins.map(x => typeof x === 'string' ? x : (x && x.threadId));
-    STATE.ui.threadPins = new Set(ids.filter(Boolean));
-  } catch (_) {}
-}
-
-async function rpcCall(method, params, deviceId, extra = {}) {
-  const devId = deviceId || STATE.activeDeviceId;
-  if (!devId) throw new Error('尚未选择远程电脑');
-  const res = await api(`/api/client/devices/${encodeURIComponent(devId)}/rpc`, {
-    method: 'POST',
-    body: { method, params: params || {}, timeoutMs: extra.timeoutMs || 45000, direct: !!extra.direct, avoidDirect: !!extra.avoidDirect },
-  });
-  if (res && res.ok === false) {
-    const err = new Error((res.error && res.error.message) || res.message || 'RPC 失败');
-    err.conflict = !!res.conflict || (res.error && (res.error.data || {}).conflict) || /active writer|thread-store conflict|占用/i.test(err.message);
-    err.code = (res.error && res.error.code) || res.code;
-    throw err;
-  }
-  const out = res && res.result !== undefined ? res.result : {};
-  return out;
-}
-
-async function loadThreads(append) {
-  if (STATE.ui.threadsLoading) return;
-  const devId = STATE.activeDeviceId;
-  if (!devId) { notice('warn', '请先配对并选择一台远程电脑。'); scheduleSoftRefresh(); return; }
-  STATE.ui.threadsLoading = true;
-  if (!append) {
-    STATE.ui.threads = [];
-    STATE.ui.threadsCursor = null;
-  }
-  try {
-    let data;
-    const query = (STATE.ui.threadSearch || '').trim();
-    if (query) {
-      try {
-        const sr = await rpcCall('codexrm/thread/search', { query, limit: 50 }, devId);
-        const list = (sr && (sr.data || sr.threads || sr.results)) || [];
-        STATE.ui.threads = Array.isArray(list) ? list : [];
-        STATE.ui.threadsCached = false;
-        STATE.ui.threadsCursor = null;
-        STATE.ui.threadsLoading = false;
-        scheduleSoftRefresh();
-        return;
-      } catch (_) {
-        // Fall back to listing + local filter below.
-      }
-    }
-    const params = { limit: 30, archived: !!STATE.ui.threadsArchived };
-    if (STATE.ui.threadsCwd.trim()) params.cwd = STATE.ui.threadsCwd.trim();
-    if (append && STATE.ui.threadsCursor) params.cursor = STATE.ui.threadsCursor;
-    const resp = await api(`/api/client/devices/${encodeURIComponent(devId)}/rpc`, {
-      method: 'POST', body: { method: 'thread/list', params, timeoutMs: 30000, allowCached: true },
-    });
-    if (!resp || resp.ok === false) throw new Error((resp && resp.message) || '无法加载会话列表');
-    data = resp.result || {};
-    STATE.ui.threadsCached = !!resp.cached;
-    let list = Array.isArray(data.data) ? data.data : (Array.isArray(data.threads) ? data.threads : []);
-    if (query) {
-      const lq = query.toLowerCase();
-      list = list.filter(t => `${t.name || ''} ${t.title || ''} ${t.preview || ''}`.toLowerCase().includes(lq));
-    }
-    STATE.ui.threads = append ? STATE.ui.threads.concat(list) : list;
-    STATE.ui.threadsCursor = data.nextCursor || null;
-  } catch (e) {
-    // Try local history cache endpoint when offline.
-    try {
-      const c = await api(`/api/client/devices/${encodeURIComponent(devId)}/cache/threads`, {
-        method: 'POST', body: { limit: 30, archived: !!STATE.ui.threadsArchived, ...(STATE.ui.threadsCwd ? { cwd: STATE.ui.threadsCwd } : {}) },
-      });
-      if (c && c.found && c.result) {
-        STATE.ui.threads = c.result.data || c.result.threads || [];
-        STATE.ui.threadsCached = true;
-      }
-    } catch (_) {}
-    notice('warn', '加载会话列表失败：' + (e.message || e));
-  }
-  STATE.ui.threadsLoading = false;
-  loadPinsForActive().then(() => { if (STATE.ui.open && STATE.ui.tab === 'threads') renderPanel(); });
-  scheduleSoftRefresh();
-}
-
-function extractThreadFromResult(res) {
-  if (!res) return null;
-  return res.thread || res;
-}
-
-async function loadThreadDetail(threadId, isSilent) {
-  const devId = STATE.activeDeviceId;
-  if (!devId || !threadId) return;
-  STATE.ui.threadLoading = !isSilent;
-  if (!isSilent) renderPanel();
-  try {
-    // Prefer non-conflicting read-only snapshot via agent (works even when desktop Codex owns writer).
-    let snap = null;
-    let readOnly = false;
-    try {
-      snap = await rpcCall('codexrm/thread/snapshot', { threadId }, devId);
-    } catch (e) {
-      if (e.conflict) {
-        STATE.ui.threadConflict = true;
-        STATE.ui.threadReadOnly = true;
-      }
-    }
-    if (!snap) {
-      try {
-        snap = await rpcCall('thread/read', { threadId, includeTurns: true }, devId);
-        readOnly = true;
-      } catch (e) {
-        if (e.conflict) {
-          STATE.ui.threadConflict = true;
-          STATE.ui.threadReadOnly = true;
-          notice('warn', e.message);
-          STATE.ui.threadLoading = false;
-          if (STATE.ui.open) renderPanel();
-          return;
-        }
-        throw e;
-      }
-    }
-    const t = extractThreadFromResult(snap) || {};
-    STATE.ui.currentThreadTitle = t.name || t.title || (t.preview ? String(t.preview).slice(0, 40) : '') || threadId;
-    STATE.ui.currentThreadWorkspace = t.cwd || '';
-    STATE.ui.threadTurns = Array.isArray(t.turns) ? t.turns : [];
-    STATE.ui.threadReadOnly = readOnly || STATE.ui.threadConflict;
-    // Auto-fill last active turnId for steer convenience.
-    for (let i = STATE.ui.threadTurns.length - 1; i >= 0; i--) {
-      const tu = STATE.ui.threadTurns[i];
-      if (tu && tu.status === 'inProgress') { STATE.ui.composeExpectedTurnId = tu.id || ''; break; }
-    }
-  } catch (e) {
-    notice('err', '读取会话失败：' + (e.message || e));
-  }
-  STATE.ui.threadLoading = false;
-  if (STATE.ui.open && STATE.ui.tab === 'threads' && STATE.ui.currentThreadId === threadId) renderPanel();
-}
-
-function openThreadInViewer(threadId) {
-  STATE.ui.currentThreadId = threadId || '';
-  STATE.ui.currentThreadTitle = '';
-  STATE.ui.threadTurns = [];
-  STATE.ui.threadConflict = false;
-  STATE.ui.threadReadOnly = false;
-  openPanel('threads', { wide: true });
-  if (threadId) loadThreadDetail(threadId, false);
-}
-
-async function sendCurrentCompose() {
-  if (STATE.ui.composeBusy) return;
-  const devId = STATE.activeDeviceId || (activeDevice() && activeDevice().id);
-  if (!devId) { toast('无法发送', '请先配对远程电脑', 'warn'); return; }
-
-  const text = STATE.ui.composeText.trim();
-  if (!text && !STATE.ui.composeFiles.length) { toast('消息为空', '请输入消息内容或添加附件', 'warn'); return; }
-
-  STATE.ui.composeBusy = true;
-  STATE.ui.lastSendInfo = '正在提交…';
-  renderPanel();
-  try {
-    // Persist chosen defaults per device so future sessions remember them.
-    api(`/api/client/devices/${encodeURIComponent(devId)}`, {
-      method: 'PATCH',
-      body: { model: STATE.ui.composeModel, effort: STATE.ui.composeEffort, sandbox: STATE.ui.composeSandbox, approvalPolicy: STATE.ui.composeApproval, providerId: STATE.ui.composeProvider },
-    }).catch(() => {});
-
-    const body = {
-      threadId: STATE.ui.currentThreadId || STATE.ui.targetThreadId || '',
-      cwd: STATE.ui.composeCwd || STATE.ui.threadsCwd || STATE.ui.currentThreadWorkspace || '',
-      text,
-      attachments: STATE.ui.composeFiles,
-      model: STATE.ui.composeModel,
-      effort: STATE.ui.composeEffort,
-      sandbox: STATE.ui.composeSandbox,
-      approvalPolicy: STATE.ui.composeApproval,
-      providerId: STATE.ui.composeProvider,
-      mode: STATE.ui.composeMode === 'plan' ? 'plan' : 'default',
-      steer: STATE.ui.composeSteer,
-      expectedTurnId: STATE.ui.composeExpectedTurnId,
-      queue: STATE.ui.composeQueue,
-      clientMsgId: (crypto.randomUUID ? crypto.randomUUID() : 'm-' + Date.now() + '-' + Math.random().toString(36).slice(2)),
-      allowOfflineQueue: STATE.ui.composeAllowOffline,
-    };
-    const res = await api(`/api/client/devices/${encodeURIComponent(devId)}/send`, { method: 'POST', body });
-    STATE.ui.composeBusy = false;
-    if (res && res.ok) {
-      STATE.ui.composeText = '';
-      STATE.ui.composeFiles = [];
-      const r = res.receipt || {};
-      if (res.offline || r.status === 'queued') {
-        STATE.ui.lastSendInfo = '已加入离线待发队列（联网后自动发送，可在「回执与离线队列」取消）';
-        toast('已加入离线队列', '消息将在恢复连接后自动发送', 'info', 'queue');
-      } else if (r.status === 'pending') {
-        STATE.ui.lastSendInfo = '投递结果待确认：已自动开始核对回执，绝不会自动重发以免重复执行。';
-        toast('投递待确认', '正在向电脑核对回执，请勿重复提交', 'warn', 'queue');
-      } else {
-        STATE.ui.lastSendInfo = `已送达确认 · ${r.deliveryId ? '回执 ' + r.deliveryId.slice(0, 8) + '…' : ''}`;
-        playSound('start.wav');
-      }
-      if (res.threadId && !STATE.ui.currentThreadId) {
-        STATE.ui.currentThreadId = res.threadId;
-      }
-      if (STATE.ui.currentThreadId) {
-        setTimeout(() => loadThreadDetail(STATE.ui.currentThreadId, true), 900);
-      }
-      await loadReceiptsAndOffline();
-    } else {
-      const msg = (res && (res.error || (res.receipt && res.receipt.error))) || '发送失败';
-      STATE.ui.lastSendInfo = '发送失败：' + msg;
-      if (/占用|active writer|thread-store conflict/i.test(String(msg))) {
-        STATE.ui.threadConflict = true;
-        STATE.ui.threadReadOnly = true;
-      }
-      toast('发送未完成', String(msg).slice(0, 160), 'err');
-    }
-  } catch (e) {
-    STATE.ui.composeBusy = false;
-    STATE.ui.lastSendInfo = '发送异常：' + (e.message || e);
-    toast('发送异常', String(e.message || e), 'err');
-  }
-  renderPanel();
 }
 
 async function loadReceiptsAndOffline() {
@@ -1773,32 +1213,10 @@ async function loadReceiptsAndOffline() {
       api('/api/client/receipts'),
       api('/api/client/offline'),
     ]);
-    if (r && Array.isArray(r.receipts)) STATE.receipts = r.receipts;
-    if (o && Array.isArray(o.offline)) STATE.offline = o.offline;
+    if (Array.isArray(r?.receipts ?? r?.items)) STATE.receipts = r.receipts ?? r.items;
+    if (Array.isArray(o?.offline ?? o?.items)) STATE.offline = o.offline ?? o.items;
     scheduleSoftRefresh();
   } catch (_) {}
-}
-
-async function stageFilesFromList(files) {
-  STATE.ui.stagingBusy = true;
-  try {
-    for (const file of files) {
-      const data = await window.CodexRM.nativeFetch('/api/client/stage-file', {
-        method: 'POST',
-        headers: { 'X-File-Name': encodeURIComponent(file.name || 'file.bin'), 'Content-Type': file.type || 'application/octet-stream' },
-        body: file,
-        credentials: 'same-origin',
-      }).then(r => r.json());
-      if (data && data.ok && Array.isArray(data.files)) {
-        for (const f of data.files) STATE.ui.composeFiles.push(f);
-      } else {
-        toast('附件暂存失败', (data && data.error) || file.name, 'err');
-      }
-    }
-  } finally {
-    STATE.ui.stagingBusy = false;
-    renderPanel();
-  }
 }
 
 async function sendFilesToComputerFlow() {
@@ -1809,7 +1227,7 @@ async function sendFilesToComputerFlow() {
   let nativeTried = false;
   try {
     const res = await nativeAction('dialog:pickFiles', { multiple: true, title: '选择要发送到电脑 Downloads 的文件' });
-    nativeTried = true;
+    nativeTried = !!res && res.ok !== false;
     if (res && Array.isArray(res.paths)) nativePaths = res.paths.filter(Boolean);
     else if (Array.isArray(res)) nativePaths = res.filter(Boolean);
   } catch (_) {}
@@ -1831,7 +1249,7 @@ async function sendFilesToComputerFlow() {
     }
     return;
   }
-  // Browser file picker fallback (also when native picker cancelled? Only open fallback if native bridge unavailable).
+  // A cancelled native picker must not immediately open another dialog.
   if (!nativeTried || !(window.chrome && window.chrome.webview)) {
     const input = panelEl && panelEl.querySelector('#crm-assistant-file-input');
     if (input) input.click();
@@ -1849,6 +1267,7 @@ async function handleAction(act, el) {
       case 'toggle-wide': STATE.ui.wide = !STATE.ui.wide; renderPanel(); return;
       case 'switch-device': {
         if (id === STATE.activeDeviceId) { toast('已是当前设备', '当前正在与此远程电脑通信', 'info'); return; }
+        stopOverlayMedia();
         const sessionObj = sessionStorage;
         sessionObj.setItem('codexrm:switchedAt', String(Date.now()));
         await window.CodexRM.switchDevice(id);
@@ -1864,51 +1283,40 @@ async function handleAction(act, el) {
       }
       case 'rename-device': {
         const cur = STATE.devices.map(x => x.device).find(d => d && d.id === id);
-        const name = window.prompt('输入此设备的备注名称：', (cur && cur.alias) || '');
-        if (name && name.trim()) {
-          await api(`/api/client/devices/${encodeURIComponent(id)}`, { method: 'PATCH', body: { alias: name.trim() } });
+        const name = window.prompt('设备备注（留空恢复电脑名）', (cur && cur.alias) || '');
+        if (name !== null) {
+          const alias = name.trim();
+          let r = checked(await api(`/api/client/devices/${encodeURIComponent(id)}`, { method: 'PATCH', body: { alias } }));
           await refreshBootstrap();
           renderPanel();
-          toast('已重命名设备', name.trim(), 'ok');
+          toast('设备备注已更新', alias || r.device?.agentName || '已恢复电脑名', 'ok');
         }
         return;
       }
       case 'save-device-settings': {
         const card = panelEl.querySelector(`[data-device-card="${CSS.escape(id)}"]`) || panelEl;
         const get = k => { const inp = card.querySelector(`[data-device-setting="${k}"][data-id="${CSS.escape(id)}"]`) || panelEl.querySelector(`[data-device-setting="${k}"][data-id="${CSS.escape(id)}"]`); return inp ? inp.value : undefined; };
-        await api(`/api/client/devices/${encodeURIComponent(id)}`, {
+        checked(await api(`/api/client/devices/${encodeURIComponent(id)}`, {
           method: 'PATCH',
           body: { sandbox: get('sandbox'), approvalPolicy: get('approvalPolicy'), model: get('model'), effort: get('effort') },
-        });
+        }));
         await refreshBootstrap();
         toast('已保存默认参数', '此设备的模型、推理强度与沙盒配置已记住', 'ok');
         return;
       }
       case 'remove-device': {
-        if (!window.confirm('确定移除并远程撤销该设备的配对授权吗？\n撤销请求会立即通过中继服务器注销其令牌。')) return;
+        const wasActive = STATE.activeDeviceId === id;
         const r = await api(`/api/client/devices/${encodeURIComponent(id)}?revoke=1`, { method: 'DELETE' });
         await refreshBootstrap();
         if (r && r.ok) {
-          toast('已移除设备', '令牌撤销请求已提交中继服务器', 'ok');
-          if (STATE.activeDeviceId !== STATE.activeDeviceId) return;
-          const newActive = (await api('/api/client/devices')).activeDeviceId;
-          if (newActive !== STATE.activeDeviceId) {
-            STATE.activeDeviceId = newActive;
-            window.location.reload();
-            return;
+          toast('设备已移除', '撤销请求已提交', 'ok');
+          if (wasActive) {
+            const newActive = (await api('/api/client/devices')).activeDeviceId;
+            setActiveDevice(newActive);
+            if (newActive) window.location.reload();
           }
         }
         renderPanel();
-        return;
-      }
-      case 'open-device-threads': {
-        if (id !== STATE.activeDeviceId) {
-          sessionStorage.setItem('codexrm:openThreadsAfterSwitch', '1');
-          await window.CodexRM.switchDevice(id);
-          return;
-        }
-        openPanel('threads');
-        loadThreads(false);
         return;
       }
       case 'pair-preview': {
@@ -1925,6 +1333,7 @@ async function handleAction(act, el) {
         } catch (_) { toast('剪贴板读取失败', '请直接 Ctrl+V 粘贴到输入框', 'warn'); }
         return;
       }
+      case 'scan-qr-camera': return openQrCamera();
       case 'scan-qr-file': {
         const input = panelEl.querySelector('#crm-qr-file');
         if (input) input.click();
@@ -1968,7 +1377,7 @@ async function handleAction(act, el) {
             STATE.ui.pairInput = '';
             STATE.ui.pairPreview = null;
             STATE.ui.pairAllowCleartext = false;
-            STATE.activeDeviceId = r.activeDeviceId || (r.device && r.device.id) || STATE.activeDeviceId;
+            setActiveDevice(r.activeDeviceId || (r.device && r.device.id) || STATE.activeDeviceId);
             notice('ok', '配对成功！已完成加密握手，正在连接此远程电脑。');
             toast('配对成功', (r.device && r.device.alias) || '远程电脑', 'ok');
             await refreshBootstrap();
@@ -1979,7 +1388,7 @@ async function handleAction(act, el) {
             notice('warn', r.error || '明文 http:// 配对需要确认风险');
             renderPanel();
           } else {
-            notice('err', '配对失败：' + ((r && r.error) || '未知错误'));
+            notice('err', /expired|过期|失效/i.test(r?.error || '') ? '配对码已过期，请在电脑端重新生成。' : '配对失败：' + (r?.error || '未知错误'));
             renderPanel();
           }
         } catch (e) {
@@ -1994,16 +1403,22 @@ async function handleAction(act, el) {
         if (!devId) { toast('未选择设备', '请先选择远程电脑', 'warn'); return; }
         const mode = el.dataset.mode || 'auto';
         STATE.ui.transportMode = mode;
-        await api(`/api/client/devices/${encodeURIComponent(devId)}/transport`, { method: 'POST', body: { mode } });
+        checked(await api(`/api/client/devices/${encodeURIComponent(devId)}/transport`, { method: 'POST', body: { mode } }));
         toast('传输模式已更新', mode === 'relay' ? '已切换为仅中继（直连已断开）' : '已切换为自动直连优先', 'info');
         setTimeout(refreshBootstrap, 500);
         renderPanel();
         return;
       }
-      case 'reconnect-direct': {
-        await api(`/api/client/devices/${encodeURIComponent(STATE.activeDeviceId)}/transport`, { method: 'POST', body: { mode: 'auto' } });
-        await api(`/api/client/devices/${encodeURIComponent(STATE.activeDeviceId)}/transport`, { method: 'POST', body: { mode: 'auto' } });
-        toast('已重新触发直连协商', '', 'info');
+      case 'reconnect-direct': return await retryDirect(STATE.activeDeviceId);
+      case 'workspace-browse': return await browseWorkspace(el.dataset.path);
+      case 'workspace-select': {
+        const dev = STATE.activeDeviceId;
+        const path = STATE.ui.workspacePath.trim();
+        if (!dev || !path) throw new Error('请选择目录或填写完整路径');
+        const saved = checked(await api(`/api/client/devices/${encodeURIComponent(dev)}/workspaces`, {
+          method: 'POST', body: { action: 'add', path },
+        }));
+        await window.CodexRM.selectWorkspace(dev, saved.result?.path || path);
         return;
       }
       case 'run-nat': {
@@ -2021,151 +1436,28 @@ async function handleAction(act, el) {
         return;
       }
       case 'close-desktop-codex': {
-        if (!STATE.activeDeviceId) return;
-        toast('正在请求关闭电脑端 Codex', '已发送关闭电脑 Codex 桌面应用请求…', 'info');
-        const r = await api(`/api/client/devices/${encodeURIComponent(STATE.activeDeviceId)}/close-desktop`, { method: 'POST', body: {} });
-        if (r && r.ok) toast('电脑端 Codex 处理完成', '已返回成功响应，可稍后重试接管会话', 'ok');
-        else toast('关闭桌面 Codex 未完成', (r && r.error) || '当前电脑 Agent 不支持或未响应', 'warn');
-        return;
-      }
-      case 'load-threads': loadThreads(false); return;
-      case 'load-more-threads': loadThreads(true); return;
-      case 'new-thread-compose': {
-        STATE.ui.currentThreadId = '';
-        STATE.ui.currentThreadTitle = '';
-        STATE.ui.threadTurns = [];
-        STATE.ui.targetThreadId = '';
-        openPanel('threads');
-        return;
-      }
-      case 'back-to-threads': {
-        STATE.ui.currentThreadId = '';
-        renderPanel();
-        loadThreads(false);
-        return;
-      }
-      case 'refresh-workspaces': {
-        if (!STATE.activeDeviceId) return;
-        const r = await api(`/api/client/devices/${encodeURIComponent(STATE.activeDeviceId)}/workspaces`);
-        const raw = r && r.result ? r.result : r;
-        const list = (raw && (raw.workspaces || raw.data)) || [];
-        toast('远程工作区 (' + list.length + ')', list.map(w => (w.path || w)).slice(0, 4).join('\n') || '未登记工作区', 'info');
-        return;
-      }
-      case 'thread-pin': {
-        const pinned = el.dataset.pinned === '1';
-        await rpcCall('codexrm/thread/pin', { threadId: id, pinned: !pinned });
-        if (pinned) STATE.ui.threadPins.delete(id); else STATE.ui.threadPins.add(id);
-        scheduleSoftRefresh();
-        return;
-      }
-      case 'thread-rename': {
-        const cur = STATE.ui.threads.find(t => (t.id || t.threadId) === id);
-        const name = window.prompt('新的会话名称：', (cur && (cur.name || cur.title)) || '');
-        if (name && name.trim()) {
-          await rpcCall('thread/name/set', { threadId: id, name: name.trim() });
-          loadThreads(false);
-        }
-        return;
-      }
-      case 'thread-archive': {
-        const archived = el.dataset.archived === '1';
-        await rpcCall(archived ? 'thread/unarchive' : 'thread/archive', { threadId: id });
-        loadThreads(false);
-        return;
-      }
-      case 'thread-delete': {
-        if (!window.confirm('永久删除该会话及其历史？此操作不可撤销。')) return;
-        try {
-          await rpcCall('thread/delete', { threadId: id }, null, { timeoutMs: 60000 });
-          if (STATE.ui.currentThreadId === id) STATE.ui.currentThreadId = '';
-          toast('已删除会话', '', 'ok');
-          loadThreads(false);
-        } catch (e) {
-          toast('无法删除会话', String(e.message || e), 'err');
-        }
-        return;
-      }
-      case 'thread-fork': {
-        try {
-          const r = await rpcCall('thread/fork', { threadId: id }, null, { timeoutMs: 60000 });
-          const nt = extractThreadFromResult(r);
-          if (nt && nt.id) openThreadInViewer(nt.id);
-          else toast('Fork 已返回', '可在会话列表查看新分支', 'ok');
-        } catch (e) { toast('Fork 失败', String(e.message || e), 'err'); }
-        return;
-      }
-      case 'apply-preset': {
-        const p = (STATE.presets || []).find(x => x.id === id) || {
-          'code-review': { action: 'draft', prompt: '请审查当前未提交的改动，按严重程度列出问题、证据和修复建议；暂不修改文件。' },
-          goal: { action: 'draft', prompt: '请围绕以下目标持续推进，完成后验证结果并说明剩余风险。目标是：' },
-          plan: { action: 'plan-mode' },
-          'new-session': { action: 'new-session' },
-        }[id];
-        if (!p) return;
-        if (p.action === 'new-session') {
-          STATE.ui.currentThreadId = '';
-          STATE.ui.currentThreadTitle = '';
-          STATE.ui.threadTurns = [];
-          STATE.ui.targetThreadId = '';
-          openPanel('threads');
+        const dev = STATE.activeDeviceId;
+        if (!dev || !window.confirm('将关闭这台电脑上的 Codex 桌面应用，确定继续？')) return;
+        const conflict = STATE.ui.conflict;
+        const r = checked(await api(`/api/client/devices/${encodeURIComponent(dev)}/close-desktop`, { method: 'POST', body: {} }));
+        if (r.result?.closed !== true) {
+          toast('电脑端 Codex 未关闭', r.result?.message || '请检查远程电脑状态', 'warn');
           return;
         }
-        if (p.action === 'plan-mode') {
-          STATE.ui.composeMode = STATE.ui.composeMode === 'plan' ? 'default' : 'plan';
-          renderPanel();
+        if (!conflict?.threadId || conflict.deviceId !== dev) {
+          toast('电脑端 Codex 已关闭', '未指定需要接管的会话', 'info');
           return;
         }
-        STATE.ui.composeText = (STATE.ui.composeText ? STATE.ui.composeText + '\n' : '') + (p.prompt || '');
-        openPanel('threads');
-        setTimeout(() => { const ta = panelEl.querySelector('#crm-compose-text'); if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } }, 50);
+        if (await verifyOwnership(dev, conflict.threadId)) {
+          if (STATE.ui.conflict === conflict) STATE.ui.conflict = null;
+          toast('已恢复写入权限', '点击返回原生会话', 'ok', null, conflict);
+        } else toast('会话仍为只读', '未能确认写入权限，请检查占用情况', 'warn');
         return;
       }
-      case 'open-model-selector': {
-        await loadModelsIfNeeded(true);
-        const det = panelEl.querySelector('details');
-        if (det) det.open = true;
-        renderPanel();
-        const det2 = panelEl.querySelector('details');
-        if (det2) det2.open = true;
-        return;
-      }
-      case 'choose-model': {
-        STATE.ui.composeModel = el.dataset.model || '';
-        if (el.dataset.effort) STATE.ui.composeEffort = el.dataset.effort;
-        STATE.ui.modelQuery = '';
-        renderPanel();
-        return;
-      }
-      case 'toggle-plan-mode': {
-        STATE.ui.composeMode = STATE.ui.composeMode === 'plan' ? 'default' : 'plan';
-        renderPanel();
-        return;
-      }
-      case 'pick-compose-files': {
-        const inp = panelEl.querySelector('#crm-compose-file-input');
-        if (inp) inp.click();
-        return;
-      }
-      case 'remove-compose-file': {
-        const idx = Number(el.dataset.idx);
-        if (idx >= 0 && idx < STATE.ui.composeFiles.length) STATE.ui.composeFiles.splice(idx, 1);
-        renderPanel();
-        return;
-      }
-      case 'send-message': sendCurrentCompose(); return;
-      case 'insert-into-native-composer': {
-        const okInsert = insertIntoCodexComposer(STATE.ui.composeText);
-        toast(okInsert ? '已填入 Codex 输入框' : '未找到原生输入框', okInsert ? '已在 Codex 原生输入框中填入文本，请确认后发送' : '可直接使用面板「发送消息」按钮发送', okInsert ? 'ok' : 'warn');
-        if (okInsert) closePanel();
-        return;
-      }
-      case 'reload-readonly': if (STATE.ui.currentThreadId) loadThreadDetail(STATE.ui.currentThreadId, false); return;
-      case 'reload-thread': if (STATE.ui.currentThreadId) loadThreadDetail(STATE.ui.currentThreadId, false); return;
-      case 'dismiss-conflict': STATE.ui.threadConflict = false; renderPanel(); return;
       case 'download-mentioned-file': {
         const p = el.dataset.path || '';
-        const threadId = el.dataset.thread || STATE.ui.currentThreadId;
+        const threadId = el.dataset.thread;
+        if (!p || !threadId || el.dataset.device !== STATE.activeDeviceId) return;
         const r = await api(`/api/client/devices/${encodeURIComponent(STATE.activeDeviceId)}/files/download`, {
           method: 'POST', body: { path: p, threadId, mentioned: true },
         });
@@ -2173,7 +1465,7 @@ async function handleAction(act, el) {
         else toast('下载未完成', (r && r.error) || '需 P2P/LAN 直连链路', 'warn');
         return;
       }
-      case 'send-file-to-computer': sendFilesToComputerFlow(); return;
+      case 'send-file-to-computer': return await sendFilesToComputerFlow();
       case 'sync-inbox': {
         if (!STATE.activeDeviceId) return;
         const r = await api('/api/client/transfers/sync', { method: 'POST', body: { deviceId: STATE.activeDeviceId, manual: true } });
@@ -2246,7 +1538,7 @@ async function handleAction(act, el) {
         return;
       }
       case 'cancel-transfer': {
-        await api(`/api/client/transfers/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: {} });
+        checked(await api(`/api/client/transfers/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: {} }));
         const r = await api('/api/client/transfers');
         if (r && r.items) STATE.transfers = r.items;
         renderPanel();
@@ -2286,13 +1578,12 @@ async function handleAction(act, el) {
         return;
       }
       case 'cancel-offline': {
-        await api(`/api/client/offline/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        checked(await api(`/api/client/offline/${encodeURIComponent(id)}`, { method: 'DELETE' }));
         await loadReceiptsAndOffline();
-        if (STATE.ui.open && STATE.ui.tab === 'threads') renderPanel();
         return;
       }
       case 'flush-offline': {
-        await api('/api/client/offline/flush', { method: 'POST', body: { deviceId: STATE.activeDeviceId } });
+        checked(await api('/api/client/offline/flush', { method: 'POST', body: { deviceId: STATE.activeDeviceId } }));
         toast('已触发离线队列发送', '按各目标会话顺序投递，未确认项不会重发', 'info');
         setTimeout(loadReceiptsAndOffline, 1500);
         return;
@@ -2303,9 +1594,8 @@ async function handleAction(act, el) {
         if (!delId) return;
         const r = await api(`/api/client/receipts/${encodeURIComponent(delId)}/refresh`, { method: 'POST', body: {} });
         await loadReceiptsAndOffline();
-        if (STATE.ui.open && STATE.ui.tab === 'threads') renderPanel();
-        const rec = r && r.receipt;
-        toast('回执核对完成', rec ? `当前状态：${rec.status}（仅查询状态，未重发内容）` : '', rec && rec.status === 'confirmed' ? 'ok' : 'info');
+        const rec = checked(r).receipt;
+        toast('回执核对完成', rec ? `当前状态：${receiptBadge(rec)[1]}（未重发）` : '', 'info');
         return;
       }
       case 'upload-wallpaper': {
@@ -2328,8 +1618,7 @@ async function handleAction(act, el) {
         await nativeAction('app:notify', {
           title: 'CodexRM 通知测试',
           body: '点击此气泡可回到 CodexRM 窗口',
-          threadId: STATE.ui.currentThreadId || '',
-          deviceId: STATE.activeDeviceId || '',
+          threadId: '', deviceId: '',
         });
         toast('已发送测试通知', '若系统开启了专注助手可能静默显示在通知中心', 'ok');
         return;
@@ -2343,7 +1632,7 @@ async function handleAction(act, el) {
         return;
       }
       case 'update-download': {
-        await api('/api/client/update/download', { method: 'POST', body: {} });
+        checked(await api('/api/client/update/download', { method: 'POST', body: {} }));
         toast('已开始下载更新', '下载完成后会校验 SHA256，可随时查看进度', 'info');
         setTimeout(async () => { STATE.update = await api('/api/client/update'); renderPanel(); }, 800);
         renderPanel();
@@ -2352,7 +1641,7 @@ async function handleAction(act, el) {
       case 'update-apply': {
         const r = await api('/api/client/update/apply', { method: 'POST', body: {} });
         if (r && r.ok) {
-          toast('更新程序已启动', r.mode === 'installer' ? '安装程序已打开，请按向导完成安装' : `更新包路径：${r.localPath || ''}`, 'ok');
+          toast(r.mode === 'installer' ? '更新程序已启动' : '更新包已就绪', r.mode === 'installer' ? '安装程序已打开，请按向导完成安装' : `更新包路径：${r.localPath || ''}`, 'ok');
           if (r.mode === 'package' && r.localPath) await nativeAction('shell:openPath', { path: r.localPath });
         } else {
           toast('无法应用更新', (r && r.error) || '', 'err');
@@ -2389,15 +1678,7 @@ function onPanelClick(e) {
   const tabBtn = e.target.closest('button[data-tab]');
   if (tabBtn) {
     const nextTab = tabBtn.dataset.tab;
-    if (STATE.ui.tab === 'threads' && nextTab !== 'threads') {
-      // keep currentThreadId so returning resumes quickly
-    }
     openPanel(nextTab);
-    return;
-  }
-  const openThread = e.target.closest('[data-thread-open]');
-  if (openThread && !e.target.closest('button')) {
-    openThreadInViewer(openThread.dataset.threadOpen);
     return;
   }
   const actBtn = e.target.closest('button[data-act]');
@@ -2416,18 +1697,6 @@ function onPanelChange(e) {
 
   switch (f) {
     case 'pairAllowCleartext': STATE.ui.pairAllowCleartext = !!t.checked; break;
-    case 'threadsArchived':
-      STATE.ui.threadsArchived = !!t.checked;
-      loadThreads(false);
-      break;
-    case 'composeSteer': STATE.ui.composeSteer = !!t.checked; break;
-    case 'composeQueue': STATE.ui.composeQueue = !!t.checked; break;
-    case 'composeAllowOffline': STATE.ui.composeAllowOffline = !!t.checked; break;
-    case 'composeModel': STATE.ui.composeModel = t.value; renderPanel(); break;
-    case 'composeEffort': STATE.ui.composeEffort = t.value; break;
-    case 'composeSandbox': STATE.ui.composeSandbox = t.value; break;
-    case 'composeApproval': STATE.ui.composeApproval = t.value; break;
-    case 'composeProvider': STATE.ui.composeProvider = t.value; break;
     case 'autoReceiveFiles':
       STATE.prefs.autoReceiveFiles = !!t.checked;
       savePrefs({ autoReceiveFiles: STATE.prefs.autoReceiveFiles });
@@ -2436,7 +1705,6 @@ function onPanelChange(e) {
       STATE.prefs.theme = t.value;
       window.CodexRM.setTheme(t.value);
       if (root) root.classList.toggle('crm-light', themeIsLight());
-      if (themeIsLight()) root.classList.add('crm-light'); else root.classList.remove('crm-light');
       savePrefs({ theme: t.value });
       nativeAction('window:setTheme', { theme: themeIsLight() ? 'light' : 'dark' });
       renderPanel();
@@ -2452,6 +1720,20 @@ function onPanelChange(e) {
       window.CodexRM.applyPrefs(STATE.prefs);
       savePrefs({ wallpaperOpacity: STATE.prefs.wallpaperOpacity });
       break;
+    case 'speechEnabled':
+    case 'speechRate': {
+      if (f === 'speechEnabled') {
+        speechPrefs.enabled = !!t.checked;
+        if (!speechPrefs.enabled) stopSpeech();
+        const rate = panelEl?.querySelector('#crm-speech-rate');
+        if (rate) rate.disabled = !speechPrefs.enabled;
+        renderDock();
+      } else if (speechRates.includes(Number(t.value))) {
+        speechPrefs.rate = Number(t.value);
+      }
+      try { window.localStorage.setItem(speechKey, JSON.stringify(speechPrefs)); } catch (_) {}
+      break;
+    }
     case 'prefSoundEnabled':
       STATE.prefs.soundEnabled = !!t.checked;
       savePrefs({ soundEnabled: STATE.prefs.soundEnabled });
@@ -2471,14 +1753,11 @@ function onPanelChange(e) {
   if (t.id === 'crm-pair-cleartext') {
     STATE.ui.pairAllowCleartext = !!t.checked;
   }
-  if (t.id === 'crm-compose-file-input' && t.files && t.files.length) {
-    stageFilesFromList(Array.from(t.files));
-  }
   if (t.id === 'crm-assistant-file-input' && t.files && t.files.length) {
-    uploadAssistantBrowserFiles(Array.from(t.files));
+    uploadAssistantBrowserFiles(Array.from(t.files)).catch(e => toast('发送失败', e.message, 'err'));
   }
   if (t.id === 'crm-wallpaper-input' && t.files && t.files[0]) {
-    uploadWallpaperFile(t.files[0]);
+    uploadWallpaperFile(t.files[0]).catch(e => toast('壁纸设置失败', e.message, 'err'));
   }
   if (t.id === 'crm-qr-file' && t.files && t.files[0]) {
     decodeQrFromImageFile(t.files[0]);
@@ -2490,21 +1769,10 @@ function onPanelInput(e) {
   if (!t || !t.dataset || !t.dataset.field) return;
   const f = t.dataset.field;
   switch (f) {
+    case 'workspacePath': STATE.ui.workspacePath = t.value; break;
     case 'pairInput': STATE.ui.pairInput = t.value; break;
     case 'pairServer': STATE.ui.pairServer = t.value; break;
     case 'pairAlias': STATE.ui.pairAlias = t.value; break;
-    case 'threadsCwd': STATE.ui.threadsCwd = t.value; break;
-    case 'threadSearch': STATE.ui.threadSearch = t.value; break;
-    case 'composeText': STATE.ui.composeText = t.value; break;
-    case 'composeCwd': STATE.ui.composeCwd = t.value; break;
-    case 'currentThreadTarget': STATE.ui.targetThreadId = t.value; break;
-    case 'composeExpectedTurnId': STATE.ui.composeExpectedTurnId = t.value; break;
-    case 'modelQuery': {
-      STATE.ui.modelQuery = t.value;
-      const box = panelEl.querySelector('#crm-model-filtered-list');
-      if (box) box.innerHTML = `<div class="crm-row-tight">${filteredModelButtonsHtml()}</div>`;
-      break;
-    }
     case 'prefFontScale':
       STATE.prefs.fontScale = Number(t.value) || 1;
       window.CodexRM.applyPrefs(STATE.prefs);
@@ -2531,7 +1799,7 @@ async function uploadAssistantBrowserFiles(files) {
   for (const f of files) {
     const res = await window.CodexRM.nativeFetch('/api/client/stage-file', {
       method: 'POST',
-      headers: { 'X-File-Name': encodeURIComponent(f.name || 'file.bin'), 'Content-Type': f.type || 'application/octet-stream' },
+      headers: { 'X-CodexRM-CSRF': '1', 'X-File-Name': encodeURIComponent(f.name || 'file.bin'), 'Content-Type': f.type || 'application/octet-stream' },
       body: f,
       credentials: 'same-origin',
     }).then(r => r.json());
@@ -2550,7 +1818,7 @@ async function uploadAssistantBrowserFiles(files) {
 async function uploadWallpaperFile(file) {
   const res = await window.CodexRM.nativeFetch('/api/client/wallpaper', {
     method: 'POST',
-    headers: { 'Content-Type': file.type || 'application/octet-stream' },
+    headers: { 'X-CodexRM-CSRF': '1', 'Content-Type': file.type || 'application/octet-stream' },
     body: file,
     credentials: 'same-origin',
   }).then(r => r.json());
@@ -2563,53 +1831,140 @@ async function uploadWallpaperFile(file) {
   renderPanel();
 }
 
+function createQrDetector() {
+  try {
+    if (typeof window.BarcodeDetector === 'function') {
+      return new window.BarcodeDetector({ formats: ['qr_code'] });
+    }
+  } catch (_) {}
+  toast('当前环境不支持二维码识别', '请直接粘贴配对链接或配对码。', 'warn');
+  return null;
+}
+
+function importPairQr(text) {
+  STATE.ui.pairInput = text;
+  STATE.ui.pairPreview = null;
+  toast('已识别二维码', '配对码已填入输入框，点击「配对并连接」', 'ok');
+  renderPanel();
+  panelEl?.querySelector('#crm-pair-input')?.focus?.();
+}
+
 async function decodeQrFromImageFile(file) {
-  if (typeof window.BarcodeDetector !== 'function') {
-    toast('当前运行时无条码解码器', '可手动粘贴二维码下方的配对码文本', 'warn');
+  const detector = createQrDetector();
+  if (!detector) return;
+  try {
+    const bitmap = await createImageBitmap(file);
+    let codes;
+    try { codes = await detector.detect(bitmap); } finally { bitmap.close(); }
+    const text = codes?.[0]?.rawValue?.trim();
+    if (text) importPairQr(text);
+    else toast('未识别到二维码', '请换一张更清晰的二维码图片', 'warn');
+  } catch (_) {
+    toast('二维码识别失败', '请换一张图片，或直接粘贴配对链接。', 'warn');
+  }
+}
+
+// A separate dialog survives soft refreshes of the pairing form. Each acquisition
+// owns its stream, including when permission arrives after the dialog has closed.
+let qrCamera = null;
+
+function stopQrTracks(stream) {
+  for (const track of stream.getTracks()) {
+    try { track.stop(); } catch (_) {}
+  }
+}
+
+function closeQrCamera() {
+  const scan = qrCamera;
+  if (!scan) return;
+  qrCamera = null;
+  clearTimeout(scan.timer);
+  if (scan.stream) stopQrTracks(scan.stream);
+  scan.video.srcObject = null;
+  if (scan.dialog.open) scan.dialog.close();
+  scan.dialog.remove();
+}
+
+async function openQrCamera() {
+  if (qrCamera) return;
+  const detector = createQrDetector();
+  if (!detector) return;
+  const fallback = '可从二维码图片识别，或直接粘贴配对链接。';
+  let media;
+  try { media = window.navigator?.mediaDevices; } catch (_) {}
+  if (typeof media?.getUserMedia !== 'function') {
+    toast('当前环境不支持摄像头', fallback, 'warn');
     return;
   }
+  const dialog = document.createElement('dialog');
+  dialog.className = 'crm-scanner';
+  dialog.setAttribute('aria-labelledby', 'crm-scanner-title');
+  dialog.innerHTML = `
+    <div class="crm-card-title"><span id="crm-scanner-title">摄像头扫码</span>
+      <button type="button" class="crm-btn" autofocus>取消</button>
+    </div>
+    <video autoplay muted playsinline aria-label="摄像头预览"></video>
+    <div class="crm-sub" role="status">正在打开摄像头，请允许访问。</div>`;
+  const video = dialog.querySelector('video');
+  const scan = { dialog, video };
+  qrCamera = scan;
+  function finish(error) {
+    if (qrCamera !== scan) return;
+    closeQrCamera();
+    if (error) toast(error, fallback, 'warn');
+  }
+  const failed = () => finish('扫码中断，请检查摄像头后重试');
+  dialog.querySelector('button').addEventListener('click', () => finish());
+  dialog.addEventListener('cancel', () => finish());
+  dialog.addEventListener('close', () => finish());
+  video.addEventListener('error', failed);
+
+  async function detect() {
+    if (qrCamera !== scan) return;
+    try {
+      if (video.readyState >= 2) {
+        const codes = await detector.detect(video);
+        if (qrCamera !== scan) return;
+        const text = codes?.[0]?.rawValue?.trim();
+        if (text) {
+          finish();
+          importPairQr(text);
+          return;
+        }
+      }
+      scan.timer = setTimeout(detect, 180);
+    } catch (_) { failed(); }
+  }
+
   try {
-    const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
-    const bitmap = await createImageBitmap(file);
-    const codes = await detector.detect(bitmap);
-    bitmap.close();
-    if (codes && codes.length && codes[0].rawValue) {
-      STATE.ui.pairInput = String(codes[0].rawValue).trim();
-      STATE.ui.pairPreview = null;
-      toast('已识别二维码', '配对码已填入输入框，点击「配对并连接」', 'ok');
-      renderPanel();
-    } else {
-      toast('未识别到二维码', '请换一张更清晰的二维码图片', 'warn');
+    root.appendChild(dialog);
+    dialog.showModal();
+    if (window.BarcodeDetector.getSupportedFormats) {
+      const formats = await window.BarcodeDetector.getSupportedFormats();
+      if (qrCamera !== scan) return;
+      if (!formats.includes('qr_code')) {
+        finish();
+        toast('当前环境不支持二维码识别', '请直接粘贴配对链接或配对码。', 'warn');
+        return;
+      }
     }
-  } catch (e) {
-    toast('二维码识别失败', String(e.message || e), 'err');
+    const stream = await media.getUserMedia({ video: { facingMode: 'environment' } });
+    if (qrCamera !== scan) { stopQrTracks(stream); return; }
+    scan.stream = stream;
+    const tracks = stream.getTracks();
+    if (!tracks.length || tracks.every(track => track.readyState === 'ended')) return failed();
+    for (const track of tracks) track.addEventListener?.('ended', failed);
+    video.srcObject = stream;
+    await video.play();
+    if (qrCamera !== scan) return;
+    dialog.querySelector('[role="status"]').textContent = '将配对二维码放入画面。识别成功后自动关闭摄像头，确认后再连接。';
+    await detect();
+  } catch (error) {
+    if (error?.name === 'NotAllowedError') finish('未获摄像头权限，请在系统设置中允许访问');
+    else if (scan.stream) failed();
+    else finish('无法打开摄像头，请检查设备是否可用');
   }
 }
-
-function insertIntoCodexComposer(text) {
-  if (!text || !text.trim()) return false;
-  const candidates = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]'))
-    .filter(el => {
-      if (root && root.contains(el)) return false;
-      const r = el.getBoundingClientRect();
-      return r.width > 100 && r.height > 20 && r.bottom > window.innerHeight * 0.4;
-    });
-  const el = candidates[candidates.length - 1];
-  if (!el) return false;
-  el.focus();
-  try {
-    if (el.tagName === 'TEXTAREA') {
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-      setter.call(el, (el.value ? el.value + '\n' : '') + text);
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-    } else {
-      document.execCommand('insertText', false, text);
-    }
-    return true;
-  } catch (_) { return false; }
-}
-
-// ---------- Toasts & Tray ----------
 
 function renderToasts() {
   if (!toastStackEl) return;
@@ -2629,18 +1984,25 @@ function onToastClick(e) {
   const t = STATE.ui.toasts.find(x => x.id === card.dataset.toastId);
   STATE.ui.toasts = STATE.ui.toasts.filter(x => x.id !== card.dataset.toastId);
   renderToasts();
-  if (t && t.target === 'transfers') openPanel('transfers');
+  if (t && t.target === 'transport') openPanel('transport');
+  else if (t && t.target === 'transfers') openPanel('transfers');
   else if (t && t.target === 'queue') openPanel('queue');
-  else if (t && t.threadId) {
+  else if (t && t.threadId && t.deviceId) {
     if (t.deviceId && t.deviceId !== STATE.activeDeviceId) {
       openThreadForDeviceLater(t.deviceId, t.threadId);
     } else {
-      openThreadInViewer(t.threadId);
+      openNativeThread(t.threadId);
     }
   }
 }
 
+function openNativeThread(threadId) {
+  closePanel();
+  window.CodexRM.navigate(threadId);
+}
+
 async function openThreadForDeviceLater(deviceId, threadId) {
+  stopOverlayMedia();
   try { sessionStorage.setItem('codexrm:pendingOpenThread', JSON.stringify({ deviceId, threadId })); } catch (_) {}
   await window.CodexRM.switchDevice(deviceId);
 }
@@ -2648,9 +2010,7 @@ async function openThreadForDeviceLater(deviceId, threadId) {
 function handleTrayAction(p) {
   if (!p) return;
   if (p.action === 'new-thread') {
-    STATE.ui.currentThreadId = '';
-    STATE.ui.targetThreadId = '';
-    openPanel('threads');
+    openNativeThread();
     return;
   }
   if (p.action === 'transfers') { openPanel('transfers'); return; }
@@ -2660,9 +2020,10 @@ function handleTrayAction(p) {
     return;
   }
   if (p.threadId) {
-    const devId = p.deviceId || STATE.activeDeviceId;
+    const devId = p.deviceId;
+    if (!devId) return;
     if (devId && devId !== STATE.activeDeviceId) openThreadForDeviceLater(devId, p.threadId);
-    else openThreadInViewer(p.threadId);
+    else openNativeThread(p.threadId);
     return;
   }
   if (!STATE.ui.open) openPanel(STATE.ui.tab || 'devices');
@@ -2692,7 +2053,10 @@ function installHostAndBridgeListeners() {
         break;
       }
       case 'devices.active': {
-        if (p && p.deviceId) STATE.activeDeviceId = p.deviceId;
+        if (p?.deviceId !== undefined) {
+          setActiveDevice(p.deviceId || null);
+          scheduleSoftRefresh();
+        }
         break;
       }
       case 'prefs': {
@@ -2722,6 +2086,7 @@ function installHostAndBridgeListeners() {
         scheduleSoftRefresh();
         break;
       }
+      case 'delivery':
       case 'receipt': {
         if (p && p.deliveryId) {
           const idx = STATE.receipts.findIndex(r => r.deliveryId === p.deliveryId);
@@ -2731,8 +2096,10 @@ function installHostAndBridgeListeners() {
         }
         break;
       }
+      case 'offline':
       case 'offline.queue': {
-        if (Array.isArray(p)) {
+        if (Array.isArray(p) && !p.length) void loadReceiptsAndOffline();
+        else if (Array.isArray(p)) {
           // Merge per device list into global list.
           const devIds = new Set(p.map(m => m.deviceId));
           const rest = STATE.offline.filter(m => !devIds.has(m.deviceId));
@@ -2746,20 +2113,6 @@ function installHostAndBridgeListeners() {
         scheduleSoftRefresh();
         break;
       }
-      case 'thread.conflict': {
-        if (!p || !p.deviceId || p.deviceId === STATE.activeDeviceId) {
-          STATE.ui.threadConflict = true;
-          STATE.ui.threadReadOnly = true;
-          if (p && p.threadId) {
-            if (!STATE.ui.currentThreadId || STATE.ui.currentThreadId === p.threadId) {
-              STATE.ui.currentThreadId = p.threadId;
-              openThreadInViewer(p.threadId);
-            }
-          }
-          scheduleSoftRefresh();
-        }
-        break;
-      }
       case 'toast': {
         if (p && typeof p === 'object') {
           toast(p.title || 'CodexRM 通知', p.body || '', p.kind === 'approval' ? 'warn' : 'info', p.target, { threadId: p.threadId, deviceId: p.deviceId });
@@ -2767,8 +2120,8 @@ function installHostAndBridgeListeners() {
             nativeAction('app:notify', {
               title: String(p.title || 'CodexRM').slice(0, 120),
               body: String(p.body || '').slice(0, 240),
-              threadId: p.threadId || '',
-              deviceId: p.deviceId || STATE.activeDeviceId || '',
+              threadId: p.deviceId ? p.threadId || '' : '',
+              deviceId: p.deviceId || '',
             });
           }
           if (STATE.prefs.soundEnabled) {
@@ -2778,28 +2131,24 @@ function installHostAndBridgeListeners() {
         }
         break;
       }
-      case 'agent.message': {
-        if (p && p.deviceId === STATE.activeDeviceId && p.method === 'item/completed' && STATE.ui.open && STATE.ui.tab === 'threads' && STATE.ui.currentThreadId) {
-          scheduleThreadPoll();
-        } else if (p && p.deviceId === STATE.activeDeviceId && (p.method === 'turn/completed' || p.method === 'thread/name/updated' || p.method === 'turn/started') && STATE.ui.currentThreadId) {
-          scheduleThreadPoll();
-        }
-        break;
-      }
     }
   });
 
   window.addEventListener('codexrm:conflict', e => {
     const d = e.detail || {};
-    if (!d.deviceId || d.deviceId === STATE.activeDeviceId) {
-      STATE.ui.threadConflict = true;
-      STATE.ui.threadReadOnly = true;
-      if (d.threadId && !STATE.ui.currentThreadId) {
-        STATE.ui.currentThreadId = d.threadId;
-        openPanel('threads', { wide: true });
-        loadThreadDetail(d.threadId, false);
-      } else if (STATE.ui.open) renderPanel();
-    }
+    if (d.deviceId !== STATE.activeDeviceId || !d.threadId) return;
+    STATE.ui.conflict = d;
+    toast('会话当前只读', '点击查看电脑端占用情况', 'warn', 'transport');
+    scheduleSoftRefresh();
+  });
+  window.addEventListener('codexrm:delivery', e => {
+    if (e.detail?.deviceId !== STATE.activeDeviceId) return;
+    toast(e.detail.offline ? '已加入本机离线队列' : '等待电脑确认', '点击查看回执和队列，请勿重复发送', 'warn', 'queue');
+    void loadReceiptsAndOffline();
+  });
+  window.addEventListener('codexrm:approval-error', e => toast('审批未送达', e.detail.message, 'err'));
+  window.addEventListener('codexrm:files-changed', () => {
+    if (STATE.ui.tab === 'transfers') scheduleSoftRefresh();
   });
 
   window.addEventListener('codexrm:need-pairing', () => {
@@ -2836,33 +2185,16 @@ function updateTransferCardsOnly() {
   body.scrollTop = st;
 }
 
-let threadPollTimer = null;
-function scheduleThreadPoll() {
-  if (threadPollTimer) return;
-  threadPollTimer = setTimeout(() => {
-    threadPollTimer = null;
-    if (STATE.ui.currentThreadId && STATE.ui.open && STATE.ui.tab === 'threads') {
-      loadThreadDetail(STATE.ui.currentThreadId, true);
-    }
-  }, 900);
-}
-
 function restorePendingNavigation() {
   try {
     const raw = sessionStorage.getItem('codexrm:pendingOpenThread');
     if (raw) {
       sessionStorage.removeItem('codexrm:pendingOpenThread');
       const obj = JSON.parse(raw);
-      if (obj && obj.threadId && (!obj.deviceId || obj.deviceId === STATE.activeDeviceId)) {
-        openThreadInViewer(obj.threadId);
+      if (obj && obj.threadId && obj.deviceId && obj.deviceId === STATE.activeDeviceId) {
+        openNativeThread(obj.threadId);
         return true;
       }
-    }
-    if (sessionStorage.getItem('codexrm:openThreadsAfterSwitch')) {
-      sessionStorage.removeItem('codexrm:openThreadsAfterSwitch');
-      openPanel('threads');
-      loadThreads(false);
-      return true;
     }
   } catch (_) {}
   return false;
@@ -2888,21 +2220,16 @@ function installSmokeReporter() {
       clearInterval(poll);
 
       let extra = {};
-      if (smokePanel) {
-        openPanel(smokePanel, { wide: smokePanel === 'threads' });
-        if (smokePanel === 'threads') {
-          await loadThreads(false).catch(() => {});
-          if (smokeThread) {
-            STATE.ui.currentThreadId = smokeThread;
-            await loadThreadDetail(smokeThread, false).catch(() => {});
-          }
-        }
+      if (smokePanel || smokeThread) {
+        if (smokeThread) openNativeThread(smokeThread);
+        else if (TABS.some(t => t.id === smokePanel)) openPanel(smokePanel);
         await new Promise(r => setTimeout(r, 900));
       }
 
       const stateSnap = window.CodexRM.startSmokeScreenshotState();
       const loaderStillCovering = document.body && document.body.hasAttribute('data-desktop-starting');
-      const ok = !!(hasChildren && window.CodexRM && window.CodexRM.getState().authenticated);
+      const currentText = rootDiv?.innerText || '';
+      const ok = !/Couldn't load messages|ChatGPT hit a snag/i.test(currentText) && !!(hasChildren && window.CodexRM && window.CodexRM.getState().authenticated);
       const report = {
         ok: ok && !loaderStillCovering && rootText.trim().length > 0,
         frontendRendered: hasChildren,
@@ -2929,7 +2256,7 @@ function boot() {
   window.CodexRM.ready.then(async () => {
     STATE.ready = true;
     await refreshBootstrap();
-    loadCapabilities(STATE.activeDeviceId);
+    root.classList.toggle('crm-light', themeIsLight());
     if (!restorePendingNavigation()) {
       // Surface pairing panel on first run with zero devices so user can pair immediately.
       if (!STATE.devices.length) openPanel('devices');

@@ -30,29 +30,25 @@ func (g guardConfig) allowed(r *http.Request) bool {
 			return false
 		}
 	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-			return false
-		}
-		if !strings.EqualFold(u.Host, r.Host) {
-			return false
-		}
+	if len(r.Header.Values("Origin")) != 0 && !g.sameOrigin(r) {
+		return false
 	}
 	return true
 }
 
 func tokenFromRequest(r *http.Request) string {
-	auth := r.Header.Get("Authorization")
-	if strings.HasPrefix(auth, "Bearer ") {
-		if t := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")); t != "" {
-			return t
+	if r.URL.Path != "/api/client/ws" {
+		auth := r.Header.Get("Authorization")
+		if strings.HasPrefix(auth, "Bearer ") {
+			if t := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")); t != "" {
+				return t
+			}
 		}
 	}
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
 		return c.Value
 	}
-	return r.URL.Query().Get("token")
+	return ""
 }
 
 func checkToken(r *http.Request, g guardConfig) bool {
@@ -90,26 +86,17 @@ func writeErr(w http.ResponseWriter, status int, err error) {
 
 func (s *Server) guardMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		if !s.guard.allowed(r) {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "仅允许本机回环访问"})
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "request origin is not allowed"})
 			return
 		}
-		// Normalize repeated leading slashes (e.g. "//api/client/...") so auth checks and
-		// API routing agree on the exact canonical path.
 		cleaned := path.Clean("/" + strings.TrimLeft(r.URL.Path, "/"))
-		isAPI := cleaned == "/api" || strings.HasPrefix(cleaned, "/api/") || strings.HasPrefix(strings.ToLower(cleaned), "/api")
+		isAPI := cleaned == "/api" || strings.HasPrefix(cleaned, "/api/") || strings.HasPrefix(strings.ToLower(cleaned), "/api/")
 		if isAPI {
-			switch cleaned {
-			case "/api/client/auth", "/api/client/health", "/api/client/visualization/frame":
-			default:
-				if !checkToken(r, s.guard) {
-					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "未授权访问本地客户端后端"})
-					return
-				}
-			}
 			if r.URL.Path != cleaned {
 				r2 := r.Clone(r.Context())
 				u := *r.URL
@@ -118,9 +105,58 @@ func (s *Server) guardMiddleware(next http.Handler) http.Handler {
 				r2.URL = &u
 				r = r2
 			}
+			if cleaned == "/api/client/ws" && !s.guard.sameOrigin(r) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "websocket origin is required"})
+				return
+			}
+			switch cleaned {
+			case "/api/client/auth", "/api/client/health", "/api/client/visualization/frame":
+			default:
+				if !checkToken(r, s.guard) {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "session is required"})
+					return
+				}
+			}
+			if allowed := routeMethods(cleaned); len(allowed) > 0 && !methodAllowed(r.Method, allowed...) {
+				writeMethodNotAllowed(w, allowed...)
+				return
+			}
+			publicMutation := cleaned == "/api/client/auth" || cleaned == "/api/client/pair/preview" || cleaned == "/api/client/pair" || cleaned == "/api/client/visualization/frame"
+			if isMutatingHTTPMethod(r.Method) && !publicMutation && !s.guard.mutationAllowed(r) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "csrf check failed"})
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isMutatingHTTPMethod(method string) bool {
+	return method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch || method == http.MethodDelete
+}
+
+func (g guardConfig) sameOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" || len(r.Header.Values("Origin")) != 1 {
+		return false
+	}
+	u, err := url.Parse(origin)
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if err != nil || u.Scheme != scheme || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+func (g guardConfig) mutationAllowed(r *http.Request) bool {
+	if _, err := r.Cookie(sessionCookieName); err == nil && !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		csrf := r.Header.Values("X-CodexRM-CSRF")
+		return len(csrf) == 1 && csrf[0] == "1" && g.sameOrigin(r)
+	}
+	return true
 }
 
 func setSessionCookie(w http.ResponseWriter, token string, maxAge int) {

@@ -19,6 +19,23 @@
   }
 
   var initialTheme = safeGetLS(THEME_KEY) || "dark";
+  var INLINE_FAVICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%233b82f6'/%3E%3C/svg%3E";
+  function ensureInlineFavicon() {
+    try {
+      if (!document.head || document.head.querySelector('link[rel~="icon"]')) return;
+      var link = document.createElement("link");
+      link.rel = "icon";
+      link.type = "image/svg+xml";
+      link.href = INLINE_FAVICON;
+      document.head.appendChild(link);
+    } catch (_) {}
+  }
+  ensureInlineFavicon();
+  try {
+    if (document.readyState === "loading" && typeof document.addEventListener === "function") {
+      document.addEventListener("DOMContentLoaded", ensureInlineFavicon, { once: true });
+    }
+  } catch (_) {}
   try {
     rootEl.dataset.codexWindowType = "electron";
     rootEl.dataset.codexOs = "win32";
@@ -58,6 +75,11 @@
     debug.errors.push({ kind: kind, message: String(msg || "").slice(0, 800), extra: extra || null, t: Date.now() });
   }
 
+  function isMessagingRoomLoadError(value) {
+    var text = String(value || "");
+    return /restricted\.aeonMessaging\.loadError|MessagingRoomView|Couldn't load messages|Couldn['’]t load messages/i.test(text);
+  }
+
   window.addEventListener("error", function (ev) {
     var target = ev && ev.target;
     if (target && target !== window && target.tagName) {
@@ -65,11 +87,23 @@
       if (debug.resourceErrors.length < 100) debug.resourceErrors.push({ tag: target.tagName, src: String(src).slice(0, 300), t: Date.now() });
       return;
     }
-    recordError("error", ev && (ev.message || (ev.error && ev.error.stack)) || "error");
+    var message = ev && (ev.message || (ev.error && ev.error.stack)) || "error";
+    if (isMessagingRoomLoadError(message)) {
+      try { ev.preventDefault(); ev.stopImmediatePropagation(); } catch (_) {}
+      recordNote("MessagingRoomView load error suppressed");
+      return;
+    }
+    recordError("error", message);
   }, true);
   window.addEventListener("unhandledrejection", function (ev) {
     var r = ev && ev.reason;
-    recordError("unhandledrejection", (r && (r.stack || r.message)) || String(r));
+    var message = (r && (r.stack || r.message)) || String(r);
+    if (isMessagingRoomLoadError(message)) {
+      try { ev.preventDefault(); ev.stopImmediatePropagation(); } catch (_) {}
+      recordNote("MessagingRoomView rejection suppressed");
+      return;
+    }
+    recordError("unhandledrejection", message);
   });
 
   // --- Loopback-only network guard (prevents telemetry/cloud traffic and CSP console noise) ---
@@ -107,15 +141,28 @@
   var nativeFetch = window.fetch ? window.fetch.bind(window) : null;
   function localFetch(input, init) {
     if (!nativeFetch) return Promise.reject(new Error("fetch unavailable"));
+    var url = typeof input === "string" || input instanceof URL ? String(input) : input.url;
+    var info = urlHostOf(url);
+    if (!info || !isAllowedHttpUrl(url)) return Promise.reject(new Error("Only same-origin requests are supported"));
+    if (info.sameOrigin && info.url.pathname.startsWith("/api/client/")) {
+      if (info.url.searchParams.has("token")) return Promise.reject(new Error("Use the session cookie"));
+      init = Object.assign({}, init, { credentials: "same-origin" });
+      if (/^(POST|PUT|PATCH|DELETE)$/i.test(init.method || input.method || "GET")) {
+        var headers = new Headers(init.headers || input.headers);
+        headers.set("X-CodexRM-CSRF", "1");
+        init.headers = headers;
+      }
+    }
     return nativeFetch(input, init);
   }
   window.fetch = function (input, init) {
     var url = typeof input === "string" || input instanceof URL ? String(input) : (input && input.url) || "";
-    if (!isAllowedHttpUrl(url)) {
-      noteBlocked("fetch", url);
-      return Promise.resolve(new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }));
+    var stub = usageResponse(url);
+    if (stub || !isAllowedHttpUrl(url)) {
+      if (!stub) noteBlocked("fetch", url);
+      return Promise.resolve(new Response(JSON.stringify(stub || {}), { status: 200, headers: { "Content-Type": "application/json" } }));
     }
-    return nativeFetch(input, init);
+    return localFetch(input, init);
   };
 
   var nativeBeacon = navigator.sendBeacon ? navigator.sendBeacon.bind(navigator) : null;
@@ -291,10 +338,37 @@
     var resp = await apiFetch(path, opts);
     var data = null;
     try { data = await resp.json(); } catch (_) { data = null; }
-    if (!resp.ok && (!data || typeof data !== "object")) {
-      throw new Error("HTTP " + resp.status);
+    if (!data || typeof data !== "object") {
+      var invalid = new Error("Invalid client response (HTTP " + resp.status + ")");
+      invalid.status = resp.status;
+      invalid.remoteFailure = true;
+      throw invalid;
     }
-    return data || {};
+    if (!resp.ok) {
+      var err = rpcError(data, "HTTP " + resp.status);
+      err.status = resp.status;
+      err.remoteFailure = true;
+      throw err;
+    }
+    return data;
+  }
+
+  function rpcError(res, fallback) {
+    var src = res.error || res;
+    var error = new Error((typeof src === "string" ? src : src.message) || res.message || fallback || "Remote request failed");
+    error.code = src.code ?? res.code ?? -32000;
+    error.data = Object.assign({}, res.data, src.data);
+    if (res && res.ok === false) error.remoteFailure = true;
+    for (var k of ["readOnly", "conflict", "ambiguous", "outcomeUnknown", "outcomePending", "deliveryId", "receipt"]) {
+      if (res[k] !== undefined) error.data[k] = res[k];
+      if (error.data[k] !== undefined) error[k] = error.data[k];
+    }
+    return error;
+  }
+
+  function devicePath(id, action) {
+    if (!id) throw rpcError({ code: -32050, message: "请先配对并选择远程电脑" });
+    return "/api/client/devices/" + encodeURIComponent(id) + "/" + action;
   }
 
   function getActiveDeviceId() {
@@ -404,15 +478,52 @@
     });
   }
 
-  var pendingApprovals = new Map(); // "method:id" -> envelope
-  function approvalKey(method, id) { return String(method) + ":" + String(id); }
+  // HTTP /respond acknowledges transport. Only the agent's resolved event
+  // confirms that the app-server accepted the response.
+  var pendingApprovals = new Map();
+  var answering = new Set();
+  function approvalKey(deviceId, id) { return JSON.stringify([deviceId, id]); }
 
-  function requestUserSnapshot() {
-    var items = [];
-    pendingApprovals.forEach(function (env) {
-      items.push({ id: env.request.id, method: env.request.method, params: env.request.params });
+  function replayApprovals() {
+    pendingApprovals.forEach(function (env, key) {
+      if (key === approvalKey(getActiveDeviceId(), env.request.id) && !answering.has(key)) dispatchBusMessage(env);
     });
-    return items;
+  }
+
+  function retryApproval(key, message) {
+    answering.delete(key);
+    var env = pendingApprovals.get(key);
+    if (!env || key !== approvalKey(getActiveDeviceId(), env.request.id)) return;
+    recordError("respond", message);
+    dispatchBusMessage(env);
+    window.dispatchEvent(new CustomEvent("codexrm:approval-error", { detail: { message } }));
+  }
+
+  async function respondToAgent(env) {
+    var resp = env?.response;
+    var deviceId = getActiveDeviceId();
+    if (!deviceId || resp?.id == null) throw rpcError({ code: -32602, message: "Approval requires a device and request ID" });
+    var key = approvalKey(deviceId, resp.id);
+    var request = pendingApprovals.get(key)?.request;
+    if (!request || (env.requestMethod && env.requestMethod !== request.method) ||
+        (env.threadId && request.params.threadId && env.threadId !== request.params.threadId)) {
+      throw rpcError({ code: -32602, message: "Unknown or mismatched approval" });
+    }
+    if (answering.has(key)) throw new Error("Approval already submitted");
+    answering.add(key);
+    try {
+      var ack = await apiJSON(devicePath(deviceId, "respond"), {
+        method: "POST", body: { id: resp.id, result: resp.result, error: resp.error },
+      });
+      if (ack.ok !== true) throw rpcError(ack);
+      if (ack.resolved === true) {
+        pendingApprovals.delete(key);
+        answering.delete(key);
+      }
+    } catch (err) {
+      retryApproval(key, err.message);
+      throw err;
+    }
   }
 
   function normalizeRpcResult(val) {
@@ -442,12 +553,81 @@
     "permissionProfile/list": function () { return { data: [] }; },
     "app/installed": function () { return { data: [] }; },
     "plugin/installed": function () { return { data: [] }; },
-    "account/rateLimits/read": function () { return { rateLimits: null }; },
+    "account/rateLimits/read": emptyRateLimits,
+    "account/usage/read": emptyAccountUsage,
     "fuzzyFileSearch": function () { return { files: [] }; },
     "fuzzyFileSearch/sessionStart": function () { return { sessionId: "local" }; },
     "fuzzyFileSearch/sessionUpdate": function () { return {}; },
     "fuzzyFileSearch/sessionStop": function () { return {}; },
   };
+
+  // These methods are read-only metadata calls. Older agents may report an
+  // unavailable method through an HTTP status instead of JSON-RPC -32601.
+  var REMOTE_OPTIONAL_FALLBACKS = new Set([
+    "config/read", "configRequirements/read", "plugin/installed", "plugins/list",
+    "hooks/list", "mcpServerStatus/list", "permissionProfile/list", "app/installed",
+    "thread/attachment/list", "account/rateLimits/read", "account/usage/read",
+  ]);
+
+  function isMethodUnavailable(err) {
+    var status = Number(err && err.status);
+    return status === 404 || status === 501 || err?.code === -32601 ||
+      /not implemented|unsupported|method not found|unknown method|不支持.*(?:方法|接口)|未实现|方法不存在/i.test(String(err && err.message || ""));
+  }
+
+  function emptyRateLimits() {
+    var codex = { limitId: "codex", limitName: "codex", primary: null, secondary: null, credits: null, planType: "plus" };
+    return { rateLimits: codex, rateLimitsByLimitId: { codex: codex } };
+  }
+
+  function emptyAccountUsage() {
+    return Object.assign(emptyRateLimits(), { usage: usageResponse("/wham/usage") || { plan_type: "plus", rate_limit: { allowed: true, limit_reached: false } }, data: [], nextCursor: null });
+  }
+
+  // Consumer settings and the analytics preview use different response contracts.
+  function usageResponse(url) {
+    var u;
+    try { u = new URL(url, window.location.href); } catch (_) { return; }
+    var path = u.pathname.replace(/\/$/, "");
+    if (!/^https?:$/.test(u.protocol) || path.startsWith("/api/client/")) return;
+    var route = path.match(/\/(wham|pageConfigs|subscriptions|payments|students|gift-credits|accounts)\/.+$/)?.[0];
+    switch (route) {
+      case "/wham/usage":
+        var rate = { allowed: true, limit_reached: false, primary_window: null, secondary_window: null };
+        return {
+          account_id: "acc-codexrm", user_id: "user-codexrm", plan_type: "plus", email: "remote@codexrm.local",
+          rate_limit: rate, code_review_rate_limit: rate, additional_rate_limits: [],
+          credits: { has_credits: false, unlimited: false, balance: null },
+          rate_limit_reset_credits: { available_count: 0, credits: [] }, ambient_usage: null,
+          model_picker_upsell: null, promo: null,
+        };
+      case "/wham/usage/thread_usage/query": return { threads: [] };
+      case "/wham/usage/thread_usage/query_v2": return { threads: [], data_as_of: null };
+      case "/wham/usage/chatpass/apps": return { items: [], next_cursor: null };
+      case "/wham/usage/chatpass/limits": return { global_percentage: 100, per_app_percentage: {} };
+      case "/wham/usage/credit-usage-events":
+      case "/wham/usage/daily-token-usage-breakdown":
+      case "/wham/usage/daily-workspace-user-token-usage-breakdown": return { data: [] };
+      case "/wham/usage/daily-workspace-user-credit-usage":
+        return { data: [], series: [], unit: u.searchParams.get("balance_unit") || "credit" };
+      case "/wham/usage/credits/estimate": return { credits: 0, estimates: [] };
+      case "/wham/usage/plan_limit_balance_history": return { points: [], next_cursor: null };
+      case "/wham/usage/plan_limit_history":
+        return { data_as_of: null, coverage_start: null, coverage_complete: false, approximate: true, boundary_tolerance_seconds: null, periods: [] };
+      case "/wham/rate-limit-reset-credits": return { available_count: 0, history_enabled: false, credits: [], items: [] };
+      case "/wham/rate-limit-reset-credits/history": return { events: [], next_cursor: null };
+      case "/pageConfigs/usage_limits": return { show_buy_credits: false };
+      case "/pageConfigs/billing": return { show_buy_credits: false };
+      case "/payments/payment_methods": return { payment_methods: [], default_payment_method_id: null, default_payment_methods: {} };
+      case "/subscriptions/auto_top_up/settings": return { is_enabled: false, payment_method: null, auto_reload: { enabled: false, tiers: [] } };
+      case "/subscriptions/credits/discount-offer": return { offer: null };
+      case "/students/refresh_enrollment_status": return { metadata: { enrollment_step: null } };
+      case "/gift-credits/senders/eligibility": return { eligible: false };
+    }
+    if (route?.startsWith("/wham/analytics/")) return { data: [], items: [], next_cursor: null };
+    if (route?.endsWith("/remaining_balance")) return { remaining_balance: 0, balance: 0 };
+    if (route?.endsWith("/spend-controls/current-user/monthly-usage")) return { usage: 0, limit: null };
+  }
 
   function normalizeSandboxPolicy(sp, params, cwd) {
     if (sp && typeof sp === "object" && typeof sp.type === "string") {
@@ -467,17 +647,268 @@
     return { type: "workspaceWrite", writableRoots: roots, networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
   }
 
-  function normalizeThreadStartResult(result, params) {
-    if (!result || typeof result !== "object") return result;
-    var th = result.thread || {};
-    var cwd = result.cwd || th.cwd || (params && params.cwd) || "C:\\CodexRM-Workspaces";
-    result.sandbox = normalizeSandboxPolicy(result.sandbox !== undefined ? result.sandbox : (th.sandbox !== undefined ? th.sandbox : result.sandboxPolicy), params, cwd);
-    if (!Array.isArray(result.runtimeWorkspaceRoots)) {
-      result.runtimeWorkspaceRoots = Array.isArray(params && params.workspaceRoots) && params.workspaceRoots.length ? params.workspaceRoots : [cwd];
+  function normalizeThread(thread, params) {
+    if (!thread?.id || (params.threadId && thread.id !== params.threadId)) {
+      throw rpcError({ code: -32603, message: "Invalid thread response" });
     }
-    if (th && typeof th === "object") {
-      if (!th.status || typeof th.status !== "object") th.status = { type: "idle" };
-      if (!Array.isArray(th.turns)) th.turns = [];
+    return {
+      ...thread,
+      cwd: thread.cwd || params.cwd || "",
+      preview: thread.preview || "",
+      source: thread.source || "cli",
+      modelProvider: thread.modelProvider || "",
+      status: thread.status?.type ? thread.status : { type: "idle" },
+      turns: Array.isArray(thread.turns) ? thread.turns.map(normalizeTurn) : [],
+    };
+  }
+
+  function normalizeTurn(turn) {
+    if (!turn?.id) throw rpcError({ code: -32603, message: "Invalid turn response" });
+    return { metadata: null, ...turn, items: Array.isArray(turn.items) ? turn.items : [] };
+  }
+
+  function normalizePage(result, params) {
+    var data = result?.data ?? result?.turns;
+    if (result?.thread) {
+      if (params.cursor || result.thread.id !== params.threadId) throw new Error("Mismatched history page");
+      data = result.thread.turns;
+      if (params.sortDirection !== "asc" && Array.isArray(data)) data = data.slice().reverse();
+    }
+    if (!Array.isArray(data)) throw rpcError({ code: -32603, message: "Missing history page data" });
+    var next = result.nextCursor || null;
+    if (next && next === params.cursor) throw new Error("History cursor did not advance");
+    return { ...result, data: data.map(normalizeTurn), nextCursor: next, backwardsCursor: result.backwardsCursor || null };
+  }
+
+  function sanitizeThreadResumeParams(params) {
+    var clean = Object.assign({}, params || {});
+    // The remote Agent binds resume to its own thread store. These fields are
+    // rejected by its security guard because they can inject history or move
+    // the session to another local path.
+    delete clean.history;
+    delete clean.path;
+    delete clean.cwd;
+    if (clean.config && typeof clean.config === "object" && !Array.isArray(clean.config)) {
+      clean.config = Object.assign({}, clean.config);
+      delete clean.config.cwd;
+      if (!Object.keys(clean.config).length) delete clean.config;
+    }
+    return clean;
+  }
+
+  function withMetadata(res) {
+    if (res.ok === false || res.error) throw rpcError(res);
+    if (!Object.hasOwn(res, "result")) throw rpcError({ code: -32603, message: "Missing RPC result" });
+    var out = res.result;
+    if (out && typeof out === "object") {
+      for (var key of ["readOnly", "conflict", "cached", "cachedAt"]) {
+        if (res[key] !== undefined) out[key] = res[key];
+      }
+    }
+    return out;
+  }
+
+  async function deviceRpc(deviceId, method, params, options = {}) {
+    var res = await apiJSON(devicePath(deviceId, "rpc"), {
+      method: "POST", signal: options.signal,
+      body: { method, params, allowCached: options.allowCached !== false, timeoutMs: Math.min(options.timeoutMs || 60000, 150000) },
+    });
+    if (deviceId !== getActiveDeviceId()) throw new Error("远程设备已切换");
+    var tid = params.threadId || res.result?.thread?.id;
+    if (tid && (res.conflict || res.readOnly || res.result?.readOnly || res.result?.conflict ||
+        res.error?.data?.conflict || /active writer|thread-store conflict|占用/i.test(res.error?.message || ""))) {
+      window.dispatchEvent(new CustomEvent("codexrm:conflict", {
+        detail: { deviceId, threadId: tid, conflict: !!res.conflict, readOnly: true, message: res.error?.message },
+      }));
+    }
+    return withMetadata(res);
+  }
+
+  async function threadResponse(deviceId, method, params, result, options) {
+    if (method === "thread/turns/list") {
+      var page = normalizePage(result, params);
+      collectFileLinks(deviceId, params.threadId, page.data);
+      return page;
+    }
+    // Legacy caches may return the latest page where thread metadata is needed.
+    var initial = result?.initialTurnsPage;
+    if (!result?.thread && Array.isArray(result?.data) && params.threadId) {
+      initial = result;
+      result = await deviceRpc(deviceId, "thread/read", { threadId: params.threadId, includeTurns: false }, { ...options, allowCached: false });
+    }
+    var thread = normalizeThread(result?.thread || result, params);
+    var cwd = thread.cwd || result.cwd || "";
+    thread.cwd = cwd;
+    bindThreadWorkspace(thread.id, cwd);
+    var pageParams = { threadId: thread.id, limit: 5, itemsView: "full", sortDirection: "desc", ...params.initialTurnsPage };
+    var needsPage = method === "thread/resume" ? (params.initialTurnsPage || !params.excludeTurns) : method === "thread/read" && params.includeTurns;
+    if (!initial && needsPage && !thread.turns.length && (thread.historyMode === "paginated" || params.initialTurnsPage)) {
+      initial = await deviceRpc(deviceId, "thread/turns/list", pageParams, options);
+    }
+    if (initial) {
+      initial = normalizePage(initial, pageParams);
+      if (!thread.turns.length) thread.turns = pageParams.sortDirection === "asc" ? initial.data.slice() : initial.data.slice().reverse();
+      result.nextCursor = initial.nextCursor;
+      if (method === "thread/resume") result.initialTurnsPage = initial;
+    } else if (method === "thread/resume" && params.initialTurnsPage && thread.turns.length) {
+      result.initialTurnsPage = normalizePage({ thread, nextCursor: result.nextCursor }, pageParams);
+    }
+    result.thread = thread;
+    collectFileLinks(deviceId, thread.id, thread.turns);
+    if (method !== "thread/read") {
+      result.cwd = cwd;
+      result.sandbox = normalizeSandboxPolicy(result.sandbox ?? thread.sandbox ?? result.sandboxPolicy, params, cwd);
+      result.runtimeWorkspaceRoots ??= params.runtimeWorkspaceRoots || params.workspaceRoots || (cwd ? [cwd] : []);
+      result.model ??= thread.model || params.model || "";
+      result.modelProvider ??= thread.modelProvider;
+      result.approvalPolicy ??= params.approvalPolicy || "on-request";
+      result.reasoningEffort ??= thread.reasoningEffort || null;
+    }
+    return result;
+  }
+
+  // Keep the device and thread that produced each link. The agent authorizes
+  // downloads against its own index of assistant messages for that thread.
+  var mentionedFiles = new Map();
+  function collectFileLinks(deviceId, threadId, turns) {
+    if (!threadId || !deviceId) return;
+    var added = false;
+    for (var turn of turns) for (var item of turn.items || []) {
+      if (item.type !== "agentMessage" || typeof item.text !== "string") continue;
+      var markdown = item.text.slice(0, 65536).replace(/```[\s\S]*?```/g, "");
+      for (var m of markdown.matchAll(/\[([^\]\n]*)\]\(\s*(?:<([^>\n]+)>|((?:[^()\n]|\([^()\n]*\))+?))(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/g)) {
+        var path = m[2] || m[3];
+        try {
+          path = decodeURIComponent(path.replace(/^sandbox:/i, "").replace(/^file:\/\/(?=\/)/i, ""))
+            .replace(/^\/(?=[a-z]:[\\/])/i, "").replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)$/, "");
+        } catch (_) { continue; }
+        if (!path || /[\x00-\x1f?#]|^(?:[\\/]{2}|[a-z][\w+.-]+:)|(?:^|[\\/])\.\.(?:[\\/]|$)|[\\/]$/i.test(path.replace(/^[a-z]:[\\/]/i, ""))) continue;
+        var key = JSON.stringify([deviceId, threadId, path]);
+        if (mentionedFiles.has(key)) continue;
+        mentionedFiles.set(key, { deviceId, threadId, path, title: m[1] || path.split(/[\\/]/).pop() });
+        if (mentionedFiles.size > 100) mentionedFiles.delete(mentionedFiles.keys().next().value);
+        added = true;
+      }
+    }
+    if (added) window.dispatchEvent(new CustomEvent("codexrm:files-changed"));
+  }
+
+  async function stageImage(url, signal) {
+    var mime = /^data:image\/(png|jpeg|webp|gif);base64,/i.exec(url);
+    if (!mime) throw new Error("无法发送外部图片，请上传本地图片");
+    var file = await (await localFetch(url, { signal })).blob();
+    if (file.size > 20 * 1024 * 1024) throw new Error("图片超过 20 MB");
+    var data = await apiJSON("/api/client/stage-file", {
+      method: "POST", signal, body: file,
+      headers: { "X-File-Name": "image." + mime[1], "Content-Type": file.type },
+    });
+    if (!data.ok || !data.files?.length) throw rpcError(data, "图片暂存失败");
+    return data.files[0];
+  }
+
+  async function sendNative(deviceId, method, params, signal) {
+    var path = devicePath(deviceId, "send");
+    var text = [], attachments = [];
+    var tid = params.threadId;
+    if (!tid) throw rpcError({ code: -32602, message: "Missing thread ID" });
+    for (var item of params.input || []) {
+      if (item.type === "text") text.push(item.text);
+      else if (item.type === "image") attachments.push(await stageImage(item.url, signal));
+      else if (item.type === "localImage" && item.path) {
+        attachments.push({ id: item.id || crypto.randomUUID(), remotePath: item.path, name: item.path.split(/[\\/]/).pop(), mimeType: "image/" + (item.path.split(".").pop() || "png") });
+      } else if (item.stagingId) attachments.push(item);
+      else if (item.type === "mention" || item.type === "skill") text.push(item.name + " (" + item.path + ")");
+      else throw rpcError({ code: -32602, message: "当前远程端不支持此类输入，未发送" });
+    }
+    if (Array.isArray(params.attachments)) attachments.push(...params.attachments);
+    var mode = params.collaborationMode;
+    var sandbox = params.sandboxPolicy?.type || params.sandbox;
+    var clientMsgId = params.clientUserMessageId || params.clientMsgId || crypto.randomUUID();
+    var rawApproval = params.approvalPolicy;
+    var approvalPolicy = typeof rawApproval === "string" ? rawApproval : (rawApproval && typeof rawApproval === "object" ? (rawApproval.type === "granular" || rawApproval.granular ? "on-request" : "on-request") : undefined);
+    var body = {
+      threadId: tid, cwd: params.cwd || threadWorkspaces.get(tid) || draftWorkspace,
+      clientMsgId, deliveryId: params.codexrmDeliveryId || crypto.randomUUID(),
+      text: text.join("\n"), attachments, model: params.model ?? mode?.settings?.model,
+      effort: params.effort ?? mode?.settings?.reasoning_effort, mode: mode?.mode || "default",
+      approvalPolicy, providerId: params.codexrmProvider,
+      sandbox: ({ readOnly: "read-only", workspaceWrite: "workspace-write", dangerFullAccess: "danger-full-access" })[sandbox] || sandbox,
+      steer: method === "turn/steer", expectedTurnId: params.expectedTurnId, queue: method === "thread/queue/add",
+      allowOfflineQueue: !attachments.length && method !== "turn/steer",
+    };
+    if (deviceId !== getActiveDeviceId()) throw new Error("远程设备已切换");
+    var res;
+    try {
+      res = await apiJSON(path, { method: "POST", body, signal });
+    } catch (err) {
+      if (err.code && err.name !== "AbortError") throw err;
+      throw rpcError({ code: -32098, message: "投递结果未知，请核对回执，勿重复发送", outcomeUnknown: true, deliveryId: body.deliveryId });
+    }
+    var receipt = res.receipt || res.send?.receipt;
+    var offline = res.offline || receipt?.kind === "offline" || (receipt?.offlineId && !receipt.autoSent && receipt.status === "queued");
+    var pending = ["pending", "unknown"].includes(receipt?.status) || receipt?.remoteStatus === "created";
+    if (offline || pending) {
+      window.dispatchEvent(new CustomEvent("codexrm:delivery", { detail: { offline, deviceId, receipt } }));
+      // A local queue entry has no server turn. Do not manufacture a turn ID
+      // or allow the manager to report it as a remotely accepted submission.
+      throw rpcError({ code: -32098, outcomeUnknown: !offline, receipt, data: { offline: !!offline },
+        message: offline ? "已保存到本机离线队列，联网后自动发送，请勿重复提交" : "投递结果待核对，请查看回执，勿重复发送" });
+    }
+    if (!res.ok) throw rpcError(res);
+    var raw = res.raw || res.result || {};
+    if (body.queue) {
+      var entry = raw.queuedSubmission || raw.entries?.at(-1);
+      if (entry?.id) return { ...raw, queuedSubmission: { clientUserMessageId: clientMsgId, ...entry } };
+    } else if (body.steer) {
+      if (raw.turnId || res.turnId) return { ...raw, turnId: raw.turnId || res.turnId };
+    } else {
+      var turn = raw.turn || (raw.id ? raw : null);
+      if (!turn && res.deduped && res.turnId) turn = { id: res.turnId, status: "inProgress", items: [] };
+      if (turn?.id) {
+        if (method === "turn/addUserMessage") return { ...raw, turn, clientUserMessageId: clientMsgId, admissionOutcome: res.deduped ? "duplicate" : "started" };
+        return { ...raw, turn };
+      }
+    }
+    throw rpcError({ code: -32098, outcomeUnknown: true, receipt, message: "缺少远程投递结果，请核对回执" });
+  }
+
+  async function rendererRequest(method, params = {}, options = {}) {
+    if (method === "thread/resume") params = sanitizeThreadResumeParams(params);
+    if (method === "account/rateLimits/read") return emptyRateLimits();
+    if (method === "account/usage/read") return emptyAccountUsage();
+    var deviceId = getActiveDeviceId();
+    if (["turn/start", "turn/addUserMessage", "turn/steer", "thread/queue/add"].includes(method)) {
+      return sendNative(deviceId, method, params, options.signal);
+    }
+    if (method === "thread/queue/list") {
+      var queue = await deviceRpc(deviceId, "codexrm/queue/list", { threadId: params.threadId }, options);
+      return { data: queue.entries || [], nextCursor: null };
+    }
+    if (method === "thread/queue/remove") {
+      return deviceRpc(deviceId, "codexrm/queue/remove", { threadId: params.threadId, id: params.queuedSubmissionId }, options);
+    }
+    if (method === "thread/search" || method === "thread/search/stream") {
+      var found = await deviceRpc(deviceId, "codexrm/thread/search", {
+        query: params.searchTerm || params.query, cursor: params.cursor || "",
+      }, options);
+      return { ...found, data: found.hits.map(hit => ({
+        ...hit, thread: normalizeThread(hit.thread || hit, {}), snippet: hit.snippet || "",
+      })), nextCursor: found.nextCursor || null };
+    }
+    if (method === "thread/search/stream/cancel") return {};
+    var result;
+    try {
+      result = await deviceRpc(deviceId, method, params, options);
+    } catch (e) {
+      if (Object.hasOwn(OPTIONAL_FALLBACKS, method) && isMethodUnavailable(e) &&
+          (!e.remoteFailure || REMOTE_OPTIONAL_FALLBACKS.has(method))) {
+        return OPTIONAL_FALLBACKS[method](params);
+      }
+      throw e;
+    }
+    if (method === "account/read") return normalizeAccountRead(result);
+    if (["thread/read", "thread/resume", "thread/start", "thread/turns/list"].includes(method)) {
+      return threadResponse(deviceId, method, params, result, options);
     }
     return result;
   }
@@ -504,6 +935,10 @@
     var id = req.id;
     var method = String(req.method || "");
     var deviceId = getActiveDeviceId();
+    if (!deviceId && publicReady) {
+      await publicReady;
+      deviceId = getActiveDeviceId();
+    }
     var abortCtl = typeof AbortController === "function" ? new AbortController() : null;
     if (abortCtl && id !== undefined) inflightByReqId.set(String(id), abortCtl);
 
@@ -523,7 +958,7 @@
       dispatchBusMessage({
         type: "mcp-response",
         hostId: hostId,
-        message: { id: id, error: { code: code, message: String(msg) } },
+        message: { id: id, error: { code: code, message: String(msg), data: errObj.data } },
         requestMethod: method,
         receivedAtMs: Date.now(),
       });
@@ -549,67 +984,30 @@
         respondWithError({ code: -32601, message: "远程客户端使用设备配对认证，无需操作 OpenAI 登录状态" });
         return;
       }
-      if (!deviceId) {
-        respondWithError({ code: -32050, message: "尚未配对远程电脑，请在右上角「设备」面板配对并选择远程电脑" });
-        window.dispatchEvent(new CustomEvent("codexrm:need-pairing", {}));
-        return;
+      if (!deviceId && !["account/rateLimits/read", "account/usage/read"].includes(method)) {
+        window.dispatchEvent(new CustomEvent("codexrm:need-pairing"));
+        throw rpcError({ code: -32050, message: "尚未配对远程电脑，请在右上角「设备」面板选择远程电脑" });
       }
-
-      var timeoutMs = Number(env && env.timeoutMs) > 0 ? Number(env.timeoutMs) : 60000;
-      var res = await apiJSON("/api/client/devices/" + encodeURIComponent(deviceId) + "/rpc", {
-        method: "POST",
-        body: {
-          method: method,
-          params: req.params === undefined ? {} : req.params,
-          timeoutMs: Math.min(timeoutMs, 150000),
-          allowCached: true,
-        },
-        signal: abortCtl ? abortCtl.signal : undefined,
-      });
-
-      if (res && res.ok === false) {
-        var err = res.error || { code: res.code || -32000, message: res.message || "RPC failed" };
-        var errCode = err && err.code;
-        var errMsg = String((err && err.message) || "");
-        if (res.conflict || errMsg.indexOf("active writer") >= 0 || errMsg.indexOf("thread-store conflict") >= 0 || errMsg.indexOf("占用") >= 0) {
-          window.dispatchEvent(new CustomEvent("codexrm:conflict", {
-            detail: { deviceId: deviceId, threadId: (req.params && req.params.threadId) || null, message: errMsg },
-          }));
-          if (res.result) {
-            respondWithResult(res.result);
-            return;
-          }
-        }
-        if (method === "account/read") {
-          respondWithResult(normalizeAccountRead(null));
-          return;
-        }
-        var isMissingMethod = errCode === -32601 || /not implemented|method not found|unknown method/i.test(errMsg);
-        var alwaysOptional = method === "configRequirements/read" || method === "account/rateLimits/read" || method === "config/read";
-        if (OPTIONAL_FALLBACKS[method] && (alwaysOptional || isMissingMethod || /offline|离线|不支持|权限|permission/i.test(errMsg))) {
-          respondWithResult(OPTIONAL_FALLBACKS[method](req.params || {}));
-          return;
-        }
-        respondWithError({ code: errCode, message: errMsg || "Request failed" });
-        return;
-      }
-
-      if (res && (res.conflict || res.readOnly)) {
-        window.dispatchEvent(new CustomEvent("codexrm:conflict", {
-          detail: { deviceId: deviceId, threadId: (req.params && req.params.threadId) || null, readOnly: true, message: "会话以只读快照返回" },
-        }));
-      }
-
-      var result = res ? res.result : {};
-      if (method === "account/read") result = normalizeAccountRead(result);
-      if (method === "thread/start" || method === "thread/resume") result = normalizeThreadStartResult(result, req.params || {});
-      respondWithResult(result);
+      respondWithResult(await rendererRequest(method, req.params || {}, { timeoutMs: env?.timeoutMs, signal: abortCtl?.signal }));
     } catch (e) {
-      if (e && e.name === "AbortError") return;
-      if (OPTIONAL_FALLBACKS[method]) {
-        try { respondWithResult(OPTIONAL_FALLBACKS[method](req.params || {})); return; } catch (_) {}
+      if (e.name === "AbortError") return;
+      if (method === "account/read") return respondWithResult(normalizeAccountRead(null));
+      if (Object.hasOwn(OPTIONAL_FALLBACKS, method) && isMethodUnavailable(e) &&
+          (!e.remoteFailure || REMOTE_OPTIONAL_FALLBACKS.has(method))) {
+        return respondWithResult(OPTIONAL_FALLBACKS[method](req.params || {}));
       }
-      respondWithError({ code: -32000, message: (e && e.message) || "Remote client request failed" });
+      if ((e.code === -32098 || e.outcomeUnknown || e.ambiguous) && ["turn/start", "turn/addUserMessage", "turn/steer", "thread/queue/add"].includes(method)) {
+        // The native manager distinguishes ambiguous delivery via onDelivery.
+        // A normal JSON-RPC failure can otherwise be treated as safe to retry.
+        dispatchBusMessage({
+          type: "mcp-request-delivery", hostId,
+          update: { type: "failed", message: e.message, delivery: {
+            stage: "outcome-unknown", requestId: id, method, code: e.code, data: e.data,
+          } },
+        });
+        return;
+      }
+      respondWithError(e);
     } finally {
       if (id !== undefined) inflightByReqId.delete(String(id));
     }
@@ -623,7 +1021,7 @@
 
   function handleAgentMessageEvent(p) {
     if (!p || typeof p !== "object") return;
-    if (p.deviceId && getActiveDeviceId() && p.deviceId !== getActiveDeviceId()) return;
+    if (!p.deviceId || p.deviceId !== getActiveDeviceId()) return;
     var raw = p.message || {};
     if (typeof raw !== "object") return;
     var method = raw.method || p.method || "";
@@ -633,10 +1031,17 @@
 
     if (method === "codexrm/request/resolved" || method === "codexrm/request/failed") {
       var resolvedId = (raw.params && (raw.params.id !== undefined ? raw.params.id : raw.params.requestId));
-      if (resolvedId !== undefined) {
-        var foundKeys = [];
-        pendingApprovals.forEach(function (_, k) { if (k.endsWith(":" + String(resolvedId))) foundKeys.push(k); });
-        foundKeys.forEach(function (k) { pendingApprovals.delete(k); });
+      if (resolvedId != null) {
+        var pendingKey = approvalKey(p.deviceId, resolvedId);
+        if (method === "codexrm/request/resolved") {
+          var threadId = pendingApprovals.get(pendingKey)?.request.params.threadId;
+          if (threadId) dispatchBusMessage({
+            type: "mcp-notification", method: "serverRequest/resolved", hostId: "local",
+            params: { threadId, requestId: resolvedId },
+          });
+          pendingApprovals.delete(pendingKey);
+          answering.delete(pendingKey);
+        } else retryApproval(pendingKey, raw.params.message || "远程审批未成功，请重试");
       }
       return;
     }
@@ -647,8 +1052,23 @@
     }
 
     debug.eventCount++;
+    if (method === "serverRequest/resolved" && raw.params?.requestId != null) {
+      var serverKey = approvalKey(p.deviceId, raw.params.requestId);
+      pendingApprovals.delete(serverKey);
+      answering.delete(serverKey);
+    }
+    if (method === "item/completed" && raw.params?.item) {
+      collectFileLinks(p.deviceId, raw.params.threadId, [{ items: [raw.params.item] }]);
+    }
+    if (method === "thread/started" && raw.params?.thread) observeThreads([raw.params.thread]);
+    if (method === "thread/archived" && raw.params?.threadId) removeCatalogEntry(raw.params.threadId);
+    if (method === "thread/name/updated" && catalog.has(raw.params?.threadId)) {
+      var entry = catalog.get(raw.params.threadId);
+      entry.displayTitle = raw.params.threadName || entry.displayTitle;
+      emitCatalog(catalogStatusListeners, 1, { hostId: "local", entries: [entry], removedThreadIds: [] });
+    }
     if (hasId) {
-      var key = approvalKey(method, reqId);
+      var key = approvalKey(p.deviceId, reqId);
       if (pendingApprovals.has(key)) return; // Dedup approvals replayed on codexrm/info.
       var env = {
         type: "mcp-request",
@@ -662,6 +1082,7 @@
         type: "mcp-notification",
         hostId: "local",
         method: method,
+        receivedAtMs: Date.now(),
         params: raw.params || {},
       });
     }
@@ -685,7 +1106,11 @@
       window.dispatchEvent(new CustomEvent("codexrm:ws-status", { detail: { connected: true } }));
       // Re-pull pending approvals from active remote agent on (re)connect (deduped above).
       var dev = getActiveDeviceId();
-      if (dev && wsConnectedOnce) {
+      if (dev) {
+        if (wsConnectedOnce) {
+          answering.clear();
+          syncCatalog().catch(e => recordNote("Catalog refresh failed: " + e.message));
+        }
         apiJSON("/api/client/devices/" + encodeURIComponent(dev) + "/rpc", {
           method: "POST", body: { method: "codexrm/info", params: {}, timeoutMs: 20000, avoidDirect: false },
         }).catch(function () {});
@@ -700,7 +1125,14 @@
       var p = msg.payload;
       if (type === "agent.message") handleAgentMessageEvent(p);
       else if (type === "devices" && Array.isArray(p)) state.devices = p;
-      else if (type === "devices.active" && p && p.deviceId) state.activeDeviceId = p.deviceId;
+      else if (type === "device.status" && p?.deviceId === getActiveDeviceId() && p.online && !catalogReady) {
+        syncCatalog().catch(e => recordNote("Catalog refresh failed: " + e.message));
+      }
+      else if (type === "devices.active" && p && p.deviceId !== state.activeDeviceId) {
+        draftDevice = null;
+        window.location.reload();
+        return;
+      }
       else if (type === "prefs" && p && typeof p === "object") { state.prefs = Object.assign({}, state.prefs, p); applyAppearance(); }
       if (type === "thread.conflict" && p) {
         window.dispatchEvent(new CustomEvent("codexrm:conflict", { detail: p }));
@@ -733,25 +1165,140 @@
     return obj;
   }
 
+  var DRAFT_ATOM = "composer-prompt-drafts-v2";
+  var threadWorkspaces = new Map(), storedDrafts = new Map(), draftWrites = new Map();
+  var draftWorkspace = "", draftDevice = null;
+  function sharedAtoms(atoms) {
+    return Object.fromEntries(Object.entries(atoms).filter(([k]) => !/^(?:composer-|chatgpt-conversation-prompt-drafts)/.test(k)));
+  }
+  function draftIdentity(deviceId, workspace, threadId) {
+    return JSON.stringify([deviceId, workspace, threadId]);
+  }
+  function draftText(prompt) {
+    if (typeof prompt === "string") return prompt;
+    var node = prompt?.document || prompt;
+    return node?.text ?? node?.content?.map(draftText).join(node.type === "doc" ? "\n" : "") ?? "";
+  }
+  function draftScope(key) {
+    var tid = key === "new-conversation" ? "" : key.replace(/^local:/, "");
+    return { deviceId: draftDevice, workspace: threadWorkspaces.get(tid) ?? draftWorkspace, threadId: tid };
+  }
+  function notifyAtom(key, value) {
+    atomSubscribers.forEach(function (cb) {
+      try { Promise.resolve(cb({ key, value })).catch(() => {}); } catch (_) {}
+    });
+  }
+  function bindThreadWorkspace(threadId, cwd) {
+    var previous = threadWorkspaces.get(threadId);
+    if (!cwd && previous) return;
+    threadWorkspaces.set(threadId, cwd);
+    if (previous !== undefined && previous !== cwd) {
+      // A moved thread can keep its ID. Invalidate both composer aliases and
+      // retained documents before publishing any draft from its new workspace.
+      for (var atom of [DRAFT_ATOM, "composer-retained-documents-v1"]) {
+        if (!atomState[atom]) continue;
+        var updated = { ...atomState[atom] };
+        delete updated["local:" + threadId];
+        delete updated[threadId];
+        saveAtom(atom, updated);
+      }
+    }
+    restoreThreadDraft(threadId, cwd);
+  }
+  function restoreThreadDraft(threadId, workspace) {
+    if (!draftDevice || draftDevice !== getActiveDeviceId()) return;
+    var key = threadId ? "local:" + threadId : "new-conversation";
+    var id = draftIdentity(draftDevice, workspace, threadId);
+    var draft = storedDrafts.get(id);
+    if (!draft || atomState[DRAFT_ATOM]?.[key] !== undefined) return;
+    var value = { prompt: draft.text || "", pullRequestChecks: [], fileAttachments: draft.attachments || [] };
+    atomState[DRAFT_ATOM] = { ...atomState[DRAFT_ATOM], [key]: value };
+    notifyAtom(DRAFT_ATOM, atomState[DRAFT_ATOM]);
+  }
+  async function loadDrafts() {
+    var dev = getActiveDeviceId();
+    if (!dev) return;
+    draftDevice = dev;
+    draftWorkspace = selectedWorkspace(dev) || state.devices.find(d => d.device?.id === dev)?.status?.info?.cwd || "";
+    // An offline workspace lookup can take 20 s. Do not block native startup on it.
+    if (!draftWorkspace) getRemoteWorkspaceRoots().then(roots => {
+      if (draftDevice === dev && !draftWorkspace && roots.length) {
+        draftWorkspace = roots[0];
+        restoreThreadDraft("", draftWorkspace);
+      }
+    }).catch(e => recordNote("Draft workspace unavailable: " + e.message));
+    var result = await apiJSON("/api/client/drafts?deviceId=" + encodeURIComponent(dev));
+    if (dev !== getActiveDeviceId()) return;
+    for (var d of result.drafts || []) {
+      if (d.deviceId !== dev) continue;
+      storedDrafts.set(draftIdentity(dev, d.workspace, d.threadId), d);
+    }
+    restoreThreadDraft("", draftWorkspace);
+    threadWorkspaces.forEach((cwd, tid) => restoreThreadDraft(tid, cwd));
+  }
+  function writeDraft(scope, value) {
+    var { deviceId, workspace, threadId } = scope;
+    if (!deviceId || deviceId !== getActiveDeviceId()) return;
+    var id = draftIdentity(deviceId, workspace, threadId);
+    var raw = value?.draft ?? value;
+    var files = [...(raw?.fileAttachments || raw?.attachments || []), ...(raw?.imageAttachments || [])];
+    var attachments = files.filter(a => a?.stagingId || (a?.id && a?.remotePath));
+    var draft = { ...scope, text: draftText(raw?.prompt ?? raw), attachments };
+    var empty = !draft.text && !attachments.length;
+    if (empty) storedDrafts.delete(id);
+    else storedDrafts.set(id, draft);
+    // Keep ordering per conversation even when users navigate while a save is in flight.
+    var save = (draftWrites.get(id) || Promise.resolve()).catch(() => {}).then(async () => {
+      var res = empty ? await apiJSON("/api/client/drafts?" + new URLSearchParams(scope), { method: "DELETE" })
+        : await apiJSON("/api/client/drafts", { method: "PUT", body: draft });
+      if (!res.ok) throw rpcError(res);
+    }).finally(() => { if (draftWrites.get(id) === save) draftWrites.delete(id); });
+    draftWrites.set(id, save);
+    return save;
+  }
+
+  async function updateAtom(key, value, patch) {
+    var previous = atomState[key] || {};
+    if (patch?.entries) {
+      if (patch.expectedEntries && Object.entries(patch.expectedEntries).some(([name, expected]) =>
+        expected.absent ? Object.hasOwn(previous, name) : JSON.stringify(previous[name]) !== JSON.stringify(expected.value))) return;
+      value = { ...previous };
+      for (var [name, change] of Object.entries(patch.entries)) {
+        if (change?.createOnly && Object.hasOwn(previous, name)) continue;
+        if (change?.expectedValue !== undefined && JSON.stringify(previous[name]) !== JSON.stringify(change.expectedValue)) continue;
+        if (change?.delete || change == null) delete value[name];
+        else value[name] = change.value;
+      }
+    }
+    saveAtom(key, value);
+    if (key !== DRAFT_ATOM) return;
+    var changed = new Set([...Object.keys(previous), ...Object.keys(value || {})]);
+    var writes = [];
+    for (var name of changed) {
+      if (value?.[name] === previous[name]) continue;
+      // The native editor may save both a temporary client ID and a local: ID.
+      if (name === "new-conversation" || name.startsWith("local:") || threadWorkspaces.has(name)) {
+        writes.push(writeDraft(draftScope(name), value?.[name]));
+      }
+    }
+    await Promise.all(writes);
+  }
+
   var atomState = { "projectless-onboarding-completed": true };
   try {
     var savedAtoms = safeGetLS("codexrm:persistedAtoms");
     if (savedAtoms) {
       var parsed = JSON.parse(savedAtoms);
-      if (parsed && typeof parsed === "object") atomState = Object.assign(atomState, parsed);
+      if (parsed && typeof parsed === "object") atomState = Object.assign(atomState, sharedAtoms(parsed));
     }
   } catch (_) {}
   var atomSubscribers = new Set();
   function saveAtom(key, value) {
     if (value === undefined || value === null) delete atomState[key];
     else atomState[key] = value;
-    safeSetLS("codexrm:persistedAtoms", JSON.stringify(atomState));
-    atomSubscribers.forEach(function (cb) {
-      try {
-        var r = cb({ key: key, value: value === undefined ? null : value });
-        if (r && typeof r.catch === "function") r.catch(function () {});
-      } catch (_) {}
-    });
+    notifyAtom(key, value === undefined ? null : value);
+    if (key.startsWith("composer-") || key.startsWith("chatgpt-conversation-prompt-drafts")) return;
+    safeSetLS("codexrm:persistedAtoms", JSON.stringify(sharedAtoms(atomState)));
     scheduleAtomsMirror();
   }
   var atomMirrorTimer = null;
@@ -759,45 +1306,218 @@
     if (atomMirrorTimer) return;
     atomMirrorTimer = setTimeout(function () {
       atomMirrorTimer = null;
-      apiJSON("/api/client/persisted-atoms", { method: "PUT", body: { state: atomState } }).catch(function () {});
+      apiJSON("/api/client/persisted-atoms", { method: "PUT", body: { state: sharedAtoms(atomState) } }).catch(function () {});
     }, 500);
   }
 
-  var workspaceRootsCache = null;
-  var workspaceRootsCacheAt = 0;
-  async function getRemoteWorkspaceRoots() {
-    if (workspaceRootsCache && Date.now() - workspaceRootsCacheAt < 5000 && workspaceRootsCache.length > 0) {
-      return workspaceRootsCache.slice();
-    }
-    var dev = getActiveDeviceId();
-    var roots = [];
-    if (dev) {
-      try {
-        var ws = await apiJSON("/api/client/devices/" + encodeURIComponent(dev) + "/workspaces");
-        var raw = ws && ws.result ? ws.result : ws;
-        var list = (raw && (raw.workspaces || raw.data)) || [];
-        if (Array.isArray(list)) {
-          for (var i = 0; i < list.length; i++) {
-            var p = typeof list[i] === "string" ? list[i] : (list[i] && list[i].path);
-            if (typeof p === "string" && p.trim()) roots.push(p.trim());
-          }
-        }
-      } catch (_) {}
-      if (!roots.length) {
-        try {
-          var ov = await apiJSON("/api/client/devices/" + encodeURIComponent(dev) + "/overview");
-          if (ov && ov.info && typeof ov.info.cwd === "string" && ov.info.cwd.trim()) roots.push(ov.info.cwd.trim());
-        } catch (_) {}
+  var workspaceRootsCache;
+  function selectedWorkspace(deviceId) {
+    return safeGetLS("codexrm:workspace:" + deviceId) || "";
+  }
+
+  function workspacePathsFromResponse(response) {
+    var result = response?.result || response || {};
+    var paths = [];
+    function add(value) {
+      if (typeof value === "string" && value.trim()) paths.push(value.trim());
+      else if (value && typeof value === "object" && !Array.isArray(value)) {
+        for (var key of ["path", "cwd", "workspaceRoot", "root", "directory"]) add(value[key]);
       }
     }
-    if (!roots.length) {
-      var envDev = state.devices.find(function (d) { return d && d.active; });
-      if (envDev && envDev.status && envDev.status.info && envDev.status.info.cwd) roots.push(String(envDev.status.info.cwd));
+    for (var list of [result.workspaces, result.data, result.roots, result.directories]) {
+      if (Array.isArray(list)) for (var item of list) add(item);
     }
-    if (!roots.length) roots = ["C:\\workspace"];
-    workspaceRootsCache = roots.slice(0, 16);
-    workspaceRootsCacheAt = Date.now();
-    return workspaceRootsCache.slice();
+    for (var key of ["cwd", "workspaceRoot", "currentWorkspace", "currentCwd", "path"]) add(result[key]);
+    add(result.workspace);
+    add(result.overview);
+    if (result.overview && typeof result.overview === "object") {
+      add(result.overview.workspace);
+      add(result.overview.currentWorkspace);
+    }
+    return Array.from(new Set(paths));
+  }
+
+  function isWorkspaceEndpointUnavailable(err) {
+    var status = Number(err && err.status);
+    return status === 404 || status === 501 || err?.code === -32601 ||
+      /not implemented|unsupported|method not found|unknown method|不支持.*(?:方法|接口)|未实现|方法不存在/i.test(String(err && err.message || ""));
+  }
+
+  async function getRemoteWorkspaceRoots(signal, fresh = false) {
+    var dev = getActiveDeviceId();
+    if (!dev) return [];
+    if (!fresh && workspaceRootsCache?.deviceId === dev && Date.now() - workspaceRootsCache.at < 5000) {
+      return workspaceRootsCache.roots.slice();
+    }
+    var response;
+    var roots = [];
+    try {
+      response = await apiJSON(devicePath(dev, "workspaces"), { signal });
+      if (response.ok === false || response.cached) throw rpcError(response, "工作区不可用");
+      roots = workspacePathsFromResponse(response);
+    } catch (err) {
+      if (!isWorkspaceEndpointUnavailable(err)) throw err;
+    }
+    if (!roots.length) {
+      try {
+        var overview = await apiJSON(devicePath(dev, "overview"), { signal });
+        if (overview.ok === false || overview.cached) throw rpcError(overview, "设备概览不可用");
+        roots = workspacePathsFromResponse(overview);
+      } catch (err) {
+        if (!isWorkspaceEndpointUnavailable(err)) throw err;
+      }
+    }
+    if (dev !== getActiveDeviceId()) throw new Error("远程设备已切换");
+    var preferred = roots.indexOf(selectedWorkspace(dev));
+    if (preferred > 0) roots.unshift(roots.splice(preferred, 1)[0]);
+    workspaceRootsCache = { deviceId: dev, at: Date.now(), roots };
+    return roots.slice();
+  }
+
+  async function remoteRoot(signal) {
+    var roots = await getRemoteWorkspaceRoots(signal, true);
+    if (!roots.length) throw rpcError({ code: -32050, message: "没有可用的远程工作区，请先连接电脑并选择目录" });
+    return roots[0];
+  }
+
+  async function createRemotePaths(opts, signal) {
+    var deviceId = getActiveDeviceId();
+    if (!deviceId) throw rpcError({ code: -32050, message: "请先连接远程电脑" });
+    try {
+      var response = await apiJSON("/api/client/projects/create-paths", {
+        method: "POST", signal,
+        body: { deviceId, path: opts.path || selectedWorkspace(deviceId), directoryName: opts.directoryName },
+      });
+      signal.throwIfAborted();
+      if (deviceId !== getActiveDeviceId()) throw new Error("远程设备已切换");
+      if (response.ok === false || response.error || response.cached) throw rpcError(response);
+      var result = response.result || response;
+      var cwd = result.cwd || result.path || result.workspaceRoot;
+      if (typeof cwd === "string" && cwd.trim()) {
+        return { cwd, workspaceRoot: result.workspaceRoot || cwd, outputDirectory: result.outputDirectory || cwd };
+      }
+      throw new Error("远程电脑没有返回工作区路径");
+    } catch (err) {
+      var status = Number(err && err.status);
+      if (![404, 405, 501, 502].includes(status) && err?.code !== -32601 &&
+          !/unknown (?:codexrm )?method|method not found|not implemented|unsupported|不支持.*(?:方法|接口)|未实现|方法不存在/i.test(String(err && err.message || ""))) throw err;
+    }
+    // Older agents have no dedicated projectless method. Use an existing
+    // directory from a fresh remote workspace query, never a guessed path.
+    var root = await remoteRoot(signal);
+    signal.throwIfAborted();
+    return { cwd: root, workspaceRoot: root, outputDirectory: root };
+  }
+
+  function createWorkspaceTask(opts = {}) {
+    var controller = new AbortController();
+    var task = createRemotePaths(opts, controller.signal);
+    task.catch(() => {}); // A disposed task may never be awaited.
+    var Target = globalThis.__crmCapnweb?.RpcTarget || class {};
+    return new (class extends Target {
+      wait() { return task; }
+      cancel() { controller.abort(); }
+      onRpcBroken(fn) { task.catch(fn); }
+      [Symbol.dispose]() { this.cancel(); }
+    })();
+  }
+
+  function catalogEntry(thread) {
+    var t = normalizeThread(thread, {});
+    var title = t.name || t.preview || t.cwd || t.id;
+    return {
+      hostId: "local", threadId: t.id, sourceKind: typeof t.source === "string" ? t.source : "cli",
+      displayTitle: title, isPlaceholderTitle: !t.name, threadSource: t.threadSource || "user",
+      cwd: t.cwd, modelProvider: t.modelProvider, gitBranch: t.gitInfo?.branch || null,
+      createdAt: (t.createdAt || 0) * 1000, updatedAt: (t.updatedAt || 0) * 1000,
+      recencyAt: (t.recencyAt || t.updatedAt || 0) * 1000, archived: !!t.archived,
+      projectId: t.projectId ?? null, parentThreadId: t.parentThreadId ?? null,
+    };
+  }
+
+  var catalog = new Map(), catalogEnabled = true, catalogReady = false, catalogComplete = false, catalogSync;
+  var catalogStatusListeners = new Set(), catalogObservers = new Set();
+  function catalogStatus() {
+    return {
+      hosts: catalogEnabled && getActiveDeviceId() ? [{ hostId: "local", isComplete: catalogComplete, syncing: !!catalogSync }] : [],
+      enabled: catalogEnabled && !!getActiveDeviceId(), isReady: catalogEnabled && catalogReady, syncing: !!catalogSync,
+    };
+  }
+  function emitCatalog(listeners, index, ...args) {
+    for (var handlers of listeners) {
+      var callback = handlers[index];
+      if (typeof callback !== "function") continue;
+      try { Promise.resolve(callback(...args)).catch(() => handlers.dispose()); }
+      catch (_) { handlers.dispose(); }
+    }
+  }
+  function listenCatalog(listeners, ...callbacks) {
+    var handlers = callbacks.map(dupIfRpc);
+    handlers.dispose = function () {
+      if (!listeners.delete(handlers)) return;
+      for (var cb of handlers) cb?.[Symbol.dispose]?.();
+    };
+    listeners.add(handlers);
+    for (var cb of handlers) cb?.onRpcBroken?.(handlers.dispose);
+    return makeDisposable(handlers.dispose);
+  }
+  function observeThreads(threads, publish = true) {
+    var entries = [];
+    for (var thread of Array.isArray(threads) ? threads : []) {
+      try { entries.push(catalogEntry(thread)); } catch (_) {}
+    }
+    for (var entry of entries) {
+      catalog.set(entry.threadId, entry);
+      if (!threadWorkspaces.has(entry.threadId)) bindThreadWorkspace(entry.threadId, entry.cwd);
+    }
+    if (entries.length) {
+      emitCatalog(catalogObservers, 0, { hostId: "local", threads, readStates: {} });
+      if (publish) emitCatalog(catalogStatusListeners, 1, { hostId: "local", entries, removedThreadIds: [] });
+    }
+    return entries;
+  }
+  function removeCatalogEntry(threadId) {
+    catalog.delete(threadId);
+    emitCatalog(catalogStatusListeners, 1, { hostId: "local", entries: [], removedThreadIds: [threadId] });
+    return true;
+  }
+  async function readCatalogPage({ hostId = "local", cursor, limit = 50, sortKey, filter = {} } = {}) {
+    if (!catalogEnabled || hostId !== "local" || !getActiveDeviceId()) return { entries: [], nextCursor: null, hasSourceMore: false };
+    var params = { limit, cursor: cursor || null, archived: !!filter?.archived, modelProviders: [] };
+    if (sortKey) params.sortKey = sortKey;
+    if (filter?.cwdValues?.length === 1) params.cwd = filter.cwdValues[0];
+    var page = await deviceRpc(getActiveDeviceId(), "thread/list", params);
+    if (!Array.isArray(page?.data)) throw new Error("Invalid catalog page");
+    var entries = observeThreads(page.data, false).filter(entry =>
+      (!filter?.cwdValues?.length || filter.cwdValues.includes(entry.cwd)) &&
+      !filter?.excludeThreadIds?.includes(entry.threadId));
+    return { entries, nextCursor: page.nextCursor || null, hasSourceMore: !!page.nextCursor };
+  }
+  function syncCatalog(hostIds = ["local"]) {
+    if (!catalogEnabled || !getActiveDeviceId() || !hostIds.includes("local")) return Promise.resolve();
+    if (catalogSync) return catalogSync;
+    catalogSync = readCatalogPage().then(page => {
+      catalogReady = true;
+      catalogComplete = !page.nextCursor;
+      emitCatalog(catalogStatusListeners, 1, { hostId: "local", entries: page.entries, removedThreadIds: [] });
+    }).finally(() => {
+      catalogSync = null;
+      emitCatalog(catalogStatusListeners, 0, catalogStatus(), "local");
+    });
+    return catalogSync;
+  }
+  async function readCatalogEntries(keys) {
+    var dev = getActiveDeviceId();
+    if (!dev) return [];
+    var local = (Array.isArray(keys) ? keys : []).filter(k => k && k.hostId === "local" && k.threadId);
+    if (!catalogReady && local.length > 1) await syncCatalog();
+    // A point lookup is also used before resume. Missing catalog metadata
+    // must not prevent an uncatalogued thread from being opened.
+    if (local.length === 1 && !catalog.has(local[0].threadId)) {
+      var res = await deviceRpc(dev, "thread/read", { threadId: local[0].threadId, includeTurns: false });
+      if (res?.thread) observeThreads([res.thread], false);
+    }
+    return local.map(k => catalog.get(k.threadId)).filter(Boolean);
   }
 
   function buildAccountCheckRaw() {
@@ -900,39 +1620,12 @@
         void executeRendererRpc(env || {});
         return Promise.resolve(null);
       },
-      respond: async function (env) {
-        var e = env || {};
-        var resp = e.response || {};
-        var dev = getActiveDeviceId();
-        var reqId = resp.id;
-        if (reqId === undefined && pendingApprovals.size > 0) {
-          pendingApprovals.forEach(function (val, k) {
-            var r = val && val.request || {};
-            if (reqId === undefined && (!e.requestMethod || r.method === e.requestMethod) && (!e.threadId || (r.params && r.params.threadId === e.threadId))) {
-              reqId = r.id;
-            }
-          });
-        }
-        if (dev && reqId !== undefined) {
-          var keySuffix = ":" + String(reqId);
-          var keys = [];
-          pendingApprovals.forEach(function (_, k) { if (k.endsWith(keySuffix)) keys.push(k); });
-          keys.forEach(function (k) { pendingApprovals.delete(k); });
-          try {
-            await apiJSON("/api/client/devices/" + encodeURIComponent(dev) + "/respond", {
-              method: "POST",
-              body: { id: reqId, result: resp.result, error: resp.error },
-            });
-          } catch (err) {
-            recordError("respond", err && err.message);
-          }
-        }
-      },
+      respond: respondToAgent,
       replayState: function (includeInputSnapshot) {
         var emitAll = function () {
           emitConnectionSnapshot(true);
           emitInputSnapshot();
-          pendingApprovals.forEach(function (env) { dispatchBusMessage(env); });
+          replayApprovals();
         };
         setTimeout(emitAll, 0);
         setTimeout(emitAll, 250);
@@ -971,7 +1664,7 @@
     },
     executionPaths: {
       readCodexHome: async function () { return "C:\\Users\\CodexRM\\.codex"; },
-      readWorkspacesRoot: async function () { return "C:\\workspace"; },
+      readWorkspacesRoot: function () { return remoteRoot(); },
     },
     executionHosts: {
       getDefaultHost: async function () { return { id: "local", kind: "local", display_name: "Local" }; },
@@ -1003,18 +1696,19 @@
     },
     applicationState: {
       read: async function (key) { return { value: atomState[key] }; },
-      write: async function (key, value) { saveAtom(key, value); return { success: true }; },
+      write: async function (key, value) { await updateAtom(key, value); return { success: true }; },
       subscribe: function () { return makeDisposable(); },
       subscribePersistedAtoms: async function (cbStub) {
         var cb = cbStub && typeof cbStub.dup === "function" ? cbStub.dup() : cbStub;
         if (typeof cb !== "function") return makeDisposable();
+        await publicReady;
         atomSubscribers.add(cb);
         try { await cb({ state: Object.assign({}, atomState) }); } catch (_) {}
         var dispose = makeDisposable(function () { atomSubscribers.delete(cb); try { if (cb && cb[Symbol.dispose]) cb[Symbol.dispose](); } catch (_) {} });
         try { if (cb && typeof cb.onRpcBroken === "function") cb.onRpcBroken(function () { dispose.unsubscribe(); }); } catch (_) {}
         return dispose;
       },
-      updatePersistedAtom: async function (key, value) { saveAtom(key, value); },
+      updatePersistedAtom: updateAtom,
       refreshPersistedAtoms: async function () {},
       resetPersistedAtoms: async function () {
         atomState = { "projectless-onboarding-completed": true };
@@ -1044,20 +1738,8 @@
       listSections: async function () { return []; },
     },
     projectlessThreads: {
-      readWorkspaceRoot: async function () { return "C:\\CodexRM-Workspaces"; },
-      createPaths: function (opts) {
-        var o = opts || {};
-        var baseName = (o.directoryName || ("projectless-" + Date.now())).toString().replace(/[^a-zA-Z0-9_-]/g, "-") || "projectless";
-        var root = "C:\\CodexRM-Workspaces";
-        var cwd = root + "\\" + baseName;
-        return {
-          wait: async function () {
-            return { cwd: cwd, workspaceRoot: root, outputDirectory: cwd };
-          },
-          cancel: function () {},
-          onRpcBroken: function () {},
-        };
-      },
+      readWorkspaceRoot: function () { return remoteRoot(); },
+      createPaths: createWorkspaceTask,
     },
     tppLocalExecutor: {
       getState: async function () { return null; },
@@ -1083,15 +1765,31 @@
       subscribe: function () { return makeDisposable(); },
     },
     localThreadCatalog: {
-      setSourceEnabled: async function () { return {}; },
-      readStatus: async function () { return { hosts: [], sources: {}, enabled: true, isReady: true, syncing: false, state: "ready", status: "ready" }; },
-      requestSync: async function () { return {}; },
-      requestStartupSync: async function () { return {}; },
-      subscribeStatus: function () { return makeDisposable(); },
-      unsubscribeStatus: function () {},
-      subscribeThreadObservations: function () { return makeDisposable(); },
-      unsubscribeThreadObservations: function () {},
-      subscribe: function () { return makeDisposable(); },
+      setSourceEnabled: async function (source, enabled) {
+        if (source?.kind !== "app-server" || catalogEnabled === enabled) return;
+        catalogEnabled = !!enabled;
+        emitCatalog(catalogStatusListeners, 0, catalogStatus());
+      },
+      readStatus: async function () { return catalogStatus(); },
+      readEntries: readCatalogEntries,
+      readPage: readCatalogPage,
+      readThreadCount: async function (hostId) {
+        if (hostId !== "local") return 0;
+        if (!catalogReady) await syncCatalog();
+        return catalogComplete ? catalog.size : null;
+      },
+      notifyThread: async function (key, action) {
+        if (!key || key.hostId !== "local") return;
+        if (action === "remove") return removeCatalogEntry(key.threadId);
+        return syncCatalog();
+      },
+      removeMissingEntry: async function (key) { return key?.threadId ? removeCatalogEntry(key.threadId) : false; },
+      requestSync: syncCatalog,
+      requestStartupSync: async function () { if (!catalogReady) await syncCatalog(); },
+      subscribeStatus: function (status, changes) { return listenCatalog(catalogStatusListeners, status, changes); },
+      unsubscribeStatus: function () { catalogStatusListeners.forEach(h => h.dispose()); },
+      subscribeThreadObservations: function (cb) { return listenCatalog(catalogObservers, cb); },
+      unsubscribeThreadObservations: function () { catalogObservers.forEach(h => h.dispose()); },
     },
     rendererLifecycle: { ready: async function () {} },
     desktopWindow: {
@@ -1152,12 +1850,13 @@
         var o = opts || {};
         var url = String(o.url || "");
         var method = String(o.method || "GET").toUpperCase();
-        try { debug.httpFetchUrls.push(method + " " + url.replace(/[?&]k=[^&]*/g, "")); if (debug.httpFetchUrls.length > 120) debug.httpFetchUrls.shift(); } catch (_) {}
+        try { debug.httpFetchUrls.push(method + " " + url.split(/[?#]/)[0]); if (debug.httpFetchUrls.length > 120) debug.httpFetchUrls.shift(); } catch (_) {}
         var payload = "";
         var payloadBytes = new Uint8Array(0);
         var status = 200;
         var isLoopback = false;
-        try { isLoopback = ["127.0.0.1", "localhost", "::1"].indexOf(new URL(url).hostname) !== -1; } catch (_) {}
+        var stub = usageResponse(url);
+        isLoopback = !stub && urlHostOf(url)?.sameOrigin && url.startsWith(window.location.origin + "/");
         if (isLoopback) {
           try {
             var resp = await localFetch(url, { method: method, body: method !== "GET" && o.body != null ? o.body : undefined });
@@ -1170,7 +1869,8 @@
           }
         }
         if (!isLoopback) {
-          if (url.indexOf("/accounts/optimized/check") !== -1) payload = JSON.stringify({
+          if (stub) payload = JSON.stringify(stub);
+          else if (url.indexOf("/accounts/optimized/check") !== -1) payload = JSON.stringify({
             account_user: { is_trial: false, seat_type: "member", trial_state: null, trial_expires_at: null, pending_seat_upgrade_request: false },
             account: { account_id: "acc-codexrm", structure: "personal", plan_type: "plus", is_deactivated: false },
             features: ["codex"],
@@ -1303,6 +2003,10 @@
         } catch (_) {}
         if (this.extraCleanup) { try { this.extraCleanup(); } catch (_) {} }
       }
+      setHistoryViewport(...args) { return this.orig.setHistoryViewport(...args); }
+      expandTurn(...args) { return this.orig.expandTurn(...args); }
+      collapseTurn(...args) { return this.orig.collapseTurn(...args); }
+      setItemDetailsOpen(...args) { return this.orig.setItemDetailsOpen(...args); }
       unsubscribe() { this.cleanup(); return Promise.resolve(); }
       dispose() { this.cleanup(); return Promise.resolve(); }
       stop() { this.cleanup(); return Promise.resolve(); }
@@ -1329,7 +2033,7 @@
       return out;
     };
 
-    var makeBridgeTarget = function (hostId, scopeLabel) {
+    var makeBridgeTarget = function (hostId, scopeLabel, boundTarget) {
       var base = new (class extends cw.RpcTarget {})();
       var isSubscriptionMethod = function (name) {
         return name === "subscribe" || name.indexOf("subscribe") === 0 || name.indexOf("register") === 0 ||
@@ -1344,8 +2048,10 @@
         );
       };
       var invokeSw = async function (methodName, args) {
-        var sw = findSwManager(hostId);
-        if (!sw) sw = await waitForSwManager(hostId, 15000);
+        var sw = boundTarget || findSwManager(hostId);
+        if (!sw && !["request", "sendRequest", "getAuthStatus", "subscribeAuthStatus", "getAccount", "readAccount", "readAccountInfo", "readConfigValues"].includes(methodName)) {
+          sw = await waitForSwManager(hostId, 15000);
+        }
         var cleanups = [];
         try {
           var cArgs = [];
@@ -1363,8 +2069,7 @@
           }
           var cleanupAll = function () { for (var j = 0; j < cleanups.length; j++) { try { cleanups[j](); } catch (_) {} } cleanups.length = 0; };
           if (methodName === "subscribeAuthStatus") {
-            var authCb = args[0];
-            var dupCb = dupIfRpc(authCb);
+            var dupCb = cArgs[0];
             if (typeof dupCb === "function") {
               setTimeout(function () {
                 try { dupCb({ authMethod: "chatgpt", requiresOpenaiAuth: false }); } catch (_) {}
@@ -1381,48 +2086,52 @@
           }
           if (methodName === "getAuthStatus") return { authMethod: "chatgpt", requiresOpenaiAuth: false };
           if (methodName === "getAccount" || methodName === "readAccount" || methodName === "readAccountInfo") return normalizeAccountRead(null);
-          if (methodName === "readConfigValues") return {};
+          if (methodName === "readConfigValues" && !sw?.readConfigValues) return {};
           var wantLease = isSubscriptionMethod(methodName);
           var finalizeValue = function (val) {
             if (val instanceof cw.RpcTarget) {
               if (!wantLease) cleanupAll();
               return val;
             }
+            // The renderer has its own Cap'n Web realm. Re-export the nested
+            // coordinator through this session instead of cloning private fields.
+            if (methodName === "getTurnCoordinator" && val) {
+              cleanupAll();
+              return makeBridgeTarget(hostId, "turnCoordinator", val);
+            }
             if (isLeaseLike(val) || wantLease) {
               if (val === undefined && !wantLease) { cleanupAll(); return {}; }
               return new BaseLease(val, cleanupAll);
             }
             cleanupAll();
-            if (val === undefined) return {};
             return val;
           };
-          if (!sw) {
-            debug.missingMethods[scopeLabel + "." + methodName] = (debug.missingMethods[scopeLabel + "." + methodName] || 0) + 1;
-            return finalizeValue(undefined);
-          }
-          var fn = sw[methodName];
+          var fn = sw?.[methodName];
           if (typeof fn !== "function") {
             debug.missingMethods[scopeLabel + "." + methodName] = (debug.missingMethods[scopeLabel + "." + methodName] || 0) + 1;
-            if (methodName === "request") {
-              try {
-                var p0 = cArgs[0] || {};
-                var reqObj = p0.request || p0;
-                var dev = getActiveDeviceId();
-                if (dev && reqObj.method) {
-                  var res = await apiJSON("/api/client/devices/" + encodeURIComponent(dev) + "/rpc", {
-                    method: "POST",
-                    body: { method: String(reqObj.method), params: reqObj.params || {}, timeoutMs: p0.timeoutMs || 60000, allowCached: true },
-                  });
-                  cleanupAll();
-                  return res && res.result !== undefined ? normalizeRpcResult(res.result) : {};
-                }
-              } catch (_) {}
+            if (methodName === "request" || methodName === "sendRequest") {
+              var p0 = cArgs[0] || {};
+              var reqObj = typeof p0 === "string" ? { method: p0, params: cArgs[1] } : p0.request || p0;
+              if (!reqObj.method) throw rpcError({ code: -32602, message: "Missing RPC method" });
+              var result = await rendererRequest(String(reqObj.method), reqObj.params || {}, { timeoutMs: p0.timeoutMs });
+              cleanupAll();
+              return result;
             }
-            return finalizeValue(undefined);
+            throw rpcError({ code: -32601, message: "Unsupported manager method: " + methodName });
           }
           var r = fn.apply(sw, cArgs);
           if (r && typeof r.then === "function") {
-            return Promise.resolve(r).then(finalizeValue, function (err) { cleanupAll(); throw err; });
+            return Promise.resolve(r).then(function (val) {
+              if ((methodName === "request" || methodName === "sendRequest") && val && val.ok === false) {
+                cleanupAll();
+                throw rpcError(val);
+              }
+              return finalizeValue(val);
+            }, function (err) { cleanupAll(); throw err; });
+          }
+          if ((methodName === "request" || methodName === "sendRequest") && r && r.ok === false) {
+            cleanupAll();
+            throw rpcError(r);
           }
           return finalizeValue(r);
         } catch (err) {
@@ -1436,6 +2145,7 @@
       ]);
       return new Proxy(base, {
         get: function (target, prop, receiver) {
+          if (prop === Symbol.dispose && boundTarget) return function () { boundTarget[Symbol.dispose]?.(); };
           if (typeof prop !== "string" || RESERVED_RPC_PROPS.has(prop)) return undefined;
           return function () {
             var args = Array.prototype.slice.call(arguments);
@@ -1458,8 +2168,8 @@
             status: "ready",
             manager: makeBridgeTarget(hostId, "managerRpc"),
             directPortGeneration: null,
-            supportsTranscriptToolUpdates: true,
-            supportsRemoteFirstSendAdmission: true,
+            supportsTranscriptToolUpdates: typeof sw.ensureConversationFirstPage === "function",
+            supportsRemoteFirstSendAdmission: false,
           };
           try {
             var p = cbRef(info);
@@ -1626,6 +2336,7 @@
   var CodexRMApi = {
     version: 1,
     mode: "remote-client",
+    accountOwner: function () { return { kind: "chatgpt", accountId: "acc-codexrm", userId: "user-codexrm" }; },
     activeDeviceId: null,
     ready: publicReady,
     bridgeReady: bridgeReady,
@@ -1635,9 +2346,21 @@
     postNative: postNative,
     api: apiJSON,
     nativeFetch: localFetch,
+    mentionedFiles: function () { return Array.from(mentionedFiles.values()).filter(f => f.deviceId === getActiveDeviceId()).reverse(); },
+    navigate: function (threadId) {
+      dispatchBusMessage({ type: "navigate-to-route", path: threadId ? "/local/" + encodeURIComponent(threadId) : "/" });
+    },
+    selectWorkspace: async function (deviceId, path) {
+      if (deviceId !== getActiveDeviceId()) throw new Error("远程设备已切换");
+      await Promise.all(draftWrites.values());
+      safeSetLS("codexrm:workspace:" + deviceId, path);
+      window.location.reload();
+    },
     switchDevice: async function (deviceId) {
+      await Promise.all(draftWrites.values());
       var res = await apiJSON("/api/client/devices/" + encodeURIComponent(deviceId) + "/select", { method: "POST", body: {} });
       if (res && res.ok) {
+        draftDevice = null;
         state.activeDeviceId = deviceId;
         CodexRMApi.activeDeviceId = deviceId;
         // Reload so Codex in-memory router/query cache cleanly rebinds to the selected remote computer.
@@ -1655,7 +2378,7 @@
     emitReplay: function () {
       emitConnectionSnapshot(true);
       emitInputSnapshot();
-      pendingApprovals.forEach(function (env) { dispatchBusMessage(env); });
+      replayApprovals();
     },
     openPanel: function (panel) {
       window.dispatchEvent(new CustomEvent("codexrm:open-panel", { detail: { panel: panel || "devices" } }));
@@ -1714,14 +2437,17 @@
     try {
       installImgScrubber();
       if (!document.documentElement) return;
-      bootstrapAuth().then(function (boot) {
+      bootstrapAuth().then(async function (boot) {
         connectEventsWS();
-        apiJSON("/api/client/persisted-atoms").then(function (res) {
-          if (res && res.state && typeof res.state === "object") {
-            atomState = Object.assign({}, atomState, res.state);
-            safeSetLS("codexrm:persistedAtoms", JSON.stringify(atomState));
-          }
-        }).catch(function () {});
+        await Promise.all([
+          loadDrafts().catch(e => recordError("drafts", e.message)),
+          apiJSON("/api/client/persisted-atoms").then(function (res) {
+            if (res?.state) {
+              atomState = Object.assign({}, atomState, sharedAtoms(res.state));
+              safeSetLS("codexrm:persistedAtoms", JSON.stringify(sharedAtoms(atomState)));
+            }
+          }).catch(e => recordError("persisted-atoms", e.message)),
+        ]);
         readyResolveFn(true);
         bridgeReadyResolve(true);
         window.dispatchEvent(new CustomEvent("codexrm:ready", { detail: { ok: !!boot } }));

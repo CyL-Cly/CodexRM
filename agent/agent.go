@@ -1265,6 +1265,8 @@ func (a *Agent) handle(ctx context.Context, app *appserver.Client, send sendEnve
 		callCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
 		result, err = a.workspaceDiff(callCtx, app, params)
+	case method == "codexrm/projects/create-paths":
+		result, err = a.projectCreatePaths(params)
 	case strings.HasPrefix(method, "codexrm/queue/"):
 		result, err = a.queueRPC(ctx, app, env.ClientID, method, params)
 	case method == relayHistoryImageMethod:

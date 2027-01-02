@@ -511,7 +511,9 @@ func (s *Server) PairDevice(ctx context.Context, rawInput, serverOverride, alias
 	}
 	for _, target := range toReplace {
 		if target.tok != "" {
-			s.enqueueRevocation(target.srv, target.tok)
+			if err := s.enqueueRevocation(target.srv, target.tok); err != nil {
+				return PairedDevice{}, TransportState{}, fmt.Errorf("保存撤销任务失败: %w", err)
+			}
 		}
 		s.disconnectSession(target.id)
 		s.store.removeDevice(target.id)
@@ -534,7 +536,9 @@ func (s *Server) removeDevice(deviceID string, revokeToken bool) error {
 	}
 	if revokeToken {
 		if sec, ok := s.store.getSecrets(deviceID); ok && sec.Token != "" {
-			s.enqueueRevocation(dev.Server, sec.Token)
+			if err := s.enqueueRevocation(dev.Server, sec.Token); err != nil {
+				return fmt.Errorf("保存撤销任务失败: %w", err)
+			}
 		}
 	}
 	s.disconnectSession(deviceID)
@@ -650,7 +654,8 @@ func (s *Server) handleAgentNotification(d *deviceSession, raw json.RawMessage, 
 		})
 		if prefs.NotificationsEnabled {
 			s.emitToast(map[string]any{
-				"key": key, "kind": "approval", "target": "thread",
+				"deviceId": d.id,
+				"key":      key, "kind": "approval", "target": "thread",
 				"title": title, "body": body, "threadId": threadID,
 				"requestId": string(bytes.TrimSpace(id)),
 			})
@@ -699,7 +704,8 @@ func (s *Server) handleAgentNotification(d *deviceSession, raw json.RawMessage, 
 		})
 		if prefs.NotificationsEnabled {
 			s.emitToast(map[string]any{
-				"key": "turn-" + dedupID, "kind": "turn", "target": "thread",
+				"deviceId": d.id,
+				"key":      "turn-" + dedupID, "kind": "turn", "target": "thread",
 				"title": title, "body": body, "threadId": threadID, "turnId": turnID,
 			})
 		}
@@ -758,21 +764,14 @@ func isCacheableMethod(method string) bool {
 
 func cacheKeyAndThread(method string, params map[string]any) (string, string) {
 	threadID := strParam(params, "threadId")
-	if threadID != "" && method != "thread/list" {
-		return "thread:" + threadID, threadID
-	}
-	if threadID != "" {
-		return "list:" + method + ":" + threadID, threadID
-	}
-	// Normalize map serialization so equivalent requests hit the same cache key.
 	clean := map[string]any{}
-	for _, k := range []string{"cwd", "archived", "cursor", "limit", "sortKey", "modelProviders"} {
-		if v, ok := params[k]; ok && v != nil {
+	for k, v := range params {
+		if v != nil {
 			clean[k] = v
 		}
 	}
 	b, _ := jsonMarshalNoEscape(clean)
-	return "list:" + method + ":" + string(b), ""
+	return method + ":" + string(b), threadID
 }
 
 func (s *Server) cacheFile(deviceID, cacheKey string) string {
@@ -843,19 +842,14 @@ func (s *Server) cacheGet(deviceID, method string, params map[string]any) (histo
 	defer s.cacheMu.Unlock()
 	var entry historyCacheEntry
 	if readJSONFile(path, &entry) != nil || len(entry.Result) == 0 {
-		// Fallback: for thread detail methods try generic thread:<id> cache.
-		tid := strParam(params, "threadId")
-		if tid == "" {
-			return historyCacheEntry{}, false
-		}
-		if readJSONFile(s.cacheFile(deviceID, "thread:"+tid), &entry) != nil || len(entry.Result) == 0 {
-			return historyCacheEntry{}, false
-		}
+		return historyCacheEntry{}, false
+	}
+	if entry.Method != method || entry.CacheKey != cacheKey {
+		return historyCacheEntry{}, false
 	}
 	return entry, true
 }
 
-// OfflineHistory returns cached thread list/detail for UI panels.
 func (s *Server) cachedThreads(deviceID string, params map[string]any) (map[string]any, bool) {
 	candidates := []map[string]any{}
 	if params != nil {
