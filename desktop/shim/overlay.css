@@ -91,6 +91,54 @@ html.codexrm-has-wallpaper body::before {
 .crm-directories { max-height: 180px; overflow: auto; }
 .crm-offline { border-style: dashed; white-space: pre-wrap; overflow-wrap: anywhere; }
 .crm-dock.crm-collapsed { padding: 4px 6px; gap: 4px; }
+.crm-dock-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--crm-border-strong);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+.crm-dock button.crm-win-btn {
+  padding: 4px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--crm-muted);
+}
+.crm-dock button.crm-win-btn:hover { background: var(--crm-bg-elev); color: var(--crm-text); }
+.crm-dock button.crm-win-close:hover { background: #c42b1c; color: #ffffff; }
+.crm-snag-diag {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  width: min(680px, calc(100vw - 32px));
+  z-index: 2147481900;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--crm-bg);
+  border: 1px solid var(--crm-border-strong);
+  box-shadow: var(--crm-shadow);
+  color: var(--crm-text);
+  font-size: 12px;
+}
+.crm-snag-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; color: var(--crm-muted); }
+.crm-snag-head strong { color: var(--crm-red); }
+.crm-snag-pre {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  max-height: 140px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--crm-bg-soft);
+  border: 1px solid var(--crm-border);
+  color: var(--crm-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 11px;
+}
+.crm-snag-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .crm-dock button {
   all: unset;
   box-sizing: border-box;

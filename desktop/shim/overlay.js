@@ -370,12 +370,63 @@ function mount() {
   root.innerHTML = `
     <div class="crm-dock" id="crm-dock"></div>
     <div class="crm-panel" id="crm-panel" style="display:none"></div>
+    <div class="crm-snag-diag" id="crm-snag-diag" style="display:none"></div>
     <div class="crm-toast-stack" id="crm-toast-stack"></div>
   `;
   (document.body || document.documentElement).appendChild(root);
   dockEl = root.querySelector('#crm-dock');
   panelEl = root.querySelector('#crm-panel');
+  const snagEl = root.querySelector('#crm-snag-diag');
   toastStackEl = root.querySelector('#crm-toast-stack');
+
+  // Native window drag & double-click maximize across the top 44px bar (even on error screens).
+  const isInteractive = el => !!(el && el.closest && el.closest('button,a,input,select,textarea,[role="button"],[role="menuitem"],[role="tab"],[contenteditable="true"],.ProseMirror,#crm-panel,#crm-snag-diag,.crm-toast-stack'));
+  document.addEventListener('mousedown', e => {
+    if (e.button !== 0 || e.detail > 1) return;
+    const inTopBar = e.clientY >= 0 && e.clientY <= 44;
+    const onDockBg = e.target === dockEl || (e.target && e.target.classList && e.target.classList.contains('crm-dock-sep'));
+    if ((inTopBar || onDockBg) && !isInteractive(e.target)) {
+      window.CodexRM?.postNative?.('window:startDrag', {});
+    }
+  }, true);
+  document.addEventListener('dblclick', e => {
+    if (e.button !== 0) return;
+    const inTopBar = e.clientY >= 0 && e.clientY <= 44;
+    if (inTopBar && !isInteractive(e.target)) {
+      window.CodexRM?.postNative?.('window:toggleMaximize', {});
+    }
+  }, true);
+
+  // Surface exact JS error when React falls back to "ChatGPT hit a snag".
+  function updateSnagDiag() {
+    if (!snagEl) return;
+    const text = document.querySelector('#root')?.innerText || '';
+    if (!/hit a snag/i.test(text)) { snagEl.style.display = 'none'; return; }
+    const errs = window.CodexRM?.getDebug?.().errors || [];
+    const last = errs.slice(-3).map(x => `[${x.kind}] ${x.message}`).join('\n') || '未捕获到具体 JS 异常，可点击 DevTools 查看 Console';
+    snagEl.innerHTML = `
+      <div class="crm-snag-head"><strong>CodexRM 诊断信息</strong><span>可拖动上方空白栏移动窗口</span></div>
+      <pre class="crm-snag-pre">${esc(last)}</pre>
+      <div class="crm-snag-actions">
+        <button class="crm-btn crm-xs" data-snag="copy">复制诊断</button>
+        <button class="crm-btn crm-xs" data-snag="devtools">打开 DevTools</button>
+        <button class="crm-btn crm-xs crm-primary" data-snag="reload">重新加载</button>
+      </div>
+    `;
+    snagEl.style.display = 'block';
+  }
+  snagEl.addEventListener('click', async e => {
+    const b = e.target.closest('button[data-snag]');
+    if (!b) return;
+    if (b.dataset.snag === 'reload') window.location.reload();
+    else if (b.dataset.snag === 'devtools') window.CodexRM?.postNative?.('app:openDevTools', {});
+    else if (b.dataset.snag === 'copy') {
+      const pre = snagEl.querySelector('.crm-snag-pre')?.textContent || '';
+      try { await navigator.clipboard.writeText(pre); toast('诊断信息已复制', '', 'ok'); } catch (_) {}
+    }
+  });
+  window.addEventListener('codexrm:renderer-error', () => setTimeout(updateSnagDiag, 120));
+  setInterval(updateSnagDiag, 1500);
 
   dockEl.addEventListener('mousedown', e => {
     // Preserve the renderer selection until the read button receives its click.
@@ -412,6 +463,11 @@ function mount() {
     if (document.hidden) closeQrCamera();
   });
   window.addEventListener('keydown', e => {
+    if (e.key === 'F12' || ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'I' || e.key === 'i'))) {
+      e.preventDefault();
+      window.CodexRM?.postNative?.('app:openDevTools', {});
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'R' || e.key === 'r')) {
       e.preventDefault();
       STATE.ui.open ? closePanel() : openPanel(STATE.ui.tab || 'devices');
@@ -434,6 +490,9 @@ function onDockClick(e) {
     else speakText(selectedOrLatestReply());
     return;
   }
+  if (k === 'win-min') { window.CodexRM?.postNative?.('window:minimize', {}); return; }
+  if (k === 'win-max') { window.CodexRM?.postNative?.('window:toggleMaximize', {}); return; }
+  if (k === 'win-close') { window.CodexRM?.postNative?.('window:close', {}); return; }
   if (k === 'toggle-collapse') {
     STATE.ui.dockCollapsed = !STATE.ui.dockCollapsed;
     if (STATE.ui.dockCollapsed) stopSpeech();
@@ -534,6 +593,10 @@ function renderDock() {
     ${speechPrefs.enabled ? `<button data-dock="speech" class="${speechJob ? 'crm-active' : ''}" aria-pressed="${!!speechJob}" title="${speechJob ? '停止朗读' : '朗读选中文字或最新助手回复'}">${speechJob ? '停止朗读' : '朗读回复'}</button>` : ''}
     <button data-dock="settings" class="${STATE.ui.open && STATE.ui.tab === 'settings' ? 'crm-active' : ''}" title="外观、壁纸、声音与更新">设置</button>
     <button data-dock="toggle-collapse" title="收起快捷栏" style="padding:5px 7px">▾</button>
+    <span class="crm-dock-sep" aria-hidden="true"></span>
+    <button data-dock="win-min" class="crm-win-btn" title="最小化" aria-label="最小化">─</button>
+    <button data-dock="win-max" class="crm-win-btn" title="最大化 / 还原" aria-label="最大化或还原">□</button>
+    <button data-dock="win-close" class="crm-win-btn crm-win-close" title="关闭窗口" aria-label="关闭窗口">×</button>
   `;
 }
 

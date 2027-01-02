@@ -72,8 +72,31 @@
   }
   function recordError(kind, msg, extra) {
     if (debug.errors.length >= 150) return;
-    debug.errors.push({ kind: kind, message: String(msg || "").slice(0, 800), extra: extra || null, t: Date.now() });
+    var safe = String(msg || "").replace(/([?&]token=)[^&\s#]+/gi, "$1[redacted]").slice(0, 800);
+    debug.errors.push({ kind: kind, message: safe, extra: extra || null, t: Date.now() });
+    try { window.dispatchEvent(new CustomEvent("codexrm:renderer-error", { detail: { kind: kind, message: safe } })); } catch (_) {}
   }
+
+  // Capture React ErrorBoundary reports (console.error) so snag screens show exact causes.
+  try {
+    var origConsoleError = console.error && console.error.bind(console);
+    if (origConsoleError) {
+      console.error = function () {
+        try {
+          var parts = [];
+          for (var i = 0; i < arguments.length; i++) {
+            var a = arguments[i];
+            if (a && a.stack) parts.push(String(a.stack).slice(0, 500));
+            else if (typeof a === "string") parts.push(a.slice(0, 300));
+            else if (a && a.message) parts.push(String(a.message).slice(0, 300));
+          }
+          var joined = parts.join(" | ");
+          if (joined && !isMessagingRoomLoadError(joined)) recordError("console.error", joined);
+        } catch (_) {}
+        return origConsoleError.apply(console, arguments);
+      };
+    }
+  } catch (_) {}
 
   function isMessagingRoomLoadError(value) {
     var text = String(value || "");
@@ -1422,6 +1445,18 @@
     })();
   }
 
+  function toEpochMs(value) {
+    if (value == null || value === "") return 0;
+    if (typeof value === "number" && Number.isFinite(value)) return value > 1e12 ? value : value * 1000;
+    if (typeof value === "string") {
+      var num = Number(value);
+      if (Number.isFinite(num) && num > 0) return num > 1e12 ? num : num * 1000;
+      var parsed = Date.parse(value);
+      return Number.isFinite(parsed) ? parsed : 0;
+    }
+    return 0;
+  }
+
   function catalogEntry(thread) {
     var t = normalizeThread(thread, {});
     var title = t.name || t.preview || t.cwd || t.id;
@@ -1429,8 +1464,8 @@
       hostId: "local", threadId: t.id, sourceKind: typeof t.source === "string" ? t.source : "cli",
       displayTitle: title, isPlaceholderTitle: !t.name, threadSource: t.threadSource || "user",
       cwd: t.cwd, modelProvider: t.modelProvider, gitBranch: t.gitInfo?.branch || null,
-      createdAt: (t.createdAt || 0) * 1000, updatedAt: (t.updatedAt || 0) * 1000,
-      recencyAt: (t.recencyAt || t.updatedAt || 0) * 1000, archived: !!t.archived,
+      createdAt: toEpochMs(t.createdAt), updatedAt: toEpochMs(t.updatedAt),
+      recencyAt: toEpochMs(t.recencyAt || t.updatedAt), archived: !!t.archived,
       projectId: t.projectId ?? null, parentThreadId: t.parentThreadId ?? null,
     };
   }
