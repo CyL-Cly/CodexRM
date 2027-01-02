@@ -406,8 +406,8 @@ function mount() {
 
   // Surface exact JS error when React falls back to "ChatGPT hit a snag".
   function updateSnagDiag() {
-    if (!snagEl) return;
-    const text = document.querySelector('#root')?.innerText || '';
+    if (!snagEl || document.hidden) return;
+    const text = document.querySelector('#root')?.textContent || '';
     if (!/hit a snag/i.test(text)) { snagEl.style.display = 'none'; return; }
     const errs = window.CodexRM?.getDebug?.().errors || [];
     const last = errs.slice(-3).map(x => `[${x.kind}] ${x.message}`).join('\n') || '未捕获到具体 JS 异常，可点击 DevTools 查看 Console';
@@ -433,7 +433,7 @@ function mount() {
     }
   });
   window.addEventListener('codexrm:renderer-error', () => setTimeout(updateSnagDiag, 120));
-  setInterval(updateSnagDiag, 1500);
+  setInterval(updateSnagDiag, 5000);
 
   dockEl.addEventListener('mousedown', e => {
     // Preserve the renderer selection until the read button receives its click.

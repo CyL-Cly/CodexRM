@@ -313,7 +313,13 @@
         var id = "crm-" + Math.random().toString(36).slice(2, 10);
         return new Promise(function (resolve) {
           var done = false;
-          var timer = setTimeout(function () { if (!done) { done = true; resolve(null); } }, 5000);
+          var timer = setTimeout(function () {
+            if (!done) {
+              done = true;
+              try { window.chrome.webview.removeEventListener("message", onMsg); } catch (_) {}
+              resolve(null);
+            }
+          }, 5000);
           function onMsg(ev) {
             var d = ev && ev.data;
             if (!d || typeof d !== "object" || d.id !== id) return;
@@ -1368,6 +1374,15 @@
       disposed = true;
       try { if (cleanup) cleanup(); } catch (_) {}
     };
+    var cw = globalThis.__crmCapnweb;
+    if (cw && typeof cw.RpcTarget === "function") {
+      return new (class extends cw.RpcTarget {
+        unsubscribe() { run(); return Promise.resolve(); }
+        dispose() { run(); return Promise.resolve(); }
+        onRpcBroken() { return this; }
+        [Symbol.dispose]() { run(); }
+      })();
+    }
     var obj = { unsubscribe: run, onRpcBroken: function () { return obj; } };
     obj[Symbol.dispose] = run;
     return obj;
@@ -1572,6 +1587,7 @@
   var projectRefreshPromise = null;
   var projectRefreshDevice = null;
   var projectAtomMirrorTimer = null;
+  var pendingProjectAtoms = {};
   var projectStore = projectCatalogMod && typeof projectCatalogMod.createProjectStore === "function"
     ? projectCatalogMod.createProjectStore({
         getDeviceId: getActiveDeviceId,
@@ -1606,15 +1622,16 @@
             await deviceRpc(dev, "codexrm/thread/pin", { threadId: threadId, pinned: !!pinned }, { allowCached: false, timeoutMs: 12000 });
           } catch (_) {}
         },
-        onPersistedChange: function (dev, key, serialized) {
+        onPersistedChange: function (key, value, dev) {
           if (!dev || !key) return;
           var parsed = null;
-          try { parsed = typeof serialized === "string" ? JSON.parse(serialized) : serialized; } catch (_) { return; }
+          try { parsed = typeof value === "string" ? JSON.parse(value) : value; } catch (_) { return; }
+          pendingProjectAtoms[key] = parsed;
           if (projectAtomMirrorTimer) clearTimeout(projectAtomMirrorTimer);
           projectAtomMirrorTimer = setTimeout(function () {
             projectAtomMirrorTimer = null;
-            var payload = {};
-            payload[key] = parsed;
+            var payload = pendingProjectAtoms;
+            pendingProjectAtoms = {};
             apiJSON("/api/client/persisted-atoms", { method: "PUT", body: { state: payload } }).catch(function () {});
           }, 300);
         },
@@ -2220,8 +2237,9 @@
       setSubagentFullFidelity: async function () {},
       subscribe: function (opts) {
         var o = opts || {};
-        var listener = typeof o.listener === "function" ? o.listener : (typeof o.callback === "function" ? o.callback : null);
-        if (!listener) return makeDisposable();
+        var rawListener = typeof o.listener === "function" ? o.listener : (typeof o.callback === "function" ? o.callback : null);
+        if (!rawListener) return makeDisposable();
+        var listener = dupIfRpc(rawListener);
         var handler = function (ev) {
           var d = ev && ev.data;
           if (!d || typeof d !== "object") return;
@@ -2232,10 +2250,18 @@
             var m = d.method || (d.request && d.request.method);
             if (list.indexOf(m) === -1) return;
           }
-          try { listener(d); } catch (_) {}
+          try {
+            var r = listener(d);
+            if (r && typeof r.catch === "function") r.catch(function () {});
+          } catch (_) {}
         };
         window.addEventListener("message", handler);
-        return makeDisposable(function () { window.removeEventListener("message", handler); });
+        var dispose = makeDisposable(function () {
+          window.removeEventListener("message", handler);
+          try { if (listener && listener[Symbol.dispose]) listener[Symbol.dispose](); } catch (_) {}
+        });
+        try { if (listener && typeof listener.onRpcBroken === "function") listener.onRpcBroken(function () { dispose.unsubscribe(); }); } catch (_) {}
+        return dispose;
       },
     },
     startup: {
@@ -2625,7 +2651,8 @@
         var status = 200;
         var isLoopback = false;
         var stub = usageResponse(url);
-        isLoopback = !stub && urlHostOf(url)?.sameOrigin && url.startsWith(window.location.origin + "/");
+        var parsedUrl = stub ? null : urlHostOf(url);
+        isLoopback = !!(parsedUrl && parsedUrl.sameOrigin && (parsedUrl.url.protocol === "http:" || parsedUrl.url.protocol === "https:"));
         if (isLoopback) {
           try {
             var resp = await localFetch(url, { method: method, body: method !== "GET" && o.body != null ? o.body : undefined });
@@ -2715,6 +2742,7 @@
     "statsig", "statsigEvaluations", "terminal", "threadReadState", "histogramCollector",
     "remoteConnections", "applicationMenu", "cumberbatch", "detachedWindows",
     "userVerification", "performanceTelemetry", "windowNavigation", "statsigClient",
+    "savedCustomSections",
   ]);
 
   // --- Native in-process AppServerManager (sw) exposed as capnweb RpcTarget ---

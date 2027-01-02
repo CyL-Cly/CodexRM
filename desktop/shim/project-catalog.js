@@ -334,9 +334,11 @@
     let p = record(raw);
     if ((p.deviceId != null && p.deviceId !== deviceId) || (p.version != null && p.version !== 1)) p = {};
     const sections = [];
+    const seenSectionIds = new Set();
     const taken = new Set();
     for (const item of list(p.sections)) {
-      if (!isId(item?.id) || !trim(item.name) || sections.some(s => s.id === item.id)) continue;
+      if (!isId(item?.id) || !trim(item.name) || seenSectionIds.has(item.id)) continue;
+      seenSectionIds.add(item.id);
       const threadIds = ids(item.threadIds).filter(id => !taken.has(id) && taken.add(id));
       sections.push({ id: item.id, name: trim(item.name), threadIds });
     }
@@ -513,15 +515,22 @@
     function commit(context, edit) {
       const { data, deviceId, globals } = context;
       const before = JSON.stringify(data);
-      const old = new Map([...keys].map(key => [key, JSON.stringify(globals[key])]));
+      // Only these globals can be edited in place. Defer the rest until we know data changed.
+      const old = {
+        [K.LOCAL_PROJECTS]: JSON.stringify(globals[K.LOCAL_PROJECTS]),
+        [K.REMOTE_PROJECTS]: JSON.stringify(globals[K.REMOTE_PROJECTS]),
+        [K.THREAD_WORKSPACE_ROOT_HINTS]: JSON.stringify(globals[K.THREAD_WORKSPACE_ROOT_HINTS]),
+      };
       edit(data);
       reconcile(context, now);
       const next = JSON.stringify(data);
       if (before === next) return false;
       try { call("getStorage")?.setItem(getStorageKey(deviceId), next); } catch { /* memory only */ }
       for (const key of keys) {
-        if (old.get(key) !== JSON.stringify(context.globals[key])) {
-          call("onPersistedChange", key, copy(context.globals[key]), deviceId);
+        const previous = old[key] ?? JSON.stringify(globals[key]);
+        const serialized = JSON.stringify(context.globals[key]);
+        if (previous !== serialized) {
+          call("onPersistedChange", key, JSON.parse(serialized), deviceId);
         }
       }
       call("onStateChange", deviceId);
@@ -696,24 +705,39 @@
       });
     }
 
-    function setManual(p, input) {
+    // Single edits operate on the stored arrays. Bulk edits use ordered sets.
+    function removeId(items, id) {
+      if (items instanceof Set) {
+        items.delete(id);
+        return;
+      }
+      const index = items.indexOf(id);
+      if (index >= 0) items.splice(index, 1);
+    }
+
+    function addId(items, id) {
+      if (items instanceof Set) items.add(id);
+      else if (!items.includes(id)) items.push(id);
+    }
+
+    function setManual(p, input, lists = p) {
       const id = input?.threadId;
       if (!isId(id)) return;
       const projectless = input.projectless === true;
       const value = projectless ? null : assignment(input.assignment);
       if (!projectless && input.assignment != null && !value) return;
       if (value?.projectKind === "remote" && !value.hostId && isId(input.hostId)) value.hostId = input.hostId;
-      p.clearedProjectlessIds = p.clearedProjectlessIds.filter(item => item !== id);
-      p.manualProjectlessIds = p.manualProjectlessIds.filter(item => item !== id);
+      removeId(lists.clearedProjectlessIds, id);
+      removeId(lists.manualProjectlessIds, id);
       if (projectless) {
         delete p.manualAssignments[id];
-        p.manualProjectlessIds.push(id);
+        addId(lists.manualProjectlessIds, id);
       } else {
         p.manualAssignments[id] = value;
         // A manually chosen destination must survive even if its only cwd disappears.
         if (value?.projectKind === "local" && p.localProjects[value.projectId] &&
-            !p.snapshot.localProjects[value.projectId] && !p.explicitProjectIds.includes(value.projectId)) {
-          p.explicitProjectIds.push(value.projectId);
+            !p.snapshot.localProjects[value.projectId]) {
+          addId(lists.explicitProjectIds, value.projectId);
         }
       }
       const host = input.hostId ?? value?.hostId;
@@ -721,29 +745,38 @@
       else if (value?.projectKind === "local") delete p.membershipHosts[id];
     }
 
-    function clearProjectless(p, threadId) {
+    function clearProjectless(p, threadId, lists = p) {
       // Removing a projectless flag permits cwd matching again. In contrast,
       // explicitly clearing an assignment suppresses inference for that thread.
-      p.manualProjectlessIds = p.manualProjectlessIds.filter(id => id !== threadId);
+      removeId(lists.manualProjectlessIds, threadId);
       if (p.manualAssignments[threadId] === null) delete p.manualAssignments[threadId];
-      if (!p.clearedProjectlessIds.includes(threadId)) p.clearedProjectlessIds.push(threadId);
+      addId(lists.clearedProjectlessIds, threadId);
     }
 
     function replaceMemberships(p, globals, input) {
       const assignments = globals[K.THREAD_PROJECT_ASSIGNMENTS];
+      const lists = {
+        manualProjectlessIds: new Set(p.manualProjectlessIds),
+        clearedProjectlessIds: new Set(p.clearedProjectlessIds),
+      };
       if (Object.hasOwn(input, "assignments")) {
         const next = validMap(input.assignments, assignment);
+        lists.explicitProjectIds = new Set(p.explicitProjectIds);
         for (const id of new Set([...Object.keys(assignments), ...Object.keys(next)])) {
-          setManual(p, { threadId: id, assignment: next[id] ?? null });
+          setManual(p, { threadId: id, assignment: next[id] ?? null }, lists);
         }
+        p.explicitProjectIds = [...lists.explicitProjectIds];
       }
       if (Object.hasOwn(input, "projectlessThreadIds")) {
-        const next = new Set(ids(input.projectlessThreadIds));
+        const next = new Set(list(input.projectlessThreadIds).filter(isId));
         for (const threadId of globals[K.PROJECTLESS_THREAD_IDS]) {
-          if (!next.has(threadId) && !p.manualAssignments[threadId]) clearProjectless(p, threadId);
+          if (!next.has(threadId) && !p.manualAssignments[threadId]) clearProjectless(p, threadId, lists);
         }
-        for (const threadId of next) setManual(p, { threadId, projectless: true });
+        // Delete before adding so existing IDs move to the end in input order.
+        for (const threadId of next) setManual(p, { threadId, projectless: true }, lists);
       }
+      p.manualProjectlessIds = [...lists.manualProjectlessIds];
+      p.clearedProjectlessIds = [...lists.clearedProjectlessIds];
     }
 
     function setMembership(input) {
