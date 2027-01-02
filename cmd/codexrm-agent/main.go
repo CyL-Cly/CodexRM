@@ -22,6 +22,7 @@ import (
 	"github.com/CyL-Cly/CodexRM/internal/desktopapp"
 	"github.com/CyL-Cly/CodexRM/internal/installation"
 	"github.com/CyL-Cly/CodexRM/internal/release"
+	"github.com/CyL-Cly/CodexRM/internal/remoteclient"
 	"github.com/CyL-Cly/CodexRM/internal/tray"
 	"github.com/CyL-Cly/CodexRM/protocol"
 	"github.com/CyL-Cly/CodexRM/updater"
@@ -109,7 +110,28 @@ func main() {
 	desktopMock := flag.Bool("desktop-mock", false, "use the desktop mock app-server")
 	desktopWeb := flag.String("desktop-web-dir", "", "desktop frontend directory")
 	desktopPort := flag.Int("desktop-port", 0, "desktop loopback port (0 selects a free port)")
+	remoteClient := flag.Bool("remote-client", false, "run the pure remote CodexRM client loopback backend until stdin closes")
+	clientPort := flag.Int("client-port", 0, "remote client loopback HTTP port (0 selects a persistent loopback port)")
+	clientStateDir := flag.String("client-state-dir", "", "remote client state directory (.state)")
+	clientDataDir := flag.String("client-data-dir", "", "remote client data directory")
+	clientWebDir := flag.String("client-web-dir", "", "remote client extracted webview directory")
 	flag.Parse()
+	if *remoteClient {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		go func() { _, _ = io.Copy(io.Discard, os.Stdin); cancel() }()
+		log.SetOutput(os.Stderr)
+		err := remoteclient.Run(ctx, remoteclient.Options{
+			StateDir: *clientStateDir, DataDir: *clientDataDir, Port: *clientPort,
+			WebDir: *clientWebDir, InstallDir: *updateDir,
+			VersionName: release.VersionName, VersionCode: release.VersionCode, Stdout: os.Stdout,
+		})
+		cancel()
+		if err != nil {
+			log.Print(err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *desktopHost {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		go func() { _, _ = io.Copy(io.Discard, os.Stdin); cancel() }()
