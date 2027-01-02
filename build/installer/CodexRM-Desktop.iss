@@ -5,9 +5,18 @@
   #error Specify AppVersion using package-desktop-setup.ps1.
 #endif
 #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
+#ifndef AppIdOverride
+  #define AppIdOverride "CodexRM.Desktop"
+#endif
+#ifndef StartMenuName
+  #define StartMenuName "CodexRM"
+#endif
+#ifndef DesktopName
+  #define DesktopName "CodexRM Desktop"
+#endif
 
 [Setup]
-AppId=CodexRM.Desktop
+AppId={#AppIdOverride}
 AppName=CodexRM Desktop
 AppPublisher=CodexRM
 AppVersion={#AppVersion}
@@ -19,7 +28,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
-SetupMutex=CodexRM.Desktop.Setup
+SetupMutex=CodexRM.Desktop.Setup.{#AppIdOverride}
 SetupIconFile=..\..\internal\tray\icon.ico
 UninstallDisplayIcon={app}\bin\CodexRM.exe
 UninstallFilesDir={app}\.desktop-uninstall
@@ -62,8 +71,8 @@ Source: "{#DesktopDir}\WebView2Loader.dll"; DestDir: "{app}\bin"; Flags: ignorev
 Source: "{#DesktopDir}\webview\*"; DestDir: "{app}\bin\webview"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{userprograms}\CodexRM"; Filename: "{app}\bin\CodexRM.exe"; WorkingDir: "{app}"
-Name: "{userdesktop}\CodexRM Desktop"; Filename: "{app}\bin\CodexRM.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userprograms}\{#StartMenuName}"; Filename: "{app}\bin\CodexRM.exe"; WorkingDir: "{app}"
+Name: "{userdesktop}\{#DesktopName}"; Filename: "{app}\bin\CodexRM.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "CodexRM.Desktop"; ValueData: """{app}\bin\CodexRM.exe"" --hidden-start"; Flags: uninsdeletevalue; Tasks: autostart
@@ -74,7 +83,7 @@ Root: HKCU; Subkey: "Software\Classes\codexrm\DefaultIcon"; ValueType: string; V
 Root: HKCU; Subkey: "Software\Classes\codexrm\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\bin\CodexRM.exe"" ""%1"""; Flags: uninsdeletekey
 
 [InstallDelete]
-Type: files; Name: "{userdesktop}\CodexRM Desktop.lnk"; Tasks: not desktopicon; Check: IsDesktopUpgrade
+Type: files; Name: "{userdesktop}\{#DesktopName}.lnk"; Tasks: not desktopicon; Check: IsDesktopUpgrade
 Type: filesandordirs; Name: "{app}\bin\webview"
 
 [UninstallDelete]
@@ -132,31 +141,48 @@ function WaitForSingleObject(Process: THandle; Timeout: Cardinal): Cardinal;
   external 'WaitForSingleObject@kernel32.dll stdcall';
 function CloseHandle(Handle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+function FindWindowEx(Parent, After: HWND; ClassName, WindowName: String): HWND;
+  external 'FindWindowExW@user32.dll stdcall';
 
 function StopDesktop: Boolean;
 var
-  Wnd: HWND;
+  Wnd, PrevWnd: HWND;
   Id, Size: Cardinal;
+  I, Count: Integer;
   Process: THandle;
   Name: String;
+  Handles: array[0..15] of THandle;
 begin
   Result := True;
-  Wnd := FindWindowByClassName('CodexRM.Desktop.Window');
-  if Wnd = 0 then Exit;
-  GetWindowThreadProcessId(Wnd, Id);
-  Process := OpenProcess($101000, False, Id); { SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION }
-  if Process = 0 then Exit;
-  try
+  PrevWnd := 0;
+  Count := 0;
+  while Count < 16 do begin
+    Wnd := FindWindowEx(0, PrevWnd, 'CodexRM.Desktop.Window', '');
+    if Wnd = 0 then Break;
+    PrevWnd := Wnd;
+    GetWindowThreadProcessId(Wnd, Id);
+    if Id = 0 then Continue;
+    Process := OpenProcess($101000, False, Id); { SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION }
+    if Process = 0 then Continue;
     Size := 32768;
     SetLength(Name, Size);
-    if not QueryFullProcessImageName(Process, 0, Name, Size) then Exit;
+    if not QueryFullProcessImageName(Process, 0, Name, Size) then begin
+      CloseHandle(Process);
+      Continue;
+    end;
     SetLength(Name, Size);
-    if CompareText(Name, ExpandConstant('{app}\bin\CodexRM.exe')) <> 0 then Exit;
-    { WM_CLOSE may minimize to the tray. Ask the matching host to drain its backend. }
+    if CompareText(Name, ExpandConstant('{app}\bin\CodexRM.exe')) <> 0 then begin
+      CloseHandle(Process);
+      Continue;
+    end;
     PostMessage(Wnd, ShutdownHost, 0, 0);
-    Result := WaitForSingleObject(Process, 8000) = 0;
-  finally
-    CloseHandle(Process);
+    Handles[Count] := Process;
+    Count := Count + 1;
+  end;
+  for I := 0 to Count - 1 do begin
+    if WaitForSingleObject(Handles[I], 8000) <> 0 then
+      Result := False;
+    CloseHandle(Handles[I]);
   end;
 end;
 

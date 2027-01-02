@@ -281,6 +281,26 @@ export function copyRepoShimFiles(shimSrcDir, destDir) {
   }
 }
 
+export function patchRendererChunkForRemoteClient(text) {
+  if (typeof text !== 'string' || text.indexOf('Desktop host did not provide its AppServerManager service') === -1) {
+    return text
+  }
+  // Enable Codex's native in-process AppServerManager (sw) in this webview bundle so it uses
+  // appServices.appServer (our remote bridge) instead of requiring Electron main's external sw.
+  const flagAnchor = 'function Y(){return!1}function Q(e,t){let{port1:n,port2:i}'
+  const mapAnchor = 'n.set(cH,i,r)'
+  if (text.split(flagAnchor).length - 1 !== 1) {
+    throw new Error('Renderer AppServerManager feature flag anchor missing or ambiguous')
+  }
+  if (text.split(mapAnchor).length - 1 !== 1) {
+    throw new Error('Renderer AppServerManager registry anchor missing or ambiguous')
+  }
+  let out = text.replace(flagAnchor, 'function Y(){return!0}function Q(e,t){let{port1:n,port2:i}')
+  out = out.replace(mapAnchor,
+    '(n.set(cH,i,r),globalThis.__crmSwManagers=globalThis.__crmSwManagers||Object.create(null),globalThis.__crmSwManagers[i]=r)')
+  return out
+}
+
 export function extractWebviewTree(archive, outDir, opts = {}) {
   const webRoot = findWebviewRoot(archive.header)
   const files = walkAsarFiles({ files: webRoot }, '', [])
@@ -318,12 +338,12 @@ export function extractWebviewTree(archive, outDir, opts = {}) {
 
     const outFd = fs.openSync(dest, 'w')
     const chunks = entry.integrity ? [] : null
+    const capnwebBuf = mayHaveCapnweb ? Buffer.alloc(entry.size) : null
     try {
       let pos = 0
       let chunkIdx = 0
       const bs = entry.integrity?.blockSize || 4 * 1024 * 1024
       const base = archive.dataOffset + Number(entry.offset)
-      let capnwebBuf = mayHaveCapnweb ? Buffer.alloc(entry.size) : null
       while (pos < entry.size) {
         const want = Math.min(scratch.length, entry.size - pos)
         const n = fs.readSync(archive.fd, scratch, 0, want, base + pos)
@@ -335,16 +355,24 @@ export function extractWebviewTree(archive, outDir, opts = {}) {
         void chunkIdx
         void bs
       }
-      if (mayHaveCapnweb && capnwebBuf && !capnwebChunkMap) {
+      if (mayHaveCapnweb && capnwebBuf) {
         const s = capnwebBuf.toString('utf8')
-        if (s.includes('__webpack_modules__') && (s.includes('ZG9f:(function') || s.includes('ZG9f:function') || s.includes('"ZG9f":'))) {
+        if (!capnwebChunkMap && s.includes('__webpack_modules__') && (s.includes('ZG9f:(function') || s.includes('ZG9f:function') || s.includes('"ZG9f":'))) {
           capnwebChunkMap = { path: rel, text: s }
         }
+        void s
       }
     } finally {
       fs.closeSync(outFd)
     }
     if (entry.integrity) verifyIntegrity(entry, chunks)
+    if (mayHaveCapnweb && capnwebBuf) {
+      const s = capnwebBuf.toString('utf8')
+      if (s.indexOf('Desktop host did not provide its AppServerManager service') !== -1) {
+        const patched = patchRendererChunkForRemoteClient(s)
+        if (patched !== s) fs.writeFileSync(dest, patched, 'utf8')
+      }
+    }
     copied++
     totalBytes += entry.size || 0
   }

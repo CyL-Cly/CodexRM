@@ -147,17 +147,20 @@ body.codexrm-has-wallpaper::before {
 .crm-head-actions { display: flex; align-items: center; gap: 4px; }
 .crm-tabs {
   display: flex;
-  gap: 4px;
-  padding: 8px 10px;
+  gap: 3px;
+  padding: 7px 8px;
   border-bottom: 1px solid var(--crm-border);
   background: var(--crm-bg-soft);
   overflow-x: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
+.crm-tabs::-webkit-scrollbar { display: none; width: 0; height: 0; }
 .crm-tab {
   all: unset;
   box-sizing: border-box;
   cursor: pointer;
-  padding: 6px 11px;
+  padding: 5px 8px;
   border-radius: 8px;
   color: var(--crm-muted);
   font-size: 12px;

@@ -4,7 +4,8 @@ param(
     [string]$InnoCompiler,
     [string]$UpdateOrigin,
     [switch]$SkipUpdateOrigin,
-    [switch]$DevBuild
+    [switch]$DevBuild,
+    [string[]]$ExtraIsccArgs = @()
 )
 $ErrorActionPreference = 'Stop'
 $buildRoot = Split-Path -Parent $PSScriptRoot
@@ -57,7 +58,7 @@ $outDir = Split-Path -Parent $OutputPath
 [void][IO.Directory]::CreateDirectory($outDir)
 $name = [IO.Path]::GetFileNameWithoutExtension($OutputPath)
 $script = Join-Path $buildRoot 'installer\CodexRM-Desktop.iss'
-& $InnoCompiler '/Q' "/DDesktopDir=$InputDir" "/DAppVersion=$version" "/O$outDir" "/F$name" $script
+& $InnoCompiler '/Q' "/DDesktopDir=$InputDir" "/DAppVersion=$version" "/O$outDir" "/F$name" @ExtraIsccArgs $script
 if ($LASTEXITCODE -or !(Test-Path -LiteralPath $OutputPath -PathType Leaf)) {
     throw "Desktop setup build failed ($LASTEXITCODE)."
 }

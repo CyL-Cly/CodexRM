@@ -591,19 +591,47 @@ public:
     }
 };
 
+wstring instanceScope() {
+    auto dir = binaryDir();
+    for (auto& ch : dir) ch = wchar_t(towlower(ch));
+    uint64_t hash = 14695981039346656037ull;
+    for (wchar_t ch : dir) { hash ^= uint64_t(ch); hash *= 1099511628211ull; }
+    wchar_t hex[24];
+    swprintf_s(hex, L"%016llx", static_cast<unsigned long long>(hash));
+    return wstring(hex);
+}
+bool isOwnHostWindow(HWND hwnd) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid) return false;
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!process) return false;
+    wchar_t path[32768]{};
+    DWORD n = DWORD(std::size(path));
+    if (!QueryFullProcessImageNameW(process.h, 0, path, &n)) return false;
+    wstring expected = binaryDir() + L"\\CodexRM.exe";
+    wstring actual(path, n);
+    for (auto& ch : actual) ch = wchar_t(towlower(ch));
+    for (auto& ch : expected) ch = wchar_t(towlower(ch));
+    return actual == expected;
+}
 bool existingInstance(Handle& mutex) {
-    HANDLE handle = CreateMutexW(nullptr, FALSE, L"Local\\CodexRM.Desktop.Instance");
+    wstring name = L"Local\\CodexRM.Desktop.Instance." + instanceScope();
+    HANDLE handle = CreateMutexW(nullptr, FALSE, name.c_str());
     bool existing = GetLastError() == ERROR_ALREADY_EXISTS;
     if (!handle) throw std::runtime_error("Cannot create instance mutex");
     mutex.reset(handle);
     if (!existing) return false;
     for (int i = 0; i < 40; ++i) {
-        if (HWND hwnd = FindWindowW(windowClass, nullptr)) {
-            DWORD pid = 0;
-            GetWindowThreadProcessId(hwnd, &pid);
-            AllowSetForegroundWindow(pid);
-            PostMessageW(hwnd, activateInstance, 0, 0);
-            return true;
+        HWND prev = nullptr;
+        while ((prev = FindWindowExW(nullptr, prev, windowClass, nullptr)) != nullptr) {
+            if (isOwnHostWindow(prev)) {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(prev, &pid);
+                AllowSetForegroundWindow(pid);
+                PostMessageW(prev, activateInstance, 0, 0);
+                return true;
+            }
         }
         Sleep(50);
     }

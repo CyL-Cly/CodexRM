@@ -13,6 +13,7 @@ import {
   parseAsarHeaderBuffer,
   openAsar,
   patchIndexHtml,
+  patchRendererChunkForRemoteClient,
   buildCapnwebIife,
   extractWebviewAsar,
 } from './extract-codex-app.mjs'
@@ -146,6 +147,20 @@ test('patchIndexHtml cleans html tag with comment inside data-build and removes 
   // Every script tag with content is external src only; never add inline executable code.
   const scripts = [...out.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
   for (const m of scripts) assert.equal(m[2].trim(), '', 'inline script body must be empty: ' + m[0])
+})
+
+test('patchRendererChunkForRemoteClient enables in-process AppServerManager and captures sw managers', () => {
+  const marker = 'if(null==t)throw Error("Desktop host did not provide its AppServerManager service");'
+  const sample = marker + ';function Y(){return!1}function Q(e,t){let{port1:n,port2:i}=new MessageChannel}();n.set(cH,i,r),'
+  const out = patchRendererChunkForRemoteClient(sample)
+  assert.ok(out.includes('function Y(){return!0}'))
+  assert.ok(!out.includes('function Y(){return!1}'))
+  assert.ok(out.includes('globalThis.__crmSwManagers[i]=r'))
+  // Non-target chunk untouched.
+  const other = 'console.log("other chunk")'
+  assert.equal(patchRendererChunkForRemoteClient(other), other)
+  // Ambiguous/missing anchor with marker fails loudly.
+  assert.throws(() => patchRendererChunkForRemoteClient(marker + ' no anchors here'), /anchor/i)
 })
 
 test('extractWebviewAsar streams, verifies SHA256 integrity, patches index and stages shim', (t) => {

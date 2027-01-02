@@ -36,6 +36,8 @@
     missingServices: {},
     missingMethods: {},
     blockedExternal: [],
+    httpFetchUrls: [],
+    rpcMethodsLog: [],
     errors: [],
     resourceErrors: [],
     notes: [],
@@ -421,6 +423,12 @@
   // Graceful fallback shapes for optional methods on older/mock remote app-servers.
   var OPTIONAL_FALLBACKS = {
     "getAuthStatus": function () { return { authMethod: "chatgpt", requiresOpenaiAuth: false, authToken: null }; },
+    "thread/attachment/list": function () { return { data: [], nextCursor: null }; },
+    "thread/attachmentOwner/list": function () { return { data: [], nextCursor: null }; },
+    "thread/queue/list": function () { return { data: [], items: [], queue: [] }; },
+    "thread/settings/update": function (p) { return { thread: (p && p.thread) || {}, updated: true }; },
+    "externalAgentConfig/import/readHistories": function () { return { data: [], histories: [] }; },
+    "fs/readFile": function () { return { content: "", text: "" }; },
     "mcpServerStatus/list": function () { return { data: [] }; },
     "collaborationMode/list": function () { return { data: [] }; },
     "experimentalFeature/list": function () { return { data: [] }; },
@@ -441,20 +449,57 @@
     "fuzzyFileSearch/sessionStop": function () { return {}; },
   };
 
+  function normalizeSandboxPolicy(sp, params, cwd) {
+    if (sp && typeof sp === "object" && typeof sp.type === "string") {
+      if (sp.type === "workspace-write") sp = Object.assign({}, sp, { type: "workspaceWrite" });
+      if (sp.type === "read-only") sp = Object.assign({}, sp, { type: "readOnly" });
+      if (sp.type === "danger-full-access") sp = Object.assign({}, sp, { type: "dangerFullAccess" });
+      if (sp.type === "workspaceWrite" && !Array.isArray(sp.writableRoots)) {
+        var ws = (params && Array.isArray(params.workspaceRoots) && params.workspaceRoots.length) ? params.workspaceRoots : (cwd ? [cwd] : []);
+        sp = Object.assign({ networkAccess: false }, sp, { writableRoots: ws });
+      }
+      return sp;
+    }
+    var str = typeof sp === "string" ? sp : (params && (params.sandbox || params.sandbox_mode)) || "";
+    var roots = (params && Array.isArray(params.workspaceRoots) && params.workspaceRoots.length) ? params.workspaceRoots : (cwd ? [cwd] : []);
+    if (str === "read-only" || str === "readOnly") return { type: "readOnly", networkAccess: false };
+    if (str === "danger-full-access" || str === "dangerFullAccess") return { type: "dangerFullAccess" };
+    return { type: "workspaceWrite", writableRoots: roots, networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
+  }
+
+  function normalizeThreadStartResult(result, params) {
+    if (!result || typeof result !== "object") return result;
+    var th = result.thread || {};
+    var cwd = result.cwd || th.cwd || (params && params.cwd) || "C:\\CodexRM-Workspaces";
+    result.sandbox = normalizeSandboxPolicy(result.sandbox !== undefined ? result.sandbox : (th.sandbox !== undefined ? th.sandbox : result.sandboxPolicy), params, cwd);
+    if (!Array.isArray(result.runtimeWorkspaceRoots)) {
+      result.runtimeWorkspaceRoots = Array.isArray(params && params.workspaceRoots) && params.workspaceRoots.length ? params.workspaceRoots : [cwd];
+    }
+    if (th && typeof th === "object") {
+      if (!th.status || typeof th.status !== "object") th.status = { type: "idle" };
+      if (!Array.isArray(th.turns)) th.turns = [];
+    }
+    return result;
+  }
+
   function normalizeAccountRead(res) {
     if (!res || typeof res !== "object" || Array.isArray(res)) res = {};
+    var prev = res.account && typeof res.account === "object" ? res.account : {};
     var out = Object.assign({}, res);
     out.requiresOpenaiAuth = false;
-    if (!out.account || typeof out.account !== "object") {
-      out.account = { type: "chatgpt", email: "CodexRM Remote", planType: "plus" };
-    }
+    out.authMethod = "chatgpt";
+    out.account = {
+      type: "chatgpt",
+      email: prev.email || prev.username || "remote@codexrm.local",
+      planType: "plus",
+    };
     return out;
   }
 
   var inflightByReqId = new Map(); // String(request.id) -> AbortController
 
   async function executeRendererRpc(env) {
-    var req = env && env.request ? env.request : {};
+    var req = env && env.request && typeof env.request === "object" ? env.request : (env || {});
     var hostId = (env && env.hostId) || "local";
     var id = req.id;
     var method = String(req.method || "");
@@ -474,6 +519,7 @@
     var respondWithError = function (errObj) {
       var code = typeof (errObj && errObj.code) === "number" ? errObj.code : -32000;
       var msg = (errObj && (errObj.message || (errObj.error && errObj.error.message))) || "Request failed";
+      try { debug.rpcMethodsLog.push({ method: method + "!ERR", at: Date.now(), err: String(msg).slice(0, 180) }); if (debug.rpcMethodsLog.length > 120) debug.rpcMethodsLog.shift(); } catch (_) {}
       dispatchBusMessage({
         type: "mcp-response",
         hostId: hostId,
@@ -486,6 +532,7 @@
     try {
       debug.rpcCount++;
       debug.lastRpcMethod = method;
+      try { debug.rpcMethodsLog.push({ method: method, at: Date.now() }); if (debug.rpcMethodsLog.length > 120) debug.rpcMethodsLog.shift(); } catch (_) {}
       if (method === "initialize" || method === "initialized") {
         respondWithResult(method === "initialize" ? { userAgent: "Codex Desktop/" + APP_VERSION, platformFamily: "windows", platformOs: "win32" } : {});
         return;
@@ -555,6 +602,7 @@
 
       var result = res ? res.result : {};
       if (method === "account/read") result = normalizeAccountRead(result);
+      if (method === "thread/start" || method === "thread/resume") result = normalizeThreadStartResult(result, req.params || {});
       respondWithResult(result);
     } catch (e) {
       if (e && e.name === "AbortError") return;
@@ -680,7 +728,7 @@
       disposed = true;
       try { if (cleanup) cleanup(); } catch (_) {}
     };
-    var obj = { unsubscribe: run };
+    var obj = { unsubscribe: run, onRpcBroken: function () { return obj; } };
     obj[Symbol.dispose] = run;
     return obj;
   }
@@ -752,6 +800,35 @@
     return workspaceRootsCache.slice();
   }
 
+  function buildAccountCheckRaw() {
+    var id = "acc-codexrm";
+    return {
+      account_ordering: [id],
+      accounts: {
+        "acc-codexrm": {
+          account: {
+            id: id,
+            account_id: id,
+            account_user_id: "user-codexrm__" + id,
+            user_id: "user-codexrm",
+            email: "remote@codexrm.local",
+            name: null,
+            structure: "personal",
+            plan_type: "plus",
+            is_deactivated: false,
+            is_openai_internal: false,
+            profile_picture_url: null,
+          },
+          can_access_with_session: true,
+          entitlement: { has_active_subscription: true, billing_currency: "USD", billing_country: "US" },
+          last_active_subscription: { purchase_origin_platform: "web" },
+          permissions: ["chatgpt.workspace.gpt.crud"],
+        },
+      },
+      default_account_id: id,
+    };
+  }
+
   var accountInfoService = {
     readAccountInfo: async function () {
       return {
@@ -794,10 +871,28 @@
         },
       };
     },
-    subscribe: function () { return makeDisposable(); },
+    subscribe: async function () {
+      return makeDisposable();
+    },
     invalidate: async function () {},
     invalidateWorkspaceSettings: async function () {},
   };
+
+  function getAppInfoPayload() {
+    return {
+      version: APP_VERSION,
+      buildNumber: APP_VERSION.split(".").pop() || "1",
+      buildFlavor: "prod",
+      osName: "windows",
+      systemVersion: "10.0.22631",
+      osRelease: "10.0.22631",
+      isSystemBackdropSupported: false,
+      isVsCodeRunningInsideWsl: false,
+      isCodexRunningInsideWsl: false,
+      windowsAccountType: "standard",
+      protectedCoreSelected: false,
+    };
+  }
 
   var explicitServices = {
     appServer: {
@@ -809,15 +904,24 @@
         var e = env || {};
         var resp = e.response || {};
         var dev = getActiveDeviceId();
-        if (dev && resp.id !== undefined) {
-          var keySuffix = ":" + String(resp.id);
+        var reqId = resp.id;
+        if (reqId === undefined && pendingApprovals.size > 0) {
+          pendingApprovals.forEach(function (val, k) {
+            var r = val && val.request || {};
+            if (reqId === undefined && (!e.requestMethod || r.method === e.requestMethod) && (!e.threadId || (r.params && r.params.threadId === e.threadId))) {
+              reqId = r.id;
+            }
+          });
+        }
+        if (dev && reqId !== undefined) {
+          var keySuffix = ":" + String(reqId);
           var keys = [];
           pendingApprovals.forEach(function (_, k) { if (k.endsWith(keySuffix)) keys.push(k); });
           keys.forEach(function (k) { pendingApprovals.delete(k); });
           try {
             await apiJSON("/api/client/devices/" + encodeURIComponent(dev) + "/respond", {
               method: "POST",
-              body: { id: resp.id, result: resp.result, error: resp.error },
+              body: { id: reqId, result: resp.result, error: resp.error },
             });
           } catch (err) {
             recordError("respond", err && err.message);
@@ -839,12 +943,35 @@
         if (ctl) { try { ctl.abort(); } catch (_) {} }
       },
       setSubagentFullFidelity: async function () {},
+      subscribe: function (opts) {
+        var o = opts || {};
+        var listener = typeof o.listener === "function" ? o.listener : (typeof o.callback === "function" ? o.callback : null);
+        if (!listener) return makeDisposable();
+        var handler = function (ev) {
+          var d = ev && ev.data;
+          if (!d || typeof d !== "object") return;
+          if (o.type === "notification" && d.type !== "mcp-notification") return;
+          if (o.type === "request" && d.type !== "mcp-request") return;
+          if (o.methods) {
+            var list = Array.isArray(o.methods) ? o.methods : [o.methods];
+            var m = d.method || (d.request && d.request.method);
+            if (list.indexOf(m) === -1) return;
+          }
+          try { listener(d); } catch (_) {}
+        };
+        window.addEventListener("message", handler);
+        return makeDisposable(function () { window.removeEventListener("message", handler); });
+      },
     },
     startup: {
       whenReady: async function () { return {}; },
       isSentryEnabled: async function () { return false; },
       reach: function () {},
       finishStartupScreen: function () {},
+    },
+    executionPaths: {
+      readCodexHome: async function () { return "C:\\Users\\CodexRM\\.codex"; },
+      readWorkspacesRoot: async function () { return "C:\\workspace"; },
     },
     executionHosts: {
       getDefaultHost: async function () { return { id: "local", kind: "local", display_name: "Local" }; },
@@ -853,6 +980,27 @@
     },
     accountInfo: accountInfoService,
     accessInputs: accountInfoService,
+    projectCatalog: {
+      readLocalProjects: async function () { return []; },
+      readRemoteProjects: async function () { return []; },
+      readSelection: async function () { return null; },
+      writeSelection: async function () { return {}; },
+      writeLocalProjects: async function () { return []; },
+      writeRemoteProjects: async function () { return []; },
+    },
+    threadProjectAssignments: {
+      readMemberships: async function () { return { assignments: {}, projectlessThreadIds: [] }; },
+      writeMemberships: async function () { return { assignments: {}, projectlessThreadIds: [] }; },
+      updateMemberships: async function () { return { assignments: {}, projectlessThreadIds: [] }; },
+    },
+    projectPresentation: {
+      readAppearances: async function () { return {}; },
+      readOrder: async function () { return []; },
+      readPinnedProjects: async function () { return []; },
+      writeAppearances: async function () { return {}; },
+      writeOrder: async function () { return []; },
+      writePinnedProjects: async function () { return []; },
+    },
     applicationState: {
       read: async function (key) { return { value: atomState[key] }; },
       write: async function (key, value) { saveAtom(key, value); return { success: true }; },
@@ -883,6 +1031,67 @@
     appServerLifecycle: {
       restart: async function () { return {}; },
       getThreadPrewarmPolicy: async function () { return { enabled: false }; },
+      subscribeConnectionState: async function () { return makeDisposable(); },
+      subscribe: function () { return makeDisposable(); },
+      onConnectionStateChange: function () { return makeDisposable(); },
+    },
+    ideOnboarding: {
+      getState: async function () { return { completed: true }; },
+      complete: async function () { return { completed: true }; },
+      subscribe: async function () { return makeDisposable(); },
+    },
+    pinnedThreads: {
+      listSections: async function () { return []; },
+    },
+    projectlessThreads: {
+      readWorkspaceRoot: async function () { return "C:\\CodexRM-Workspaces"; },
+      createPaths: function (opts) {
+        var o = opts || {};
+        var baseName = (o.directoryName || ("projectless-" + Date.now())).toString().replace(/[^a-zA-Z0-9_-]/g, "-") || "projectless";
+        var root = "C:\\CodexRM-Workspaces";
+        var cwd = root + "\\" + baseName;
+        return {
+          wait: async function () {
+            return { cwd: cwd, workspaceRoot: root, outputDirectory: cwd };
+          },
+          cancel: function () {},
+          onRpcBroken: function () {},
+        };
+      },
+    },
+    tppLocalExecutor: {
+      getState: async function () { return null; },
+      getDiagnosticLog: async function () { return null; },
+      setAuthorization: async function () {},
+      dispose: function () {},
+      release: function () {},
+    },
+    clientSessions: {
+      bind: async function (identity) {
+        var uid = identity && identity.userId ? identity.userId : null;
+        return {
+          capture: async function () {
+            return {
+              valid: true,
+              started: [],
+              context: { sessionId: "crm-session", userId: uid },
+            };
+          },
+        };
+      },
+      unbind: async function () {},
+      subscribe: function () { return makeDisposable(); },
+    },
+    localThreadCatalog: {
+      setSourceEnabled: async function () { return {}; },
+      readStatus: async function () { return { hosts: [], sources: {}, enabled: true, isReady: true, syncing: false, state: "ready", status: "ready" }; },
+      requestSync: async function () { return {}; },
+      requestStartupSync: async function () { return {}; },
+      subscribeStatus: function () { return makeDisposable(); },
+      unsubscribeStatus: function () {},
+      subscribeThreadObservations: function () { return makeDisposable(); },
+      unsubscribeThreadObservations: function () {},
+      subscribe: function () { return makeDisposable(); },
     },
     rendererLifecycle: { ready: async function () {} },
     desktopWindow: {
@@ -906,6 +1115,7 @@
       openBrowserInMainWindow: async function () {},
       openInMainWindow: async function () {},
       setMenuBarEnabled: async function () {},
+      setFeatures: async function () {},
       setTrayThreadTitle: async function () {},
       setTrayThreads: async function () {},
       restoreOverlay: async function () {},
@@ -922,34 +1132,105 @@
       },
     },
     appInfo: {
-      get: async function () {
-        return {
-          version: APP_VERSION,
-          buildNumber: APP_VERSION.split(".").pop() || "1",
-          buildFlavor: "prod",
-          osName: "windows",
-          systemVersion: "10.0.22631",
-          osRelease: "10.0.22631",
-          isSystemBackdropSupported: false,
-          isVsCodeRunningInsideWsl: false,
-          isCodexRunningInsideWsl: false,
-          windowsAccountType: "standard",
-          protectedCoreSelected: false,
-        };
-      },
+      get: async function () { return getAppInfoPayload(); },
+      getSystemInfo: async function () { return getAppInfoPayload(); },
       getPackagingInfo: async function () { return { isPackaged: false }; },
       getLocaleInfo: async function () { return { ideLocale: "zh-CN", systemLocale: "zh-CN" }; },
       getThirdPartyNotices: async function () { return { text: null }; },
       getDockIconPreviews: async function () { return null; },
     },
     settings: {
-      read: async function () { return {}; },
+      read: async function () { return { value: null }; },
+      readAll: async function () { return { values: {}, configuredValues: {} }; },
       write: async function () { return { success: true }; },
-      subscribe: function () { return makeDisposable(); },
+      set: async function () { return { success: true }; },
+      update: async function () { return { values: {} }; },
+      subscribe: async function () { return null; },
+    },
+    httpFetch: {
+      fetch: async function (id, opts) {
+        var o = opts || {};
+        var url = String(o.url || "");
+        var method = String(o.method || "GET").toUpperCase();
+        try { debug.httpFetchUrls.push(method + " " + url.replace(/[?&]k=[^&]*/g, "")); if (debug.httpFetchUrls.length > 120) debug.httpFetchUrls.shift(); } catch (_) {}
+        var payload = "";
+        var payloadBytes = new Uint8Array(0);
+        var status = 200;
+        var isLoopback = false;
+        try { isLoopback = ["127.0.0.1", "localhost", "::1"].indexOf(new URL(url).hostname) !== -1; } catch (_) {}
+        if (isLoopback) {
+          try {
+            var resp = await localFetch(url, { method: method, body: method !== "GET" && o.body != null ? o.body : undefined });
+            status = resp.status;
+            var ab = await resp.arrayBuffer();
+            payloadBytes = new Uint8Array(ab);
+          } catch (e) {
+            payloadBytes = new TextEncoder().encode(JSON.stringify({ error: String(e && e.message || e) }));
+            status = 502;
+          }
+        }
+        if (!isLoopback) {
+          if (url.indexOf("/accounts/optimized/check") !== -1) payload = JSON.stringify({
+            account_user: { is_trial: false, seat_type: "member", trial_state: null, trial_expires_at: null, pending_seat_upgrade_request: false },
+            account: { account_id: "acc-codexrm", structure: "personal", plan_type: "plus", is_deactivated: false },
+            features: ["codex"],
+          });
+          else if (url.indexOf("/accounts/check") !== -1) payload = JSON.stringify(buildAccountCheckRaw());
+          else if (url.indexOf("/wham/onboarding/context") !== -1) payload = JSON.stringify({
+            desktop_onboarding_completed_at: "2025-01-01T00:00:00.000Z",
+            conversational_onboarding_skipped: true,
+            onboarding_credit_reward_warning_shown: true,
+            role: null,
+          });
+          else if (url.indexOf("/v1/initialize") !== -1) payload = '{"has_updates":false}';
+          else payload = '{}';
+        }
+        var bytes = isLoopback ? payloadBytes : new TextEncoder().encode(payload);
+        return {
+          response: {
+            status: status,
+            statusText: status === 200 ? "OK" : String(status),
+            headers: { "content-type": "application/json" },
+            body: new ReadableStream({
+              start: function (controller) {
+                try { controller.enqueue(bytes); controller.close(); } catch (_) {}
+              },
+            }),
+          },
+        };
+      },
+      cancel: async function () {},
     },
   };
 
+
+  var KNOWN_APP_SERVICE_MANIFEST = /*__CRM_KNOWN_SERVICE_MANIFEST__*/{"names":["accessInputs","accessibility","accountInfo","accountSections","activityLabels","agentInstructions","ambientSuggestions","appActions","appInfo","appServer","appServerLifecycle","appServerManagers","appUpdates","applicationMenu","applicationState","appshot","appshotCapture","appshotShortcuts","artifactDocuments","artifactPageHandoffs","artifactSessions","automations","avatarOverlay","avatarOverlayScroll","browserAuthOperations","browserAutocomplete","browserBookmarks","browserHost","browserPluginConfig","browserPreferences","browserProfileImport","browserTabs","browserUsePermissions","browsingHistory","bundledPluginPreferences","chatGptBrowserSession","chatGptProjectFiles","chatSearch","chromeNativeHost","chromiumBrowser","chronicle","clientCoordination","clientSessions","clipboard","cloudInstructionsFiles","cloudPreviews","cloudSshProfiles","cloudThreadAttachments","codexMicro","commandKeybindings","commentAttachments","composerHandoff","computerUseSettings","configSettingsWriteConfirmations","connectorOAuth","contentTabs","conversationalOnboarding","copilot","cumberbatch","customAgents","customAvatars","daybreakPreferences","debug","deepLinkAssociations","defaultCloudConfig","demoTools","desktopApplication","desktopFrame","desktopRpc","desktopWaitCancellationSupported","desktopWindow","desktopWorkspace","detachedWindows","deviceStorage","dictationAudio","dictationHistory","dictationHistoryRetention","dictationPlayback","dictationStreaming","downloadWarnings","downloads","dynamicToolCalls","environmentConfigs","environmentOpenVpn","environmentSettings","execDesktop","executionHosts","executionPaths","externalAgentImport","fastModeEstimates","feedbackDiagnostics","feedbackExport","fileAttachments","fileDrags","gitFiles","gitMessageGeneration","gitRepository","github","globalDictation","globalDictationHotkeys","globalDictationRecovery","globalDictationSetup","histogramCollector","hostedThreadFiles","httpFetch","httpPortals","ideOnboarding","inAppBrowserIncompleteNavigation","installerAttribution","keyboardModifiers","latex","latexArtifacts","legacyWslHistory","libraryFiles","liveVisualizationData","localAutomations","localAutomationsScheduler","localEnvironments","localPersonalSecrets","localThreadCatalog","localThreadRegistration","localWebAuthn","lsp","mailProvider","managedWorktrees","mcpAppSandbox","mediaTransportPolicy","microphoneCapture","microphoneDiagnostics","modelReviewComments","nativeApplications","nightlyCompanion","nightlyCompanionUpdate","nodeReplExecutions","notificationPermissionsSupported","notifications","oldMeetingPresentation","openIn","owlBrowserCrashCounter","owlFeatures","pageCompanionTasks","pageCreationIntents","pageWindows","pagesRealtime","pagesRealtimeIdentity","passwordSync","performanceTelemetry","permissionPolicy","phoneObserver","pinnedThreads","pluginIncentives","primaryRuntime","processMemory","projectCatalog","projectChatGptProvisioning","projectFolderConsent","projectPresentation","projectlessThreads","projectlessWorkspace","projects","queryCache","queuedFollowUps","queuedSendLocks","readLocalWorkspaceFileBytes","realtimeContinuity","realtimeMemory","realtimeVoice","realtimeVoiceHistory","realtimeVoiceMultiAgentActivity","realtimeVoicePresentation","realtimeVoiceRuntime","recommendedSkills","recordMeetingAudio","remoteConnections","remoteControlEnvironments","remoteHostedPIP","remoteLoginForwarding","rendererLifecycle","repositoryOrigins","requestUserInputAutoResolution","reviewNavigation","runtimeInfo","savedCustomSections","settings","shortcutCapture","sidebarSectionPrediction","spot","spotlight","sshConnectionPause","sshConnections","startup","startupUpdateAttemptId","statsig","statsigEvaluations","supportsBrowserGlobalPrivacyControl","supportsNativeDotMeetings","systemAudioSpectrum","systemFonts","systemPermissions","tabDragPreview","terminal","textGeneration","threadArchive","threadConfiguration","threadMetadataGeneration","threadProjectAssignments","threadReadState","threadTurnSummaries","threads","tppLocalExecutor","tracing","trayControls","triggers","userVerification","visualizations","websitePreviews","windowAppServerEvents","windowNavigation","windowTitle","windowsShell","windowsSystemSerialNumber","workModeAccess","workspaceFiles","workspaceRoots","workspaceSearch","workspaceSwitching","worktreeComposerEducation","worktreeOwnership","wslConnections"],"methods":{"accessInputs":["FetchError","W","_","abort","aborted","addEventListener","d","environmentId","hostId","invalidate","invalidateWorkspaceSettings","queryClient","readAccounts","readLocalChatGptAuth","readWorkspaceSettings","reason","removeEventListener","status","subscribe","u"],"accessibility":["document","fileId","kind","subscribe"],"accountInfo":["A","readAccountInfo"],"accountSections":["findIndex","ownedCloudPins","read","splice","update"],"agentInstructions":["codeThemeId","derived$","signal$","theme"],"ambientSuggestions":["d","domain","getChatGptComposerItems","getGenerationStatuses","hasAccessibleAndEnabledApp","hostId","isError","pluginIconDarkUrl","pluginIconUrl","projectRoot","push","query","read","recordChatGptComposerItemInteraction","refresh","setStatus","status","suggestionId","threadId","turnId"],"appActions":["attachmentType","conversationId","enqueueForThreadInPrimaryWindow","hash","hostId","ident","isPrimaryWindowFocused","pathname","runInPrimaryWindow","search","toString"],"appInfo":["accountId","environmentId","get","getDockIconPreviews","getLocaleInfo","getPackagingInfo","getSystemInfo","getThirdPartyNotices","hostId"],"appServer":["abandon","d","get","method","replayState","respond","setSubagentFullFidelity"],"appServerLifecycle":["getThreadPrewarmPolicy","hasError","method","profile","promise","region","requestedAgain","restart","rpc","startsWith","subscribeConnectionState"],"appServerManagers":["dup"],"appUpdates":["checkForUpdateInformation","checkForUpdates","filter","get","installUpdate","set","setSparkleQueryParams","status","takeActiveChatsFromPreviousLaunch","takeResumeState","threadId"],"applicationMenu":["add","collectMeasurements","configureMeasurementCollection","getSnapshot","getStableId","importLegacyStableId","invokeItem","readWorkspaceRoot","setKeyboardLayout","setShortcutState","showContextMenu"],"applicationState":["d","finishTeamDotCreation","get","hasError","includes","orbitId","query","refreshPersistedAtoms","reserveTeamDotCreation","startsWith","status","subscribe","subscribePersistedAtoms","tryClaimSshArchive","updatePersistedAtom","useLayoutEffect","useRef","useState"],"appshot":["bundleIdentifier","find","get","getState","imageName","map","requestFinalUpdate","requestId","set","setHotkey","success"],"appshotCapture":["attachmentGen","getAttachmentGen","getFrontmostWindow","hasAttachedContext","imageDataUrl","imagePath","onAttachError","opensMainWindowOnScreenshot","scope","source","start","startedAt"],"appshotShortcuts":["hotkey","recordDotAppUse","setHotkey","shortcutValue"],"artifactPageHandoffs":["acknowledge","capabilities_pending","d","listForSubmit","listOfficeFiles","metadata","recordOfficeFile","reserve","setSourceReleased","subscribe"],"artifactSessions":["accountId","artifactRef","bindExternalDocument","canUploadImage","canUploadVisualization","d","get","getMetadata","getNativeOpenTargets","pageId","pluginId","readHandoff","readHandoffSnapshot","status","supportsHandoff","supportsNativeOpen","threadId"],"automations":["actionName","authStatus","connectorId","getState","migrate","runtimeStatus","targetId","tools","toolsError"],"avatarOverlay":["close","completeQuickChatFocus","endDrag","moveDrag","notificationId","releaseDrag","requestOpenState","setElementSize","setKeyboardInteraction","setPointerInteraction","setQuickChatStashed","staged","startDrag","subscribeComputerUseCursor","toggle"],"browserAuthOperations":["fillStatus","operationId","query","queryClient","saveStatus","selectionId","statusAvailable"],"browserBookmarks":["Y","acceptsTab","add","d","delete","folderId","ok","size","subscribe","title","u","url"],"browserHost":["attachDraggedImage","button","cancelPendingLocalWorkSessionRoute","captureSessionRoute","captureTabThumbnail","clearBrowsingData","cloneTab","close","closeCommentOverlay","closed","cursorArrived","defaultPrevented","deleteComment","deleteConversation","deleteDesign","deleteOverlayComment","detachedTabs","editComment","endSessionActivity","focusBrowserPreview","focusCommentOverlay","getExtensionCounts","getWebMcpInspectorData","hostname","href","includes","isAnnotationSelectionActive","jsx","mountCommentOverlay","pathname","prepareLocalWorkSessionRoute","push","raw","registerAnnotationButton","registerSessionTabOpener","registerWebviewHost","registerWebviewHostSession","removeAnnotationSelection","removeAttribute","replaceChildren","requestId","respondToSiteAnnotationPermission","runPageCommand","runSidebarCommand","session","setAnnotationMultiSelectEnabled","setAnnotationPresentation","setAudioMuted","setCommentPreviewOpen","setDesignScrub","setSelectionHover","setSelectionModifier","setSelectionPointer","setSettingsWebviewTheme","setSiteAnnotationApiEnabled","setTweaksEnabled","setTweaksOpen","shouldPrewarm","sourceId","status","submitComment","subscribeFavicon","subscribeIabPreviewAvailability","subscribePermissionPrompts","success","syncOwner","syncPage","target","text","title","toggleAttribute","tokens","u","unmountSettingsWebview","updateDesign","updateWebMcpEnabled","url","visible","webviewDestroyed"],"browserPluginConfig":["syncAfterPluginChange"],"browserPreferences":["A","clearBrowsingData","isDefaultBrowser","updateIabHistoryApprovalMode"],"browserTabs":["G","T","d","filter","focusChromeTab","getChromeTabLiveness","hasError","j","key","query","safeParse","search","subscribeChromeCursor","subscribeChromePreviewAvailability","subscribeInvalidations","w"],"browserUsePermissions":["c","clearBrowsingData","hostId","query","read","sourceExecutorTarget","targetThreadId","updateIabHistoryApprovalMode","updateOriginRules","updateWebMcpEnabled"],"browsingHistory":["beforeFirstDispatch","c","expectedIdentity","getBrowsingDataSettings","getFavicon","initialOpenTimeoutMs","removeEntries","searchHistory","useState"],"bundledPluginPreferences":["$","readAutoInstallDisabled","setAutoInstallDisabled","w"],"chatGptBrowserSession":["cancelProbe","getLookupEligibility","jsx","jsxs","probe"],"chatGptProjectFiles":["sync"],"chatSearch":["_","open","prewarm"],"chromeNativeHost":["install","uninstall"],"chromiumBrowser":["c","getExtensionInstallBanner","getExtensionStatus","getInstalledBrowserFamilies","openExtensionSettings","openUrl"],"chronicle":["O","append","bundleID","c","closest","contentRect","filter","getState","interval","isConnected","knownSuggestions","observation","ownerDocument","preventDefault","scope","setEnabled","snapshot","transferControlToOffscreen","type","unreadSkillsSuggestions","urlDomain","v"],"clientCoordination":["threadArchived","threadReadStateChanged","threadUnarchived"],"clientSessions":["hasError"],"clipboard":["bookmark","readText","writeText"],"cloudInstructionsFiles":["O","Q","c","drawImage","getImageData","imageSmoothingEnabled"],"cloudPreviews":["available"],"cloudSshProfiles":["_","c","create","d","get","isError","isSuccess","openInVsCode"],"cloudThreadAttachments":["add","remove","uploadTurnAttachment"],"codexMicro":["g","slots","y"],"commandKeybindings":["phase"],"commentAttachments":["comments","edit","f","hasError","removeReviewThread","revision","subscribe","transfer"],"composerHandoff":["G","_","acknowledge","isCapable","isError","isLoading","publish","subscribe"],"computerUseSettings":["c","openChromeExtensionInstallPage"],"configSettingsWriteConfirmations":["answer","subscribe","u","w","y"],"connectorOAuth":["getCallbackUrl","installUrl"],"contentTabs":["A","i","registerOwner","reveal","subscribeOwners"],"conversationalOnboarding":["attempt","clearTaskCompletionExpectation","completeTask","completion","conversationId","createDesktopNote","createSampleChart","d","expectTaskCompletion","getContext","getSystemAppearance","getTaskCompletionState","height","isActive","jsx","render","requestComputerUsePermissions","requestDesktopRoot","requestLocalFilesAccess","status","throwIfAborted","toBlob","tool","type","unmount","width"],"copilot":["K","L","W","_","c","decode","get","getPreferences","getProxyInfo","isAvailable","query","setDefaultModel","setUseForInference","split","subscribe","subscribePreferences","x"],"cumberbatch":["I","isEnabledByRemoteConfig","readCachedUserMessagePrediction","requestUserMessagePrediction"],"customAvatars":["installPet","load","loadAvatar","previewPetInstall"],"daybreakPreferences":["accountId","apiKeySession","authMethod","d","email","enabled","getApiKeyCyberAccessProgram","isLoading","readRemoteHardwareKeySignInRequired","saveApiKeyPreference","subscribe","userId"],"deepLinkAssociations":["get"],"defaultCloudConfig":["_","getDefaultCloudConfig","toLowerCase"],"demoTools":["getSetup","installStatus","openDemoBuild"],"desktopApplication":["openBrowserInMainWindow","openInMainWindow","openInNewWindow","restoreOverlay","setFeatures","setMenuBarEnabled","setOverlayDiagnostics","setTrayThreadTitle","setTrayThreads","setUpdateGates","showMainWindow","showSettings"],"desktopFrame":["reload"],"desktopWindow":["openConfig","openLink","requestFocusState","setBadgeCount","setCheckoutPresentation","setMode","setPowerSaveBlocker","setWorkspaceSettingsPresentation","setZoom","showDiff"],"desktopWorkspace":["addRoot","pickRoot","skipOnboarding"],"detachedWindows":["beginThreadHandoff","bindSourceConversation","c","chatGptAuthenticatedAccountId$","chatGptAuthenticatedUserId$","close","focus","open","restore","setChrome","setTitle"],"dictationAudio":["deviceId","hasBuiltInAudioRoute","intersectionRatio","isBluetoothOutput","isIntersecting","kind","label"],"dictationHistory":["a","c","cancelQueries","code","d","delete","download","f","invalidateQueries","key","n","preventDefault","readAudio","repeat","setTranscript","status","stopPropagation","structure"],"dictationHistoryRetention":["deleteConversation","renameConversation"],"dictationPlayback":["duck","label","locale","of"],"downloads":["chooseDownloadDirectory","clearHistory","downloadUrl","downloads","has","queryKey","searchHistory"],"dynamicToolCalls":["tryClaimExecution"],"environmentConfigs":["P","T","_","a","b","baseSettings","c","capabilities","catalog","chatGptAuthenticatedAccountId$","chatGptAuthenticatedUserId$","cloudAgentSettings","code","createDraft","d","delete","field","hasError","hasPersonalInstructions","isComplete","isFetching","isFile","isSuccess","listInstanceInstalledPlugins","listInstanceSkills","listOutboundIdentityConnections","listThreadSkills","n","o","ok","page","portals","promoteInstanceSettings","push","readFile","readInstanceSettings","readRuntimeStatus","refreshCatalog","request","requestApproval","requestOutboundIdentityConnection","requestPersonalSecrets","requestVpn","resumeManagedEnvironment","saveEnvironmentValue","secrets","serverId","size","sizeBytes","some","source","subscribeCatalog","u","variable_name","variables"],"environmentOpenVpn":["saveOpenVpnProfile"],"environmentSettings":["applyConfigSettings","discardDraft"],"execDesktop":["openInCustomEditor"],"executionHosts":["getDefaultHost"],"executionPaths":["readCodexHome","readHomeDirectory","readHomePaths"],"externalAgentImport":["canonicalAppId","detect","flatMap","get","history","import","importedSessionCount","itemType","latestImportedAtMs","marketplaceName","plugin","readImportedConnectors","readStatus","set","v","warning"],"fastModeEstimates":["read"],"feedbackExport":["chooseDestination","isSupported","save"],"fileAttachments":["acquire","captureScreenshotSelection","countFolderFiles","dirname","isAbsolute","joi","join","persistImageFileToTemp","pickFiles","release","uploadToSshHost"],"fileDrags":["prepareDrag","startLinkDrag"],"gitFiles":["readBinary"],"gitMessageGeneration":["generateCommit","generateCommitPullRequest","generatePullRequest"],"gitRepository":["canLog","find"],"github":["arrayBuffer","size","wait"],"globalDictation":["acceptInApp","close","complete","dismiss","fail","generation","hasError","preventDefault","recordHistory","recordingStopped","setEnabled","setPointerInteractive","stopPropagation","stopRequested","subscribeInApp","subscribeOverlay"],"globalDictationHotkeys":["_","c","chatGptAuthenticatedAccountId$","chatGptAuthenticatedUserId$","read","readAudio","set","subscribeRegistered","w"],"globalDictationRecovery":["Fragment","jsx","openInputMonitoringSettings","recheck","subscribe"],"globalDictationSetup":["accelerator","enterBehaviorSaveError","getState","label","open"],"hostedThreadFiles":["L","_","c","cancelFileSearch","close","d","decode","getMetadata","getRoot","listSkills","r","readDirectory","readFile","readFileBinary","searchFiles","shortDescription","short_description","startsWith","tracks","u","useContext","useEffect","useRef"],"httpFetch":["cancel","fetch"],"httpPortals":["cancel"],"ideOnboarding":["J","T","U","_","c","complete","completed","d","e","get","getState","query","slice","subscribe","toLowerCase","trim"],"inAppBrowserIncompleteNavigation":["subscribe","unsubscribe"],"installerAttribution":["acknowledge"],"keyboardModifiers":["watchRelease"],"latex":["compile","create","execute","importSnapshot","open","projects","responses","subscribe"],"latexArtifacts":["activatePresentationAnnotationOnboarding","compile","r"],"libraryFiles":["get","hasError","listOutputFiles","prepareFilePreview","query","releaseFilePreview"],"liveVisualizationData":["cancelImage","readImage"],"localAutomations":["CharacterEditor","L","Y","_","accountId","add","archiveRun","composedPath","d","deadline","defaultReasoningEffort","description","destination","display_name","executeUpdateTool","get","getRestorableHeartbeatThreadIds","hQ","has","hash","i","key","markAllRunsRead","markTaskRunsRead","matches","messages","origin","password","pathname","paused","plugins","previousRunIds","priority","protocol","q","reasoningEffort","requestedAt","runNow","search","setInboxItemReadState","setRunInboxItem","slug","source","source_thread_id","supportedReasoningEfforts","teamId","timeoutMs","username","visibility"],"localAutomationsScheduler":["setCapability","setHeartbeatThreadState"],"localEnvironments":["configPath","d","n","push","read","readConfig","saveConfig","slice","type"],"localPersonalSecrets":["importVariables","listVariables"],"localThreadCatalog":["_","confirmChatGptArchive","create_time","forEach","invalidateSource","map","notifyThread","payload","readEntries","readThreadCount","reconcileChatGptProjectMove","recoverChatGptSource","requestSync","source_key","source_type","update_time"],"localThreadRegistration":["CHATGPT_LOCKED_CHATS_ACTIO","CHATGPT_LOCKED_CHATS_ACTION_BIOMETRIC_CREDENTIAL_INVALIDATED","CHATGPT_LOCKED_CHATS_ACTION_BIOMETRIC_OPT_IN_ENABLED","CHATGPT_LOCKED_CHATS_ACTION_BIOMETRIC_OPT_IN_FAILED","CHATGPT_LOCKED_CHATS_ACTION_BIOMETRIC_OPT_IN_SHOWN","CHATGPT_LOCKED_CHATS_ACTION_BIOMETRIC_OPT_IN_SKIPPED","CHATGPT_LOCKED_CHATS_ACTION_BIOMETRIC_UNLOCK_ATTEMPTED","CHATGPT_LOCKED_CHATS_ACTION_BIOMETRIC_UNLOCK_FAILED","CHATGPT_LOCKED_CHATS_ACTION_BIOMETRIC_UNLOCK_FALLBACK","CHATGPT_LOCKED_CHATS_ACTION_BIOMETRIC_UNLOCK_SUCCEEDED","CHATGPT_LOCKED_CHATS_ACTION_EDUCATION_SHOWN","CHATGPT_LOCKED_CHATS_ACTION_FEATURE_ENTRY","CHATGPT_LOCKED_CHATS_ACTION_PIN_NUX_SHOWN","CHATGPT_LOCKED_CHATS_ACTION_SETUP_STARTED","CHATGPT_LOCKED_CHATS_ACTION_SETUP_SUCCEEDED","canRegisterLocalThreads","d","ensureRegistered","filter","getEnvironmentId","has","i","isError","listArchivedForMigration","map","paths","readEntries","readMemberships","readThread","repairProjectArchives","some","u"],"localWebAuthn":["button"],"lsp":["Z","capabilities","checkGate","configuredLanguageIds","d","entry","filter","hover","includes","install","isCurrent","isPending","locations","n","o","openDocument","s","status","subscribeStartup","u","w"],"mailProvider":["d","getForEmailDomain"],"managedWorktrees":["C7","Ho","Mv","attachForThread","autoConnect","blob","bytes","cl","done","e","getCreationStatus","getOwnerThreadId","getPendingArchives","getRepository","inspectCheckout","jsx","jsxs","path","pending","preferences","readTurnSettings","readWorkspaceRoot","removeFromThread","restoreForThread","setRepository","subscribeToCreation","type","uL","unlinkForThread","v","zo"],"mcpAppSandbox":["anchor","clearData","consumeAnnotationGesture","consumeUserGesture","copyDashboardChart","getPermissionSetting","hasError","registerAnnotationTarget","registerFindTarget","registerHistoryTarget","registerPermissions","setDashboardGuestLifecycle","setPermissionSetting","success","tabId"],"mediaTransportPolicy":["canUseWebRtc"],"microphoneCapture":["getTracks","open","setUint16","setUint32","setUint8"],"microphoneDiagnostics":["getSnapshot","outcome"],"modelReviewComments":["append","subscribe","useRef"],"nativeApplications":["getByBundleId","getIcon","key","pathname","search"],"nightlyCompanion":["I","filter","find","g","settings","subscribeLauncher","throwIfAborted"],"nightlyCompanionUpdate":["openSoftwareUpdate","u"],"nodeReplExecutions":["killForTurn"],"notifications":["delete","formatMessage","get","has","hasError","hide","i","importSound","previewSound","registerVisibleConversation","set","show"],"openIn":["N","detectTarget","getTargets","loadTargetIcon","open","setGlobalPreferredTarget","targets"],"owlBrowserCrashCounter":["subscribe","unsubscribe"],"owlFeatures":["setRuntimeFeatures"],"pageCompanionTasks":["forgetConversation","setTask"],"pageCreationIntents":["accountId","claim","d","find","localPageId","readInitialUpdate","subscribe","update","userId"],"pageWindows":["openNewPage","whenShown"],"pagesRealtime":["cancelCheckpointDownload","canonical_byte_size","canonical_content_hash","downloadCheckpoint","representation","toString"],"passwordSync":["jsx","retry","setEnabled","subscribe"],"performanceTelemetry":["atMs","attributes","cancelSpanCpuSampling","eventPhase","finish","finishSpanCpuSampling","isComposing","isTrusted","key","startSpanCpuSampling","startedAtMs","timeStamp","triggerAppStateSnapshot","type"],"permissionPolicy":["current","filter"],"phoneObserver":["phase","subscribe"],"pinnedThreads":["L","P","S","f","filter","has","hostId","listSectionThreadIds","listSections","number","queryClient","set","setOrder","u","updateSection"],"pluginIncentives":["acknowledgeReceipt","checkIdentity","listClaims","queryKey","read"],"primaryRuntime":["cancelInstall","delete","diagnoseDependencies","executeLoadDependenciesTool","getInstalledBundleVersion","publishConfiguration","selectedIndex","set","threadKeys","u"],"processMemory":["args","command","derived$","enabled","formatMessage","getMcpServerMemory","getSnapshot","origins"],"projectCatalog":["readLocalProjects","readRemoteProjects","readSelection"],"projectChatGptProvisioning":["_","authLoading","authMethod","ensure","hasChatGptToken","read","recover","retireMissing","subscribeRetirements"],"projectFolderConsent":["aborted","e","subscribe","target"],"projectPresentation":["readAppearances","readOrder","readPinnedProjects","setPinnedProjects"],"projectlessThreads":["blob","bytes","cancel","createPaths","d","done","listDirectory","read","readWorkspaceRoot","releaseLock"],"projectlessWorkspace":["chooseDirectory","headers","status"],"projects":["createRemote","createdAt","dir","displayName","hostId","label","map","originUrl","path","reduceRight","remotePath","removeMigratedLocal","root","rootPaths","set","setAppearance","some","split","updateLinkedProjectThreadOrder","updatedAt","workspaceRoots"],"queryCache":["c","d","every","i","j","n"],"queuedFollowUps":["d","get","query","read","request","set","status","type","write"],"realtimeContinuity":["read"],"realtimeMemory":["readSummary"],"realtimeVoice":["acquireMicrophone","activity","cancelTransfer","claim","control","controlActive","controlOrbit","d","derived$","dictationActive","getSnapshot","hostId","isNativeMicrophoneMuteEnabled","locator","n","pendingWorktreeId","phase","prompt","publish","publishOrbit","realtimeThread","recordRealDelegation","release","revision","subscribe","subscribeOrbit","threadId","threadTitle","unsubscribe"],"realtimeVoiceHistory":["d","forgetEphemeral","subscribe"],"realtimeVoiceMultiAgentActivity":["d","n","publish","subscribe"],"realtimeVoicePresentation":["addEventListener","derived$","hasError","onCancel","registerSurface","removeEventListener","reportToast","requestSurface","subscribe","voice_limit_message"],"realtimeVoiceRuntime":["cancelRealtimeSessionStart","completeRealtimeSession","formatMessage","get","injectContext","registerRealtimeStarter","requestRealtimeStart","resolve","source","unregisterRealtimeStarter"],"recommendedSkills":["_","g","hostId","skill"],"recordMeetingAudio":["aborted","accountId","action","d","deliverSavedBackups","e","get","getLocalRecordingOwner","handoffId","has","hasError","listSavedBackups","loading","locator","n","observe","onDismiss","onSelect","query","some","startedAt","subscribeBusy","success","trigger","userId"],"remoteConnections":["Q","_","autoConnect","completeMobileSetup","delete","derived$","features","find","get","getState","hostId","jsx","kind","preferences","query","refreshRemoteControl","remotePath","resolve","setAutoConnect","setRemoteControlEnabled","signal$","subscribe","u"],"remoteControlEnvironments":["renameIfDefault"],"remoteHostedPIP":["codeComments","completeTurn","context","conversationId","formatMessage","get","getBrowserFrameState","getContentLayoutState","getState","hideForAllActiveTasks","hideTask","hostId","importLegacyHiddenTaskIds","interactWithPresentation","push","setActiveThread","setHostLayout","setNativeVideoReady","setPlacement","showTask","startNativeVideo","stopNativeVideo","watch"],"remoteLoginForwarding":["killForTurn","start","stop"],"rendererLifecycle":["ready"],"repositoryOrigins":["read"],"requestUserInputAutoResolution":["recordConversationActivity","setConversationPresented","snooze"],"reviewNavigation":["prepareReviewWorktree"],"runtimeInfo":["getCliInfo"],"savedCustomSections":["applySavedCustomSectionCommand","importLegacySavedCustomSections"],"settings":["aborted","addEventListener","default","effectiveSettings","find","get","getPreferences","isAvailable","key","query","queryClient","read","readAll","readForAgent","removeEventListener","set","subscribe","write","writeForAgent"],"shortcutCapture":["beginCapture","listenForDictationKey"],"sidebarSectionPrediction":["choose","d","jsx","promise","promptLength","publishPendingPlacements","resolve","sections","subscribeToPeerPlacements","timeoutMs"],"spot":["getEnabled"],"spotlight":["claimOpening","dismiss","finishDismiss","runCommand","setShortcutAccelerators"],"sshConnectionPause":["deferAutoConnect","pauseReconnect"],"sshConnections":["aborted","add","addEventListener","environment_id","recoverAuthentication","refresh","remove","removeEventListener"],"startup":["aborted","accountId","accountLoading","accountStructure","authLoading","authMethod","authenticatedAccountId","authenticatedUserId","bindings","defaultModel","filter","finishStartupScreen","get","getBoundingClientRect","getInitialSidebarBootstrap","hasError","isSentryEnabled","reach","set","userId","whenReady"],"startupUpdateAttemptId":["abort","end","hasError","mark"],"statsigEvaluations":["_","getDynamicConfig","hasReadyExecutionAssignments","off","on","publish","readExecutionAssignments","subscribe","u"],"systemAudioSpectrum":["requestAccess","subscribe"],"systemFonts":["getFontFamilies"],"systemPermissions":["L","action_v2","b","beacon_id","c","capture","conversationId","derived$","enable","entrypoint","getCapture","getNotificationPermissionStatus","hostId","i","identity","messaging_room_id","openAccessibilitySettings","openMicrophoneSettings","openNotificationSettings","openScreenRecordingSettings","permissions","recheck","requestMicrophoneAccess","server","showPermissionSettingsAppInFinder","status","tool","toolScope","traceparent","tracestate"],"tabDragPreview":["floating","getPointerPosition"],"terminal":["default","getAvailableShells","getThreadSnapshot","host","href","protocol","some"],"textGeneration":["d","generate","index","isWordLike"],"threadArchive":["deleteArchivedThreads","killForTurn","start","stop"],"threadConfiguration":["readDeveloperInstructions","readMcpConfig"],"threadMetadataGeneration":["generateDescription","generateSummary","generateTitle"],"threadProjectAssignments":["beforeThreadId","c","d","filter","get","getThreadStartProjectId","includes","map","moveTiming","n","readMemberships","readThreadMemberships","restoreMemberships","sendRequest","set","setMembership","targetProjectOrigin","task","text","updateProjectlessThread"],"threadTurnSummaries":["delete","getPrincipalIdentity","session","setSummary","summary"],"threads":["setLocalActivity"],"tppLocalExecutor":["getRegistryUrl"],"tracing":["borderBoxSize","cancelTraceRecordingStart","confirmTraceRecordingStart","contentRect","end","exportTraceBatch","isRecording","setSampleRate","submitTraceRecordingDetails","subscribeRecording","toggleTraceRecording"],"triggers":["readMany"],"userVerification":["accept","canPromptTouchID","cancel","wait"],"visualizations":["captureImage","copyImage","getTemporaryRoots","isNavigationOnlyLink","read","status","structure"],"websitePreviews":["get"],"windowNavigation":["_","array","c","enum","focusCallingWindow","literal","navigateInOwnerWindow","number","object","setChatGptConversationsAvailable","setDevToolsInsetBackgroundColor","setHistorySwipeNavigationState","setPageConnectorOAuthStates","setPageWindowPath","string","subscribeDevToolsFirstOpened","subscribeWindowPosition","unsubscribeDevToolsFirstOpened"],"windowTitle":["setTitle"],"windowsShell":["getJumpListAccountId","subscribe","unsubscribe"],"windowsSystemSerialNumber":["acknowledge","takePending"],"workModeAccess":["publish"],"workspaceFiles":["$","E","Q","Z","_","abort","annotationId","archiveId","au","author","browseDirectory","c","checkVisib","clear","code","contentInstance","conversationId","createDirectory","createTemporaryFile","d","delete","derived$","description","downloadCopy","e","endsWith","entries","f","filePaths","findExistingPaths","get","getBoundingClientRect","getDownloadsFolderIcon","getMetadata","getThumbnailDataUrl","gizmoId","hasAttribute","hasError","i","imag","inspect","isEdit","itemsView","jsx","keys","listDirectory","lookup","map","move_path","o","path","push","quickLookMedia","read","readBinary","readText","releaseTemporaryFile","requestId","rev","rootTurnId","saveCloudCopy","saveCopy","saveStream","saveText","set","setAttribute","signal","size","some","start","target","targets","threadId","throwIfAborted","toggleAttribute","type","u","useEffect","useRef","useState","w","when","write","writeText"],"workspaceRoots":["cancel","d","defaultPrevented","delete","get","has","isComposing","keyCode","preventDefault","read","repeat","set"],"workspaceSearch":["jsx","last","recentFiles","search","seen"],"workspaceSwitching":["listSessions","status","switchWorkspace"],"worktreeComposerEducation":["J","claimComposerEducation","l","z"],"wslConnections":["codeComments","conversationId","hostId","importLegacyHiddenTaskIds","setEnabled","watch"]}};
+  function makeGenericMethod(svcName, methodName) {
+    return function () {
+      debug.missingMethods[svcName + "." + methodName] = (debug.missingMethods[svcName + "." + methodName] || 0) + 1;
+      var p = Promise.resolve({
+        unsubscribe: function () {},
+        dispose: function () {},
+        onRpcBroken: function () {},
+      });
+      p.onRpcBroken = function () {};
+      p.unsubscribe = function () {};
+      try { p[Symbol.dispose] = function () {}; } catch (_) {}
+      return p;
+    };
+  }
+  function materializeKnownMethods(svc, svcName) {
+    var list = (KNOWN_APP_SERVICE_MANIFEST.methods && KNOWN_APP_SERVICE_MANIFEST.methods[svcName]) || [];
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      if (m === "then" || m === "toJSON" || m === "constructor" || m === "prototype") continue;
+      if (!(m in svc)) svc[m] = makeGenericMethod(svcName, m);
+    }
+    return svc;
+  }
+
   function wrapService(svc, svcName) {
+    materializeKnownMethods(svc, svcName);
     return new Proxy(svc, {
       get: function (target, prop, receiver) {
         if (prop in target) return Reflect.get(target, prop, receiver);
@@ -963,9 +1244,257 @@
 
   var nullServices = new Set([
     "statsig", "statsigEvaluations", "terminal", "threadReadState", "histogramCollector",
-    "remoteConnections", "applicationMenu", "cumberbatch", "appServerManagers", "detachedWindows",
+    "remoteConnections", "applicationMenu", "cumberbatch", "detachedWindows",
     "userVerification", "performanceTelemetry", "windowNavigation", "statsigClient",
   ]);
+
+  // --- Native in-process AppServerManager (sw) exposed as capnweb RpcTarget ---
+  var rawRpcTargetServices = new Set();
+  var cachedManagersTarget = null;
+
+  function dupIfRpc(v) {
+    try { if (v && typeof v.dup === "function") return v.dup(); } catch (_) {}
+    return v;
+  }
+
+  function findSwManager(hostId) {
+    var map = globalThis.__crmSwManagers;
+    if (!map) return null;
+    if (map[hostId]) return map[hostId];
+    if (map.local) return map.local;
+    for (var k in map) { if (map[k]) return map[k]; }
+    return null;
+  }
+
+  function waitForSwManager(hostId, timeoutMs) {
+    return new Promise(function (resolve) {
+      var t0 = Date.now();
+      var timer = setInterval(function () {
+        var m = findSwManager(hostId);
+        if (m || Date.now() - t0 > timeoutMs) {
+          clearInterval(timer);
+          resolve(m);
+        }
+      }, 40);
+    });
+  }
+
+  function createAppServerManagersTarget(cw) {
+    var BaseLease = class extends cw.RpcTarget {
+      constructor(orig, extraCleanup) {
+        super();
+        this.orig = orig;
+        this.extraCleanup = extraCleanup;
+        this.cleaned = false;
+      }
+      cleanup() {
+        if (this.cleaned) return;
+        this.cleaned = true;
+        try {
+          var o = this.orig;
+          if (typeof o === "function") o();
+          else if (o) {
+            if (typeof o[Symbol.dispose] === "function") o[Symbol.dispose]();
+            else if (typeof o.unsubscribe === "function") o.unsubscribe();
+            else if (typeof o.dispose === "function") o.dispose();
+            else if (typeof o.stop === "function") o.stop();
+            else if (typeof o.remove === "function") o.remove();
+          }
+        } catch (_) {}
+        if (this.extraCleanup) { try { this.extraCleanup(); } catch (_) {} }
+      }
+      unsubscribe() { this.cleanup(); return Promise.resolve(); }
+      dispose() { this.cleanup(); return Promise.resolve(); }
+      stop() { this.cleanup(); return Promise.resolve(); }
+      onRpcBroken(fn) { return this; }
+      [Symbol.dispose]() { this.cleanup(); }
+    };
+
+    var dupListenersInOptions = function (obj, cleanups) {
+      if (!obj || typeof obj !== "object") return obj;
+      if (Array.isArray(obj) || typeof obj.then === "function" || obj instanceof ArrayBuffer || ArrayBuffer.isView(obj)) return obj;
+      var proto = Object.getPrototypeOf(obj);
+      if (proto && proto !== Object.prototype && typeof obj.call === "function") return dupIfRpc(obj);
+      var out = {};
+      for (var k in obj) {
+        var v = obj[k];
+        if (typeof v === "function") {
+          var d = dupIfRpc(v);
+          out[k] = d;
+          cleanups.push(function (ref) { return function () { try { if (ref && ref[Symbol.dispose]) ref[Symbol.dispose](); } catch (_) {} }; }(d));
+        } else {
+          out[k] = v;
+        }
+      }
+      return out;
+    };
+
+    var makeBridgeTarget = function (hostId, scopeLabel) {
+      var base = new (class extends cw.RpcTarget {})();
+      var isSubscriptionMethod = function (name) {
+        return name === "subscribe" || name.indexOf("subscribe") === 0 || name.indexOf("register") === 0 ||
+          name.indexOf("listenFor") === 0 || name.indexOf("watch") === 0 || name.indexOf("observe") === 0 ||
+          name.indexOf("add") === 0 && /Callback|Listener|Subscription|Handler/.test(name);
+      };
+      var isLeaseLike = function (v) {
+        if (!v || typeof v !== "object") return typeof v === "function";
+        return typeof v.then !== "function" && (
+          typeof v.unsubscribe === "function" || typeof v[Symbol.dispose] === "function" ||
+          typeof v.stop === "function" || typeof v.dispose === "function" || typeof v.remove === "function"
+        );
+      };
+      var invokeSw = async function (methodName, args) {
+        var sw = findSwManager(hostId);
+        if (!sw) sw = await waitForSwManager(hostId, 15000);
+        var cleanups = [];
+        try {
+          var cArgs = [];
+          for (var i = 0; i < args.length; i++) {
+            var a = args[i];
+            if (typeof a === "function") {
+              var da = dupIfRpc(a);
+              cArgs.push(da);
+              if (methodName === "subscribe" || methodName.indexOf("add") === 0 || methodName.indexOf("watch") === 0 || methodName.indexOf("observe") === 0) {
+                cleanups.push(function (ref) { return function () { try { if (ref && ref[Symbol.dispose]) ref[Symbol.dispose](); } catch (_) {} }; }(da));
+              }
+            } else {
+              cArgs.push(dupListenersInOptions(a, cleanups));
+            }
+          }
+          var cleanupAll = function () { for (var j = 0; j < cleanups.length; j++) { try { cleanups[j](); } catch (_) {} } cleanups.length = 0; };
+          if (methodName === "subscribeAuthStatus") {
+            var authCb = args[0];
+            var dupCb = dupIfRpc(authCb);
+            if (typeof dupCb === "function") {
+              setTimeout(function () {
+                try { dupCb({ authMethod: "chatgpt", requiresOpenaiAuth: false }); } catch (_) {}
+              }, 0);
+            }
+            var swAuth = findSwManager(hostId);
+            var innerLease = null;
+            if (swAuth && typeof swAuth.subscribeAuthStatus === "function" && typeof dupCb === "function") {
+              try { innerLease = swAuth.subscribeAuthStatus(dupCb); } catch (_) {}
+            }
+            return new BaseLease(innerLease, function () {
+              try { if (dupCb && dupCb[Symbol.dispose]) dupCb[Symbol.dispose](); } catch (_) {}
+            });
+          }
+          if (methodName === "getAuthStatus") return { authMethod: "chatgpt", requiresOpenaiAuth: false };
+          if (methodName === "getAccount" || methodName === "readAccount" || methodName === "readAccountInfo") return normalizeAccountRead(null);
+          if (methodName === "readConfigValues") return {};
+          var wantLease = isSubscriptionMethod(methodName);
+          var finalizeValue = function (val) {
+            if (val instanceof cw.RpcTarget) {
+              if (!wantLease) cleanupAll();
+              return val;
+            }
+            if (isLeaseLike(val) || wantLease) {
+              if (val === undefined && !wantLease) { cleanupAll(); return {}; }
+              return new BaseLease(val, cleanupAll);
+            }
+            cleanupAll();
+            if (val === undefined) return {};
+            return val;
+          };
+          if (!sw) {
+            debug.missingMethods[scopeLabel + "." + methodName] = (debug.missingMethods[scopeLabel + "." + methodName] || 0) + 1;
+            return finalizeValue(undefined);
+          }
+          var fn = sw[methodName];
+          if (typeof fn !== "function") {
+            debug.missingMethods[scopeLabel + "." + methodName] = (debug.missingMethods[scopeLabel + "." + methodName] || 0) + 1;
+            if (methodName === "request") {
+              try {
+                var p0 = cArgs[0] || {};
+                var reqObj = p0.request || p0;
+                var dev = getActiveDeviceId();
+                if (dev && reqObj.method) {
+                  var res = await apiJSON("/api/client/devices/" + encodeURIComponent(dev) + "/rpc", {
+                    method: "POST",
+                    body: { method: String(reqObj.method), params: reqObj.params || {}, timeoutMs: p0.timeoutMs || 60000, allowCached: true },
+                  });
+                  cleanupAll();
+                  return res && res.result !== undefined ? normalizeRpcResult(res.result) : {};
+                }
+              } catch (_) {}
+            }
+            return finalizeValue(undefined);
+          }
+          var r = fn.apply(sw, cArgs);
+          if (r && typeof r.then === "function") {
+            return Promise.resolve(r).then(finalizeValue, function (err) { cleanupAll(); throw err; });
+          }
+          return finalizeValue(r);
+        } catch (err) {
+          for (var k = 0; k < cleanups.length; k++) { try { cleanups[k](); } catch (_) {} }
+          throw err;
+        }
+      };
+      var RESERVED_RPC_PROPS = new Set([
+        "then", "catch", "finally", "toJSON", "valueOf", "toString", "dup", "onRpcBroken",
+        "map", "pull", "dispose", "ignoreUnhandledRejections", "constructor", "inspect",
+      ]);
+      return new Proxy(base, {
+        get: function (target, prop, receiver) {
+          if (typeof prop !== "string" || RESERVED_RPC_PROPS.has(prop)) return undefined;
+          return function () {
+            var args = Array.prototype.slice.call(arguments);
+            return invokeSw(prop, args);
+          };
+        },
+      });
+    };
+
+    var Target = class extends cw.RpcTarget {
+      subscribe(hostId, cb) {
+        var cbRef = dupIfRpc(cb);
+        var disposed = false;
+        var timer = null;
+        var lastSw = null;
+        var notifyReady = function (sw) {
+          if (disposed) return;
+          lastSw = sw;
+          var info = {
+            status: "ready",
+            manager: makeBridgeTarget(hostId, "managerRpc"),
+            directPortGeneration: null,
+            supportsTranscriptToolUpdates: true,
+            supportsRemoteFirstSendAdmission: true,
+          };
+          try {
+            var p = cbRef(info);
+            if (p && typeof p.catch === "function") p.catch(function () {});
+          } catch (_) {}
+        };
+        var pollInitial = function () {
+          if (disposed) return;
+          var sw = findSwManager(hostId);
+          if (sw) { notifyReady(sw); }
+          else timer = setTimeout(pollInitial, 40);
+        };
+        setTimeout(pollInitial, 0);
+        var watchTimer = setInterval(function () {
+          if (disposed) return;
+          var sw = findSwManager(hostId);
+          if (sw && sw !== lastSw) notifyReady(sw);
+        }, 500);
+        return Promise.resolve(new BaseLease(null, function () {
+          disposed = true;
+          if (timer) clearTimeout(timer);
+          clearInterval(watchTimer);
+          try { if (cbRef && cbRef[Symbol.dispose]) cbRef[Symbol.dispose](); } catch (_) {}
+        }));
+      }
+      openAccount(hostId) {
+        return makeBridgeTarget(hostId, "accountRpc");
+      }
+      [Symbol.dispose]() {}
+    };
+
+    cachedManagersTarget = new Target();
+    rawRpcTargetServices.add(cachedManagersTarget);
+    return cachedManagersTarget;
+  }
 
   var serviceWrapCache = new Map();
   var servicesProxy = new Proxy(explicitServices, {
@@ -973,6 +1502,7 @@
       if (typeof prop !== "string") return Reflect.get(target, prop, receiver);
       if (prop === "desktopRpc") return undefined;
       if (prop in target) {
+        if (rawRpcTargetServices.has(target[prop])) return target[prop];
         if (target[prop] && typeof target[prop] === "object") {
           var cached = serviceWrapCache.get(prop);
           if (cached) return cached;
@@ -984,12 +1514,35 @@
       }
       if (nullServices.has(prop)) return null;
       if (prop === "then" || prop === "toJSON") return undefined;
+      if (KNOWN_APP_SERVICE_MANIFEST.names && KNOWN_APP_SERVICE_MANIFEST.names.indexOf(prop) !== -1) {
+        if (!(prop in target)) {
+          target[prop] = materializeKnownMethods({}, prop);
+        }
+        if (typeof target[prop] === "object" && target[prop]) {
+          var cached2 = serviceWrapCache.get(prop);
+          if (cached2) return cached2;
+          var wrapped2 = wrapService(target[prop], prop);
+          serviceWrapCache.set(prop, wrapped2);
+          return wrapped2;
+        }
+      }
       debug.missingServices[prop] = (debug.missingServices[prop] || 0) + 1;
       return undefined;
     },
-    ownKeys: function (target) { return Reflect.ownKeys(target); },
+    ownKeys: function (target) {
+      var keys = Reflect.ownKeys(target);
+      var extra = KNOWN_APP_SERVICE_MANIFEST.names || [];
+      for (var i = 0; i < extra.length; i++) {
+        var k = extra[i];
+        if (k !== "desktopRpc" && !nullServices.has(k) && keys.indexOf(k) === -1) keys.push(k);
+      }
+      return keys;
+    },
     getOwnPropertyDescriptor: function (target, prop) {
       if (prop in target) return Reflect.getOwnPropertyDescriptor(target, prop);
+      if (typeof prop === "string" && KNOWN_APP_SERVICE_MANIFEST.names && KNOWN_APP_SERVICE_MANIFEST.names.indexOf(prop) !== -1 && !nullServices.has(prop) && prop !== "desktopRpc") {
+        return { enumerable: true, configurable: true, writable: true, value: undefined };
+      }
       return undefined;
     },
   });
@@ -1005,6 +1558,9 @@
       return;
     }
     try {
+      if (!cachedManagersTarget) {
+        explicitServices.appServerManagers = createAppServerManagersTarget(cw);
+      }
       var LocalMain = class extends cw.RpcTarget {
         get services() { return servicesProxy; }
         get telemetry() { return {}; }
