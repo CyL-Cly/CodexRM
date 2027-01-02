@@ -2651,8 +2651,7 @@
         var status = 200;
         var isLoopback = false;
         var stub = usageResponse(url);
-        var parsedUrl = stub ? null : urlHostOf(url);
-        isLoopback = !!(parsedUrl && parsedUrl.sameOrigin && (parsedUrl.url.protocol === "http:" || parsedUrl.url.protocol === "https:"));
+        isLoopback = !stub && urlHostOf(url)?.sameOrigin && url.startsWith(window.location.origin + "/");
         if (isLoopback) {
           try {
             var resp = await localFetch(url, { method: method, body: method !== "GET" && o.body != null ? o.body : undefined });
