@@ -99,6 +99,7 @@ export function patchIndexHtml(html, opts = {}) {
   ]
   const classicScripts = [
     '<script src="/codexrm/capnweb-iife.js"></script>',
+    '<script src="/codexrm/project-catalog.js"></script>',
     '<script src="/codexrm/preload-shim.js"></script>',
   ].join('')
 
@@ -269,6 +270,7 @@ function findChunkFilesForCapnweb(archive, files) {
 export function copyRepoShimFiles(shimSrcDir, destDir) {
   fs.mkdirSync(destDir, { recursive: true })
   const names = ['preload-shim.js', 'overlay.js', 'overlay.css']
+  if (fs.existsSync(path.join(shimSrcDir, 'project-catalog.js'))) names.unshift('project-catalog.js')
   for (const name of names) {
     fs.copyFileSync(path.join(shimSrcDir, name), path.join(destDir, name))
   }
@@ -379,15 +381,18 @@ export function extractWebviewTree(archive, outDir, opts = {}) {
     pendingWrites.push({ dest: path.join(bridgeDir, 'capnweb-iife.js'), bytes: Buffer.from(iife) })
   }
 
+  const shimSrcDir = opts.shimSrcDir || path.join(REPO_ROOT, 'desktop', 'shim')
+  const hasPreload = fs.existsSync(path.join(shimSrcDir, 'preload-shim.js'))
+  if (hasPreload && !fs.existsSync(path.join(shimSrcDir, 'project-catalog.js'))) {
+    throw new Error(`Missing project-catalog.js required by preload-shim.js in ${shimSrcDir}`)
+  }
+
   for (const { dest, bytes } of pendingWrites) {
     fs.mkdirSync(path.dirname(dest), { recursive: true })
     fs.writeFileSync(dest, bytes)
   }
 
-  const shimSrcDir = opts.shimSrcDir || path.join(REPO_ROOT, 'desktop', 'shim')
-  if (fs.existsSync(path.join(shimSrcDir, 'preload-shim.js'))) {
-    copyRepoShimFiles(shimSrcDir, bridgeDir)
-  }
+  if (hasPreload) copyRepoShimFiles(shimSrcDir, bridgeDir)
 
   const manifest = {
     format: 1,

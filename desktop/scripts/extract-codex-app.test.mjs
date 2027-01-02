@@ -15,6 +15,7 @@ import {
   patchRendererChunkForRemoteClient,
   patchMessagingRoomViewChunk,
   buildCapnwebIife,
+  copyRepoShimFiles,
   extractWebviewAsar,
 } from './extract-codex-app.mjs'
 
@@ -67,6 +68,15 @@ function buildMiniAsar(files) {
   json.copy(hdr, 16)
 
   return { buf: Buffer.concat([hdr, ...blocksData]), headerSize: hdr.length, dataOffset: hdr.length }
+}
+
+const fixtureShims = ['project-catalog.js', 'preload-shim.js', 'overlay.js', 'overlay.css']
+
+function makeFixtureShims(dir, names = fixtureShims) {
+  const shimSrcDir = path.join(dir, 'fixture-shim')
+  fs.mkdirSync(shimSrcDir)
+  for (const name of names) fs.writeFileSync(path.join(shimSrcDir, name), `/* fixture ${name} */`)
+  return shimSrcDir
 }
 
 function makeFixtureAsar(t, mutate) {
@@ -141,8 +151,12 @@ test('patchIndexHtml cleans html tag with comment inside data-build and removes 
   assert.ok(out.includes('<title>CodexRM</title>'))
   assert.ok(out.includes('href="/assets/c1686baad7bb.css"'))
   assert.ok(out.includes('href="/codexrm/overlay.css"'))
-  assert.ok(out.includes('<script src="/codexrm/capnweb-iife.js"></script>'))
-  assert.ok(out.includes('<script src="/codexrm/preload-shim.js"></script>'))
+  const head = out.slice(0, out.indexOf('</head>'))
+  assert.deepEqual(head.match(/<script\b[^>]*><\/script>/gi), [
+    '<script src="/codexrm/capnweb-iife.js"></script>',
+    '<script src="/codexrm/project-catalog.js"></script>',
+    '<script src="/codexrm/preload-shim.js"></script>',
+  ])
   assert.ok(out.includes('<script type="module" src="/codexrm/overlay.js"></script>'))
   // Every script tag with content is external src only; never add inline executable code.
   const scripts = [...out.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
@@ -173,7 +187,8 @@ test('patchMessagingRoomViewChunk removes the remote-only load-error fallback', 
 
 test('extractWebviewAsar streams, verifies SHA256 integrity, patches index and stages shim', (t) => {
   const { asarPath, outDir } = makeFixtureAsar(t)
-  const summary = extractWebviewAsar(asarPath, outDir, { includeCapnweb: false, appVersion: '26.1218.102019' })
+  const shimSrcDir = makeFixtureShims(path.dirname(asarPath))
+  const summary = extractWebviewAsar(asarPath, outDir, { includeCapnweb: false, appVersion: '26.1218.102019', shimSrcDir })
   assert.ok(summary && summary.fileCount === 4)
   assert.equal(summary.fileCount, 4)
   assert.equal(summary.mainCss, 'assets/c1686baad7bb.css')
@@ -187,13 +202,23 @@ test('extractWebviewAsar streams, verifies SHA256 integrity, patches index and s
   assert.ok(idx.includes('<html lang="zh-CN"'))
   assert.ok(!fs.existsSync(path.join(outDir, 'codexrm', 'capnweb-iife.js'))) // disabled in unit test
 
-  for (const f of ['preload-shim.js', 'overlay.js', 'overlay.css']) {
-    assert.ok(fs.existsSync(path.join(outDir, 'codexrm', f)), 'staged shim missing ' + f)
+  for (const f of fixtureShims) {
+    assert.equal(fs.readFileSync(path.join(outDir, 'codexrm', f), 'utf8'), `/* fixture ${f} */`)
   }
   const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'codexrm-manifest.json'), 'utf8'))
   assert.equal(manifest.appVersion, '26.1218.102019')
   assert.equal(manifest.fileCount, 4)
   assert.ok(!JSON.stringify(manifest).includes('token'))
+})
+
+test('standalone shim copying supports older inputs but extraction requires the catalog with preload', (t) => {
+  const { asarPath, outDir } = makeFixtureAsar(t)
+  const shimSrcDir = makeFixtureShims(path.dirname(asarPath), ['preload-shim.js', 'overlay.js', 'overlay.css'])
+  const legacyDir = path.join(path.dirname(asarPath), 'legacy')
+  copyRepoShimFiles(shimSrcDir, legacyDir)
+  assert.ok(fs.existsSync(path.join(legacyDir, 'preload-shim.js')))
+  assert.throws(() => extractWebviewAsar(asarPath, outDir, { includeCapnweb: false, shimSrcDir }), /missing.*project-catalog\.js/i)
+  assert.ok(!fs.existsSync(path.join(outDir, 'index.html')))
 })
 
 test('extractWebviewAsar rejects corrupted archive bytes and traversal paths', (t) => {
@@ -282,7 +307,7 @@ test('buildCapnwebIife extracts runtime classes dynamically and exposes working 
   if (fs.existsSync(realAsar)) {
     const dir = fs.mkdtempSync(path.join(HERE, 'crm-real-capnweb-'))
     try {
-      extractWebviewAsar(realAsar, dir, { includeCapnweb: true, appVersion: '26.1218.102019' })
+      extractWebviewAsar(realAsar, dir, { includeCapnweb: true, appVersion: '26.1218.102019', shimSrcDir: makeFixtureShims(dir) })
       const gen = fs.readFileSync(path.join(dir, 'codexrm', 'capnweb-iife.js'), 'utf8')
       assert.ok(gen.includes('createHostSession') && !gen.includes('SourceMappingURL'))
       const chunk = path.join(dir, 'assets', 'async', '509236.1786ba97b3.js')

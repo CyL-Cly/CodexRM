@@ -129,7 +129,7 @@ if (!$SkipWebviewExtract) {
     & $NodeExe @extractArgs
     if ($LASTEXITCODE) { throw "Codex webview extraction failed ($LASTEXITCODE)." }
 }
-foreach ($required in @('index.html', 'codexrm\capnweb-iife.js', 'codexrm\preload-shim.js', 'codexrm\overlay.js', 'codexrm\overlay.css')) {
+foreach ($required in @('index.html', 'codexrm\capnweb-iife.js', 'codexrm\project-catalog.js', 'codexrm\preload-shim.js', 'codexrm\overlay.js', 'codexrm\overlay.css')) {
     $checkBase = if ($WebviewDir) { $WebviewDir } else { Join-Path $OutputDir 'webview' }
     if (!(Test-Path -LiteralPath (Join-Path $checkBase $required) -PathType Leaf)) {
         throw "Desktop webview staging is missing $required. Run build-desktop.ps1 without -SkipWebviewExtract."

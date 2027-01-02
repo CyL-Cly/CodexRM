@@ -36,6 +36,10 @@ const STATE = {
     natLoading: false,
     workspaceList: null,
     workspacePath: '',
+    browseSequence: 0,
+    workspaceSaveSequence: 0,
+    workspaceListSequence: 0,
+    fileListSequence: 0,
     conflict: null,
     toasts: [],
   },
@@ -538,8 +542,19 @@ function stopOverlayMedia() {
 }
 
 function setActiveDevice(id) {
-  if (STATE.activeDeviceId !== id) stopOverlayMedia();
+  if (STATE.activeDeviceId === id) return;
+  stopOverlayMedia();
   STATE.activeDeviceId = id;
+  const ui = STATE.ui;
+  ui.workspaceList = ui.dirListing = ui.browseWorkspaces = ui.browseData = null;
+  ui.workspacePath = ui.browseWorkspace = ui.browsePath = '';
+  // Invalidate in-flight requests even if the user switches back to the same device.
+  ui.browseSequence++;
+  ui.workspaceSaveSequence++;
+  ui.workspaceListSequence++;
+  ui.fileListSequence++;
+  // Soft refresh skips focused inputs, which can still contain paths from the old device.
+  if (ui.open && (ui.tab === 'transport' || ui.tab === 'transfers')) renderPanel();
 }
 
 function hydrateAfterOpen() {
@@ -821,9 +836,10 @@ async function browseWorkspace(path = '') {
   const deviceId = STATE.activeDeviceId;
   if (!deviceId) return;
   const params = new URLSearchParams(path ? { path } : { rootsOnly: '1' });
-  const seq = STATE.ui.browseSequence = (STATE.ui.browseSequence || 0) + 1;
-  const result = checked(await api(`/api/client/devices/${encodeURIComponent(deviceId)}/fs?${params}`));
+  const seq = ++STATE.ui.browseSequence;
+  const result = await api(`/api/client/devices/${encodeURIComponent(deviceId)}/fs?${params}`);
   if (deviceId !== STATE.activeDeviceId || seq !== STATE.ui.browseSequence) return;
+  checked(result);
   STATE.ui.workspaceList = result.result || result;
   STATE.ui.workspacePath = STATE.ui.workspaceList.path || '';
   renderPanel();
@@ -1478,9 +1494,12 @@ async function handleAction(act, el) {
         const dev = STATE.activeDeviceId;
         const path = STATE.ui.workspacePath.trim();
         if (!dev || !path) throw new Error('请选择目录或填写完整路径');
-        const saved = checked(await api(`/api/client/devices/${encodeURIComponent(dev)}/workspaces`, {
+        const seq = ++STATE.ui.workspaceSaveSequence;
+        const saved = await api(`/api/client/devices/${encodeURIComponent(dev)}/workspaces`, {
           method: 'POST', body: { action: 'add', path },
-        }));
+        });
+        if (dev !== STATE.activeDeviceId || seq !== STATE.ui.workspaceSaveSequence) return;
+        checked(saved);
         await window.CodexRM.selectWorkspace(dev, saved.result?.path || path);
         return;
       }
@@ -1538,8 +1557,11 @@ async function handleAction(act, el) {
         return;
       }
       case 'load-browse-workspaces': {
-        if (!STATE.activeDeviceId) return;
-        const r = await api(`/api/client/devices/${encodeURIComponent(STATE.activeDeviceId)}/workspaces`);
+        const dev = STATE.activeDeviceId;
+        if (!dev) return;
+        const seq = ++STATE.ui.workspaceListSequence;
+        const r = await api(`/api/client/devices/${encodeURIComponent(dev)}/workspaces`);
+        if (dev !== STATE.activeDeviceId || seq !== STATE.ui.workspaceListSequence) return;
         const raw = r && r.result ? r.result : r;
         STATE.ui.browseWorkspaces = (raw && (raw.workspaces || raw.data)) || [];
         renderPanel();
@@ -1569,15 +1591,18 @@ async function handleAction(act, el) {
         return;
       }
       case 'browse-files': {
-        if (!STATE.activeDeviceId) return;
+        const dev = STATE.activeDeviceId;
+        if (!dev) return;
+        const seq = ++STATE.ui.fileListSequence;
         const wsEl = panelEl.querySelector('#crm-browse-ws');
         const pEl = panelEl.querySelector('#crm-browse-path');
         if (wsEl) STATE.ui.browseWorkspace = wsEl.value.trim();
         if (pEl) STATE.ui.browsePath = pEl.value.trim();
-        const r = await api(`/api/client/devices/${encodeURIComponent(STATE.activeDeviceId)}/files/list`, {
+        const r = await api(`/api/client/devices/${encodeURIComponent(dev)}/files/list`, {
           method: 'POST',
           body: { path: STATE.ui.browsePath || '.', workspace: STATE.ui.browseWorkspace || '' },
         });
+        if (dev !== STATE.activeDeviceId || seq !== STATE.ui.fileListSequence) return;
         STATE.ui.browseData = r;
         renderPanel();
         return;

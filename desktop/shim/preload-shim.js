@@ -1271,6 +1271,7 @@
       else if (type === "devices" && Array.isArray(p)) state.devices = p;
       else if (type === "device.status" && p?.deviceId === getActiveDeviceId() && p.online && !catalogReady) {
         syncCatalog().catch(e => recordNote("Catalog refresh failed: " + e.message));
+        refreshProjectsAndCatalog(p.deviceId, true);
       }
       else if (type === "devices.active" && p && p.deviceId !== state.activeDeviceId) {
         draftDevice = null;
@@ -1313,7 +1314,92 @@
   var threadWorkspaces = new Map(), storedDrafts = new Map(), draftWrites = new Map();
   var draftWorkspace = "", draftDevice = null;
   function sharedAtoms(atoms) {
-    return Object.fromEntries(Object.entries(atoms).filter(([k]) => !/^(?:composer-|chatgpt-conversation-prompt-drafts)/.test(k)));
+    return Object.fromEntries(Object.entries(atoms).filter(([k]) => !/^(?:composer-|chatgpt-conversation-prompt-drafts|codexrm:projects:)/.test(k)));
+  }
+
+  // --- Per-device project catalog & sidebar grouping bridge ---
+  var projectCatalogMod = globalThis.CodexRMProjectCatalog || null;
+  var projectRefreshPromise = null;
+  var projectRefreshDevice = null;
+  var projectAtomMirrorTimer = null;
+  var projectStore = projectCatalogMod && typeof projectCatalogMod.createProjectStore === "function"
+    ? projectCatalogMod.createProjectStore({
+        getDeviceId: getActiveDeviceId,
+        getStorage: function () {
+          try { return window.localStorage || null; } catch (_) { return null; }
+        },
+        fetchWorkspaces: async function (dev) {
+          if (!dev || dev !== getActiveDeviceId()) return [];
+          try { return await getRemoteWorkspaceRoots(undefined, true); } catch (_) { return []; }
+        },
+        fetchRemoteProjects: async function (dev) {
+          if (!dev || dev !== getActiveDeviceId()) return null;
+          try {
+            var res = await deviceRpc(dev, "codexrm/projects/list", {}, { allowCached: false, timeoutMs: 12000 });
+            return res && res.available ? res : null;
+          } catch (_) {
+            return null;
+          }
+        },
+        fetchRemotePins: async function (dev) {
+          if (!dev || dev !== getActiveDeviceId()) return null;
+          try {
+            var res = await deviceRpc(dev, "codexrm/thread/pins", {}, { allowCached: false, timeoutMs: 12000 });
+            return Array.isArray(res?.ids) ? res.ids : null;
+          } catch (_) {
+            return null;
+          }
+        },
+        setRemotePin: async function (dev, threadId, pinned) {
+          if (!dev || dev !== getActiveDeviceId() || !threadId) return;
+          try {
+            await deviceRpc(dev, "codexrm/thread/pin", { threadId: threadId, pinned: !!pinned }, { allowCached: false, timeoutMs: 12000 });
+          } catch (_) {}
+        },
+        onPersistedChange: function (dev, key, serialized) {
+          if (!dev || !key) return;
+          var parsed = null;
+          try { parsed = typeof serialized === "string" ? JSON.parse(serialized) : serialized; } catch (_) { return; }
+          if (projectAtomMirrorTimer) clearTimeout(projectAtomMirrorTimer);
+          projectAtomMirrorTimer = setTimeout(function () {
+            projectAtomMirrorTimer = null;
+            var payload = {};
+            payload[key] = parsed;
+            apiJSON("/api/client/persisted-atoms", { method: "PUT", body: { state: payload } }).catch(function () {});
+          }, 300);
+        },
+        onStateChange: function (dev, changedKeys) {
+          if (!dev || dev !== getActiveDeviceId()) return;
+          var allKeys = projectCatalogMod && projectCatalogMod.GLOBAL_KEYS ? Object.values(projectCatalogMod.GLOBAL_KEYS) : [];
+          var keys = Array.isArray(changedKeys) && changedKeys.length ? changedKeys.filter(Boolean) : allKeys;
+          for (var i = 0; i < keys.length; i++) {
+            try { notifyAtom(keys[i], projectStore.readGlobalKey(keys[i])); } catch (_) {}
+          }
+          if (keys.length) notifyGlobalState(keys);
+          try { window.dispatchEvent(new CustomEvent("codexrm:projects-changed", { detail: { deviceId: dev, keys: keys } })); } catch (_) {}
+        },
+        now: function () { return Date.now(); },
+      })
+    : null;
+
+  function ensureProjectsReady() {
+    var dev = getActiveDeviceId();
+    if (!projectStore || !dev) return Promise.resolve();
+    if (projectRefreshPromise && projectRefreshDevice === dev) return projectRefreshPromise;
+    projectRefreshDevice = dev;
+    projectRefreshPromise = projectStore.refresh(dev, { force: false }).catch(function (e) {
+      recordNote("Project refresh skipped: " + (e && e.message || e));
+    });
+    return projectRefreshPromise;
+  }
+
+  function refreshProjectsAndCatalog(dev, force) {
+    if (!projectStore || !dev || dev !== getActiveDeviceId()) return Promise.resolve();
+    projectRefreshDevice = dev;
+    projectRefreshPromise = projectStore.refresh(dev, { force: !!force }).catch(function (e) {
+      recordNote("Project refresh failed: " + (e && e.message || e));
+    });
+    return projectRefreshPromise;
   }
   function draftIdentity(deviceId, workspace, threadId) {
     return JSON.stringify([deviceId, workspace, threadId]);
@@ -1414,6 +1500,10 @@
         else value[name] = change.value;
       }
     }
+    if (projectStore && projectStore.isGlobalKey(key)) {
+      var gVal = patch?.entries ? value : value;
+      return projectStore.writeGlobalKey(key, gVal);
+    }
     saveAtom(key, value);
     if (key !== DRAFT_ATOM) return;
     var changed = new Set([...Object.keys(previous), ...Object.keys(value || {})]);
@@ -1437,6 +1527,13 @@
     }
   } catch (_) {}
   var atomSubscribers = new Set();
+  var globalStateSubscribers = new Set();
+  function notifyGlobalState(keys) {
+    if (!Array.isArray(keys) || !keys.length) return;
+    globalStateSubscribers.forEach(function (cb) {
+      try { Promise.resolve(cb(keys.slice())).catch(function () {}); } catch (_) {}
+    });
+  }
   function saveAtom(key, value) {
     if (value === undefined || value === null) delete atomState[key];
     else atomState[key] = value;
@@ -1624,6 +1721,10 @@
       if (!threadWorkspaces.has(entry.threadId)) bindThreadWorkspace(entry.threadId, entry.cwd);
     }
     if (entries.length) {
+      var dev = getActiveDeviceId();
+      if (projectStore && dev) {
+        try { projectStore.observeThreads(dev, normalized); } catch (_) {}
+      }
       emitCatalog(catalogObservers, 0, { hostId: "local", threads: normalized, readStates: {} });
       if (publish) emitCatalog(catalogStatusListeners, 1, { hostId: "local", entries, removedThreadIds: [] });
     }
@@ -1635,25 +1736,59 @@
     return true;
   }
   async function readCatalogPage({ hostId = "local", cursor, limit = 50, sortKey, filter = {} } = {}) {
-    if (!catalogEnabled || hostId !== "local" || !getActiveDeviceId()) return { entries: [], nextCursor: null, hasSourceMore: false };
+    var dev = getActiveDeviceId();
+    if (!catalogEnabled || hostId !== "local" || !dev) return { entries: [], nextCursor: null, hasSourceMore: false };
     var params = { limit, cursor: cursor || null, archived: !!filter?.archived, modelProviders: [] };
     if (sortKey) params.sortKey = sortKey;
-    if (filter?.cwdValues?.length === 1) params.cwd = filter.cwdValues[0];
-    var page = await deviceRpc(getActiveDeviceId(), "thread/list", params);
+    if (filter?.cwdValues?.length === 1 && !filter?.cwdPrefixes?.length) {
+      var onlyCwd = filter.cwdValues[0];
+      if (!projectCatalogMod || !/[\\/]$/.test(String(onlyCwd || ""))) params.cwd = onlyCwd;
+    }
+    var page = await deviceRpc(dev, "thread/list", params);
     if (!Array.isArray(page?.data)) throw new Error("Invalid catalog page");
-    var entries = observeThreads(page.data, false).entries.filter(entry =>
-      (!filter?.cwdValues?.length || filter.cwdValues.includes(entry.cwd)) &&
-      !filter?.excludeThreadIds?.includes(entry.threadId));
+    var entries = observeThreads(page.data, false).entries;
+    if (projectCatalogMod && typeof projectCatalogMod.filterCatalogEntries === "function") {
+      entries = projectCatalogMod.filterCatalogEntries(entries, filter);
+    } else {
+      entries = entries.filter(entry =>
+        (!filter?.cwdValues?.length || filter.cwdValues.includes(entry.cwd)) &&
+        !filter?.excludeThreadIds?.includes(entry.threadId));
+    }
     return { entries, nextCursor: page.nextCursor || null, hasSourceMore: !!page.nextCursor };
   }
   function syncCatalog(hostIds = ["local"]) {
-    if (!catalogEnabled || !getActiveDeviceId() || !hostIds.includes("local")) return Promise.resolve();
+    var dev = getActiveDeviceId();
+    if (!catalogEnabled || !dev || !hostIds.includes("local")) return Promise.resolve();
     if (catalogSync) return catalogSync;
-    catalogSync = readCatalogPage().then(page => {
+    catalogSync = (async function () {
+      var cursor = null;
+      var seenCursors = new Set();
+      var allEntries = [];
+      var seenIds = new Set();
+      var complete = false;
+      var maxPages = 20;
+      for (var i = 0; i < maxPages; i++) {
+        var page = await readCatalogPage({ hostId: "local", cursor: cursor, limit: 100 });
+        if (dev !== getActiveDeviceId()) return;
+        for (var j = 0; j < page.entries.length; j++) {
+          var entry = page.entries[j];
+          if (!seenIds.has(entry.threadId)) {
+            seenIds.add(entry.threadId);
+            allEntries.push(entry);
+          }
+        }
+        if (!page.nextCursor || seenCursors.has(page.nextCursor)) {
+          complete = !page.nextCursor;
+          break;
+        }
+        seenCursors.add(page.nextCursor);
+        cursor = page.nextCursor;
+      }
       catalogReady = true;
-      catalogComplete = !page.nextCursor;
-      emitCatalog(catalogStatusListeners, 1, { hostId: "local", entries: page.entries, removedThreadIds: [] });
-    }).finally(() => {
+      catalogComplete = complete;
+      if (projectStore) await refreshProjectsAndCatalog(dev, false);
+      emitCatalog(catalogStatusListeners, 1, { hostId: "local", entries: allEntries, removedThreadIds: [] });
+    })().finally(() => {
       catalogSync = null;
       emitCatalog(catalogStatusListeners, 0, catalogStatus(), "local");
     });
@@ -1817,7 +1952,15 @@
     },
     executionPaths: {
       readCodexHome: async function () { return "C:\\Users\\CodexRM\\.codex"; },
+      readHomeDirectory: async function () { return "C:\\Users\\CodexRM"; },
+      readHomePaths: async function () { return { codexHome: "C:\\Users\\CodexRM\\.codex", homeDirectory: "C:\\Users\\CodexRM" }; },
       readWorkspacesRoot: function () { return remoteRoot(); },
+    },
+    workspaceFiles: {
+      findExistingPaths: async function (opts) {
+        var list = opts && Array.isArray(opts.paths) ? opts.paths.slice() : [];
+        return { existingPaths: list };
+      },
     },
     executionHosts: {
       getDefaultHost: async function () { return { id: "local", kind: "local", display_name: "Local" }; },
@@ -1827,30 +1970,131 @@
     accountInfo: accountInfoService,
     accessInputs: accountInfoService,
     projectCatalog: {
-      readLocalProjects: async function () { return []; },
-      readRemoteProjects: async function () { return []; },
-      readSelection: async function () { return null; },
-      writeSelection: async function () { return {}; },
-      writeLocalProjects: async function () { return []; },
-      writeRemoteProjects: async function () { return []; },
+      readLocalProjects: async function () {
+        if (!projectStore) return {};
+        await ensureProjectsReady();
+        return projectStore.projectCatalog.readLocalProjects();
+      },
+      readRemoteProjects: async function () {
+        if (!projectStore) return [];
+        await ensureProjectsReady();
+        return projectStore.projectCatalog.readRemoteProjects();
+      },
+      readSelection: async function () {
+        if (!projectStore) return null;
+        await ensureProjectsReady();
+        return projectStore.projectCatalog.readSelection();
+      },
+      writeSelection: async function (sel) {
+        return projectStore ? projectStore.writeGlobalKey("selected-project", sel) : {};
+      },
+      writeLocalProjects: async function (lp) {
+        return projectStore ? projectStore.writeGlobalKey("local-projects", lp) : {};
+      },
+      writeRemoteProjects: async function (rp) {
+        return projectStore ? projectStore.writeGlobalKey("remote-projects", rp) : [];
+      },
     },
     threadProjectAssignments: {
-      readMemberships: async function () { return { assignments: {}, projectlessThreadIds: [] }; },
-      writeMemberships: async function () { return { assignments: {}, projectlessThreadIds: [] }; },
-      updateMemberships: async function () { return { assignments: {}, projectlessThreadIds: [] }; },
+      readMemberships: async function () {
+        if (!projectStore) return { assignments: {}, projectlessThreadIds: [] };
+        await ensureProjectsReady();
+        return projectStore.threadProjectAssignments.readMemberships();
+      },
+      readThreadMemberships: async function (ids) {
+        if (!projectStore) return [];
+        await ensureProjectsReady();
+        return projectStore.threadProjectAssignments.readThreadMemberships(ids);
+      },
+      setMembership: async function (input) {
+        return projectStore ? projectStore.threadProjectAssignments.setMembership(input) : { success: true };
+      },
+      setAssignment: async function (input) {
+        return projectStore ? projectStore.threadProjectAssignments.setAssignment(input) : { success: true };
+      },
+      setProjectless: async function (input) {
+        return projectStore ? projectStore.threadProjectAssignments.setProjectless(input) : { success: true };
+      },
+      updateProjectlessThread: async function (input) {
+        return projectStore ? projectStore.threadProjectAssignments.updateProjectlessThread(input) : { success: true };
+      },
+      restoreMemberships: async function (prev) {
+        return projectStore ? projectStore.threadProjectAssignments.restoreMemberships(prev) : { success: true };
+      },
+      getThreadStartProjectId: async function (assignment) {
+        return projectStore ? projectStore.threadProjectAssignments.getThreadStartProjectId(assignment) : null;
+      },
+      writeMemberships: async function (m) {
+        return projectStore ? projectStore.threadProjectAssignments.writeMemberships(m) : { assignments: {}, projectlessThreadIds: [] };
+      },
+      updateMemberships: async function (patch) {
+        return projectStore ? projectStore.threadProjectAssignments.updateMemberships(patch) : { assignments: {}, projectlessThreadIds: [] };
+      },
     },
     projectPresentation: {
-      readAppearances: async function () { return {}; },
-      readOrder: async function () { return []; },
-      readPinnedProjects: async function () { return []; },
-      writeAppearances: async function () { return {}; },
-      writeOrder: async function () { return []; },
-      writePinnedProjects: async function () { return []; },
+      readAppearances: async function () {
+        if (!projectStore) return {};
+        await ensureProjectsReady();
+        return projectStore.projectPresentation.readAppearances();
+      },
+      readOrder: async function () {
+        if (!projectStore) return [];
+        await ensureProjectsReady();
+        return projectStore.projectPresentation.readOrder();
+      },
+      readPinnedProjects: async function () {
+        if (!projectStore) return [];
+        await ensureProjectsReady();
+        return projectStore.projectPresentation.readPinnedProjects();
+      },
+      setPinnedProjects: async function (ids) {
+        return projectStore ? projectStore.projectPresentation.setPinnedProjects(ids) : [];
+      },
+      writeAppearances: async function (map) {
+        return projectStore ? projectStore.projectPresentation.writeAppearances(map) : {};
+      },
+      writeOrder: async function (ids) {
+        return projectStore ? projectStore.projectPresentation.writeOrder(ids) : [];
+      },
+      writePinnedProjects: async function (ids) {
+        return projectStore ? projectStore.projectPresentation.writePinnedProjects(ids) : [];
+      },
+    },
+    projects: {
+      createLocal: async function (opts) { return projectStore ? projectStore.projects.createLocal(opts) : null; },
+      createOrSelectLocalProjects: async function (paths) { return projectStore ? projectStore.projects.createOrSelectLocalProjects(paths) : []; },
+      renameLocal: async function (opts) { return projectStore ? projectStore.projects.renameLocal(opts) : null; },
+      editLocal: async function (opts) { return projectStore ? projectStore.projects.editLocal(opts) : null; },
+      removeLocal: async function (projectId) { return projectStore ? projectStore.projects.removeLocal(projectId) : null; },
+      upsertLocal: async function (input, reason) { return projectStore ? projectStore.projects.upsertLocal(input, reason) : null; },
+      setAppearance: async function (opts) { return projectStore ? projectStore.projects.setAppearance(opts) : null; },
+      setProjectOrder: async function (ids) { return projectStore ? projectStore.projects.setProjectOrder(ids) : []; },
+      createRemote: async function (opts) { return projectStore ? projectStore.projects.createRemote(opts) : null; },
+      renameRemote: async function (opts) { return projectStore ? projectStore.projects.renameRemote(opts) : null; },
+      removeRemote: async function (projectId) { return projectStore ? projectStore.projects.removeRemote(projectId) : null; },
+      upsertRemote: async function (opts) { return projectStore ? projectStore.projects.upsertRemote(opts) : null; },
+      updateLinkedProjectThreadOrder: async function (opts) { return projectStore ? projectStore.projects.updateLinkedProjectThreadOrder(opts) : []; },
     },
     applicationState: {
-      read: async function (key) { return { value: atomState[key] }; },
+      read: async function (key) {
+        if (projectStore && projectStore.isGlobalKey(key)) {
+          await ensureProjectsReady();
+          return { value: projectStore.readGlobalKey(key) };
+        }
+        return { value: atomState[key] };
+      },
       write: async function (key, value) { await updateAtom(key, value); return { success: true }; },
-      subscribe: function () { return makeDisposable(); },
+      subscribe: function (cbStub) {
+        var cb = dupIfRpc(cbStub);
+        if (typeof cb !== "function") return makeDisposable();
+        globalStateSubscribers.add(cb);
+        var dispose = makeDisposable(function () {
+          globalStateSubscribers.delete(cb);
+          try { if (cb && cb[Symbol.dispose]) cb[Symbol.dispose](); } catch (_) {}
+        });
+        try { if (cb && typeof cb.onRpcBroken === "function") cb.onRpcBroken(function () { dispose.unsubscribe(); }); } catch (_) {}
+        return dispose;
+      },
       subscribePersistedAtoms: async function (cbStub) {
         var cb = cbStub && typeof cbStub.dup === "function" ? cbStub.dup() : cbStub;
         if (typeof cb !== "function") return makeDisposable();
@@ -1865,14 +2109,23 @@
       refreshPersistedAtoms: async function () {},
       resetPersistedAtoms: async function () {
         atomState = { "projectless-onboarding-completed": true };
-        safeSetLS("codexrm:persistedAtoms", JSON.stringify(atomState));
+        if (projectStore) projectStore.applyDefaultAtoms(atomState);
+        safeSetLS("codexrm:persistedAtoms", JSON.stringify(sharedAtoms(atomState)));
       },
       reserveTeamDotCreation: async function () { return true; },
       finishTeamDotCreation: async function () {},
       tryClaimSshArchive: async function () { return false; },
     },
     workspaceRoots: {
-      read: async function () { return { roots: await getRemoteWorkspaceRoots(), labels: {} }; },
+      read: async function (requestId, options) {
+        var opts = (typeof requestId === "string" || requestId == null) ? options : requestId;
+        if (projectStore) {
+          await ensureProjectsReady();
+          var ws = projectStore.readWorkspaceRoots(opts);
+          if (ws && Array.isArray(ws.roots) && ws.roots.length) return ws;
+        }
+        return { roots: await getRemoteWorkspaceRoots(), labels: {}, canonicalPathByRoot: {} };
+      },
       cancel: async function () {},
     },
     appServerLifecycle: {
@@ -1888,7 +2141,35 @@
       subscribe: async function () { return makeDisposable(); },
     },
     pinnedThreads: {
-      listSections: async function () { return []; },
+      list: async function (opts) {
+        if (!projectStore) return { threadIds: [], serverOrderedThreadIds: [], threadIdsByHostId: { local: [] } };
+        await ensureProjectsReady();
+        return projectStore.pinnedThreads.list(opts);
+      },
+      set: async function (opts) {
+        return projectStore ? projectStore.pinnedThreads.set(opts) : { success: true };
+      },
+      setOrder: async function (opts) {
+        return projectStore ? projectStore.pinnedThreads.setOrder(opts) : { success: true };
+      },
+      listSections: async function (opts) {
+        return projectStore ? projectStore.pinnedThreads.listSections(opts) : { hostIds: ["local"], sections: [] };
+      },
+      listSectionThreadIds: async function (opts) {
+        return projectStore ? projectStore.pinnedThreads.listSectionThreadIds(opts) : [];
+      },
+      createSection: async function (opts) {
+        return projectStore ? projectStore.pinnedThreads.createSection(opts) : null;
+      },
+      setThreadSection: async function (opts) {
+        return projectStore ? projectStore.pinnedThreads.setThreadSection(opts) : { success: false };
+      },
+      updateSection: async function (opts) {
+        return projectStore ? projectStore.pinnedThreads.updateSection(opts) : null;
+      },
+      deleteSection: async function (opts) {
+        return projectStore ? projectStore.pinnedThreads.deleteSection(opts) : { success: true };
+      },
     },
     projectlessThreads: {
       readWorkspaceRoot: function () { return remoteRoot(); },
@@ -2496,6 +2777,8 @@
     getActiveDeviceId: getActiveDeviceId,
     getState: function () { return state; },
     getDebug: function () { return debug; },
+    getProjectStore: function () { return projectStore; },
+    refreshProjects: function () { return refreshProjectsAndCatalog(getActiveDeviceId(), true); },
     postNative: postNative,
     api: apiJSON,
     nativeFetch: localFetch,
@@ -2596,11 +2879,32 @@
           loadDrafts().catch(e => recordError("drafts", e.message)),
           apiJSON("/api/client/persisted-atoms").then(function (res) {
             if (res?.state) {
+              var dev = getActiveDeviceId();
+              if (projectStore && dev) {
+                var pKey = projectStore.getStorageKey(dev);
+                if (res.state[pKey]) {
+                  try { projectStore.loadPersistedSnapshot(dev, res.state[pKey]); } catch (_) {}
+                }
+              }
               atomState = Object.assign({}, atomState, sharedAtoms(res.state));
+              if (projectStore) projectStore.applyDefaultAtoms(atomState);
               safeSetLS("codexrm:persistedAtoms", JSON.stringify(sharedAtoms(atomState)));
+            } else if (projectStore) {
+              projectStore.applyDefaultAtoms(atomState);
             }
-          }).catch(e => recordError("persisted-atoms", e.message)),
+          }).catch(e => {
+            if (projectStore) projectStore.applyDefaultAtoms(atomState);
+            recordError("persisted-atoms", e.message);
+          }),
         ]);
+        var bootDev = getActiveDeviceId();
+        if (projectStore && bootDev) {
+          // Bound initial wait so offline startup stays snappy while online launches render projects immediately.
+          await Promise.race([
+            refreshProjectsAndCatalog(bootDev, true),
+            new Promise(function (resolve) { setTimeout(resolve, 1800); }),
+          ]);
+        }
         readyResolveFn(true);
         bridgeReadyResolve(true);
         window.dispatchEvent(new CustomEvent("codexrm:ready", { detail: { ok: !!boot } }));

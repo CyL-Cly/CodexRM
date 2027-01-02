@@ -98,7 +98,7 @@ test('startup catalog and live observations both survive the 509236 sidebar conv
   ]
   const expected = [[ms, ms + 1, ms + 2], [0, 0, 0], [0, 0, 0], [ms, ms + 1, 0], [ms, ms, ms + 2]]
   const { services } = await client(({ body }) => {
-    if (body?.method === 'thread/list') return ok({ data: threads, nextCursor: 'older' })
+    if (body?.method === 'thread/list') return body.params?.cursor ? ok({ data: [], nextCursor: null }) : ok({ data: threads, nextCursor: 'older' })
     if (body?.method === 'thread/read') return ok({ thread: { ...threads[0], id: body.params.threadId } })
   })
   const catalog = services.localThreadCatalog
@@ -144,7 +144,7 @@ test('project dates are required milliseconds, while automation and remote clien
     if (body?.method === 'thread/list') return ok({ data: [{ id: 'a', last_run_at: ms / 1000 }, { id: 'b', lastRunAt: 'bad' }] })
     if (body?.method === 'remoteControl/client/list') return ok({ data: [{ lastSeenAt: ms }, { lastSeenAt: 9e15 }] })
   })
-  assert.deepEqual(plain(await services.projectCatalog.readLocalProjects()), [])
+  assert.deepEqual(plain(await services.projectCatalog.readLocalProjects()), {})
   assert.deepEqual(plain(await services.projectCatalog.readRemoteProjects()), [])
   const page = await rpc('project/list')
   assert.equal(page.nextCursor, 'p')

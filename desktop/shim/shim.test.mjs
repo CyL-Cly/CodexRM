@@ -189,7 +189,7 @@ test('thread timestamps accept wire units, numeric text, RFC3339 and cross-realm
     ['  +1.7e9  ', 1700000000000], ['-1.7e12', -1700000000000], ['-.25', -250], ['-123.5', -123500],
     [0, 0], ['0', 0], ['0.0', 0], [-ms, -ms], [-ms * 1000, -ms], [-ms * 1e6, -ms],
     ['2027-01-02T12:34:56.123Z', ms], ['2027-01-02T07:34:56.123-05:00', ms],
-    [new Date(ms), ms], [new Date(8640000000000000), 8640000000000000],
+    [new Date(ms), ms], [8640000000000000, 8640000000000000], [new Date(8640000000000000), 8640000000000000],
     [new Date(-8640000000000000), -8640000000000000],
   ]
   // Bypass JSON serialization for values that JSON would stringify or turn into null.
@@ -214,7 +214,7 @@ test('thread timestamps accept wire units, numeric text, RFC3339 and cross-realm
 
 test('invalid dates fall back by field and never hide a valid zero or a usable snake_case value', async () => {
   const invalid = [NaN, Infinity, -Infinity, '', ' ', 'not-a-date', '2027-99-99', {}, [], true, 1e20, -1e20,
-    9e15, -9e15, 8640000000000001, '1e309', '0x10', '9e15', new Date(NaN), undefined, null]
+    9e15, -9e15, 8640000000000001, '1e309', '0x10', '9e15', '2027-02-30', new Date(NaN), undefined, null]
   const { rpc } = await client(({ body }) => {
     if (body?.method === 'thread/list') return Object.assign(Response.json({}), {
       json: async () => ok({ data: invalid.flatMap((v, i) => [
@@ -269,6 +269,9 @@ test('RPC thread timestamps retain cursors, metadata, search hits, and the origi
   const page = await rpc('thread/turns/list', { threadId: 't' })
   assert.equal(page.data[0].startedAt, ms / 1000)
   assert.equal(page.turns[0].startedAt, ms / 1000)
+  const resumed = await rpc('thread/resume', { threadId: 't', initialTurnsPage: { limit: 1 } })
+  check(resumed.initialTurnsPage.thread)
+  assert.equal(resumed.initialTurnsPage.data[0].startedAt, ms / 1000)
   for (const method of ['thread/search', 'thread/search/stream']) {
     const found = await rpc(method, { searchTerm: 'match' })
     for (const hit of [...found.data, ...found.hits]) check(hit.thread)
@@ -277,6 +280,30 @@ test('RPC thread timestamps retain cursors, metadata, search hits, and the origi
     assert.equal(found.data[1].turnId, 'turn')
     assert.equal(found.nextCursor, 'next')
   }
+})
+
+test('bare RPC and nested history timestamps retain order and are converted only once', async () => {
+  const thread = { id: 't', createdAt: 100, turns: [
+    { id: 'first', startedAt: '2027-01-02T12:34:56.123Z' }, { id: 'last', completedAt: '0' },
+  ] }
+  const { rpc, services } = await client(({ body }) => {
+    if (body?.method === 'thread/turns/list') return ok({ thread, nextCursor: 'older' })
+    if (body?.method === 'thread/list') return ok({ data: [{ ...thread, sourceCreatedAt: '1.5e9', source_updated_at: 1798761600123,
+      sourceRecencyAt: 'invalid', source_recency_at: 0 }] })
+    if (body?.method === 'thread/fork' || body?.method === 'thread/read') return ok(thread)
+  })
+  for (const method of ['thread/read', 'thread/fork']) {
+    const result = await rpc(method)
+    assert.equal(result.turns[0].startedAt, Date.parse(thread.turns[0].startedAt) / 1000)
+    assert.equal(result.turns[1].completedAt, 0)
+  }
+  const page = await rpc('thread/turns/list', { threadId: 't', sortDirection: 'desc' })
+  assert.deepEqual(plain(page.data.map(t => t.id)), ['last', 'first'])
+  assert.deepEqual(plain(page.thread.turns.map(t => t.id)), ['first', 'last'])
+  assert.equal(page.thread.updatedAt, 100)
+  assert.equal(page.thread.turns[0].startedAt, page.data[1].startedAt)
+  const [entry] = (await services.localThreadCatalog.readPage()).entries
+  assert.deepEqual([entry.sourceCreatedAt, entry.sourceUpdatedAt, entry.sourceRecencyAt], [1500000000, 1798761600.123, 0])
 })
 
 test('WS threads, partial results, turns and completed goals cannot poison sidebar recency', async () => {

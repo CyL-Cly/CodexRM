@@ -184,6 +184,7 @@ func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
 		inject := `<link rel="stylesheet" href="/assets/c1686baad7bb.css">` +
 			`<link rel="stylesheet" href="/codexrm/overlay.css">` +
 			`<script src="/codexrm/capnweb-iife.js"></script>` +
+			`<script src="/codexrm/project-catalog.js"></script>` +
 			`<script src="/codexrm/preload-shim.js"></script>`
 		if idx := strings.Index(html, "</head>"); idx >= 0 {
 			html = html[:idx] + inject + html[idx:]
