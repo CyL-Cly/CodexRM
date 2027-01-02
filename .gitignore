@@ -15,6 +15,7 @@ publish.session.json
 *-private.zip
 
 # Build and test output
+/output/
 bin/
 dist/
 /nightly-dist/

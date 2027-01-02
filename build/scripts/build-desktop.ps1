@@ -14,7 +14,7 @@ $buildRoot = Split-Path -Parent $PSScriptRoot
 $root = Split-Path -Parent $buildRoot
 . (Join-Path $PSScriptRoot 'release-update-flags.ps1')
 . (Join-Path $PSScriptRoot 'client-install.ps1')
-if (!$OutputDir) { $OutputDir = Join-Path $buildRoot 'bin\desktop' }
+if (!$OutputDir) { $OutputDir = Join-Path $root 'output' }
 if (!$SdkDir) { $SdkDir = Join-Path $buildRoot '.work\webview2-sdk' }
 $OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
 $SdkDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SdkDir)

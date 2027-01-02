@@ -13,8 +13,9 @@ $buildRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'release-update-flags.ps1')
 if ($SkipUpdateOrigin -and !$DevBuild) { throw '-SkipUpdateOrigin requires -DevBuild.' }
 if ($SkipUpdateOrigin -and $UpdateOrigin) { throw 'Use only one of -UpdateOrigin and -SkipUpdateOrigin.' }
-if (!$InputDir) { $InputDir = Join-Path $buildRoot 'bin\desktop' }
-if (!$OutputPath) { $OutputPath = Join-Path $buildRoot 'dist\CodexRM-Desktop-Setup.exe' }
+$repoRoot = Split-Path -Parent $buildRoot
+if (!$InputDir) { $InputDir = Join-Path $repoRoot 'output' }
+if (!$OutputPath) { $OutputPath = Join-Path $repoRoot 'output\CodexRM-Desktop-Setup.exe' }
 $InputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InputDir)
 $OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
 if ([IO.Path]::GetExtension($OutputPath) -ine '.exe') { throw 'Setup output must end in .exe.' }

@@ -840,7 +840,7 @@ test('notifications never navigate using an unrelated active device', async () =
 // Run the pinned Desktop build's own parser and transcript mapper when staged.
 // Only instantiate their dependency graph. No renderer entrypoint or network.
 test('staged Codex Usage parser and transcript mapper accept bridge responses', async t => {
-  const base = new URL('../../build/bin/desktop/webview/assets/', import.meta.url)
+  const base = new URL('../../output/webview/assets/', import.meta.url)
   const core = new URL('async/509236.1786ba97b3.js', base)
   if (!fs.existsSync(core)) return t.skip('Matching native renderer is not staged')
   const modules = {}, cache = new Map()

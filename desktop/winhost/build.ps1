@@ -5,7 +5,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-if (!$OutputDir) { $OutputDir = Join-Path $root 'build\bin\desktop' }
+if (!$OutputDir) { $OutputDir = Join-Path $root 'output' }
 if (!$SdkDir) { $SdkDir = Join-Path $root 'build\.work\webview2-sdk' }
 $OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
 $SdkDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SdkDir)

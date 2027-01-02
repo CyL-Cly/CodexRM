@@ -5,7 +5,7 @@ import { createContext, runInContext } from "node:vm";
 import "./project-catalog.js";
 
 const { createProjectStore, GLOBAL_KEYS: K, officialPathKey } = globalThis.CodexRMProjectCatalog;
-const read = name => readFileSync(new URL("../../build/bin/desktop/webview/assets/" + name, import.meta.url), "utf8");
+const read = name => readFileSync(new URL("../../output/webview/assets/" + name, import.meta.url), "utf8");
 const base = read("446058.9c86ee8e7d.js");
 const sidebar = read("async/509236.1786ba97b3.js");
 const archive = read("async/601139.74049dc331.js");
