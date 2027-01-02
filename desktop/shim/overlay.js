@@ -122,14 +122,16 @@ function toast(title, body, kind = 'info', target = null, meta = null) {
     id, title: String(title || ''), body: String(body || ''), kind, target, ts: Date.now(),
     threadId: meta && meta.threadId ? meta.threadId : '',
     deviceId: meta && meta.deviceId ? meta.deviceId : '',
+    action: meta && meta.action ? String(meta.action) : '',
   };
   STATE.ui.toasts.unshift(item);
   if (STATE.ui.toasts.length > 5) STATE.ui.toasts.length = 5;
   renderToasts();
+  const duration = meta && Number(meta.duration) > 0 ? Number(meta.duration) : 6500;
   setTimeout(() => {
     STATE.ui.toasts = STATE.ui.toasts.filter(t => t.id !== id);
     renderToasts();
-  }, 6500);
+  }, duration);
 }
 
 function notice(kind, text) {
@@ -146,24 +148,31 @@ function playSound(file) {
   } catch (_) {}
 }
 
-// Reply speech is opt-in per click. Only the two controls are persisted.
+// Reply speech is opt-in per click. Only non-sensitive prefs (toggle, rate, engine) are persisted.
 const speechKey = 'codexrm:replySpeech';
 const speechRates = [0.75, 1, 1.25, 1.5, 2];
-const speechPrefs = { enabled: true, rate: 1 };
+const speechEngines = ['official', 'system'];
+const speechPrefs = { enabled: true, rate: 1, engine: 'official' };
 try {
   const saved = JSON.parse(window.localStorage.getItem(speechKey));
   if (typeof saved?.enabled === 'boolean') speechPrefs.enabled = saved.enabled;
   if (speechRates.includes(saved?.rate)) speechPrefs.rate = saved.rate;
+  if (speechEngines.includes(saved?.engine)) speechPrefs.engine = saved.engine;
 } catch (_) {} // Storage can be disabled by the host.
 
 let speechJob = null;
+let lastFailedSpeechText = '';
 
 function stopSpeech() {
   const job = speechJob;
   if (!job) return;
   speechJob = null; // cancel() can synchronously dispatch callbacks for the old utterance.
   job.stopWaiting?.();
-  if (job.utterance) {
+  job.stopAudio?.();
+  if (job.abortController) {
+    try { job.abortController.abort(); } catch (_) {}
+  }
+  if (job.utterance && job.engine) {
     try { job.engine.cancel(); } catch (_) {}
   }
   renderDock();
@@ -194,14 +203,20 @@ function* speechChunks(text) {
   }
 }
 
-function speakText(text) {
+function speakText(text, opts = {}) {
   stopSpeech();
-  if (!speechPrefs.enabled) return false;
+  if (!speechPrefs.enabled && !opts.ignoreEnabled) return false;
   text = String(text || '').trim();
   if (!text) {
     toast('没有可朗读的正文', '请选择文字，或打开包含助手回复的页面。', 'info');
     return false;
   }
+  const engine = speechEngines.includes(opts.engine) ? opts.engine : speechPrefs.engine;
+  if (engine === 'official') return speakOfficialText(text);
+  return speakSystemText(text);
+}
+
+function speakSystemText(text) {
   const job = { parts: speechChunks(text) };
   speechJob = job;
   const fail = (message = '请检查系统朗读服务是否可用。') => {
@@ -262,6 +277,145 @@ function speakText(text) {
   } catch (_) { fail(); }
   if (speechJob === job) renderDock();
   return speechJob === job;
+}
+
+function cleanupOfficialAudio(job) {
+  const audio = job.audio;
+  job.audio = null;
+  if (audio) {
+    try { audio.onended = null; audio.onerror = null; } catch (_) {}
+    try { audio.pause?.(); } catch (_) {}
+    try { audio.removeAttribute?.('src'); } catch (_) {}
+  }
+  const url = job.objectUrl;
+  job.objectUrl = null;
+  if (url) {
+    try { (window.URL || URL).revokeObjectURL(url); } catch (_) {}
+  }
+}
+
+function officialSpeechErrorMessage(res) {
+  const code = String(res?.code || '');
+  const status = Number(res?.status) || 0;
+  if (code === 'TTS_NO_CHATGPT_AUTH') {
+    return '当前配对电脑未登录 ChatGPT 官方账号，无法调用官方朗读接口。请在运行 codex app-server 的电脑上执行 codex login 登录 ChatGPT，或点击下方按钮本次使用系统离线语音。';
+  }
+  if (code === 'TTS_NO_DEVICE') return '尚未配对或选择远程电脑，无法调用官方朗读接口。可点击下方按钮本次使用系统离线语音。';
+  if (code === 'TTS_DEVICE_OFFLINE') return '远程电脑当前离线，无法调用官方朗读接口。可点击下方按钮本次使用系统离线语音。';
+  if (code === 'TTS_UPSTREAM_401' || status === 401) return 'ChatGPT 官方接口鉴权失败（401）：登录已过期或凭据无效。可重新登录后重试，或本次使用系统离线语音。';
+  if (code === 'TTS_UPSTREAM_403' || status === 403) return 'ChatGPT 官方接口拒绝访问（403）：当前账号、套餐或地区可能无官方朗读权限。可本次使用系统离线语音。';
+  if (code === 'TTS_QUOTA' || status === 429) return '官方朗读请求过于频繁或额度受限（429），请稍后再试，或本次使用系统离线语音。';
+  if (code === 'TTS_ROUTE_UNSUPPORTED' || status === 404) return '配对电脑或上游不支持官方朗读接口（404）。可本次使用系统离线语音。';
+  if (code === 'TTS_INVALID_FORMAT_OR_INPUT' || status === 422) return '官方朗读接口不接受当前文本或音频格式（422）。可本次使用系统离线语音。';
+  const detail = typeof res?.error === 'string' && res.error.trim() ? res.error.trim() : '';
+  if (detail) return detail + (detail.includes('系统离线语音') ? '' : '（可点击下方按钮本次使用系统离线语音）');
+  return '官方朗读接口调用失败' + (status ? `（HTTP ${status}）` : '') + '。可点击下方按钮本次使用系统离线语音。';
+}
+
+function showOfficialSpeechError(message, sourceText) {
+  lastFailedSpeechText = sourceText || '';
+  toast('无法使用官方朗读', message, 'warn', null, { action: 'speech-system-fallback', duration: 20000 });
+}
+
+function createSpeechAudioElement() {
+  const AudioCtor = window.Audio || (typeof Audio === 'function' ? Audio : null);
+  if (typeof AudioCtor === 'function') return new AudioCtor();
+  return document.createElement('audio');
+}
+
+async function playNextOfficialChunk(job, sourceText) {
+  if (speechJob !== job) return;
+  if (job.index >= job.chunks.length) {
+    job.stopAudio?.();
+    speechJob = null;
+    renderDock();
+    return;
+  }
+  const segment = job.chunks[job.index++];
+  let res = null;
+  try {
+    const synthOpts = { text: segment, format: 'mp3', signal: job.abortController.signal };
+    if (job.model) synthOpts.model = job.model;
+    if (STATE.activeDeviceId) synthOpts.deviceId = STATE.activeDeviceId;
+    res = await window.CodexRM.tts.synthesize(synthOpts);
+  } catch (e) {
+    if (speechJob !== job || job.abortController.signal.aborted) return;
+    stopSpeech();
+    showOfficialSpeechError('官方朗读请求异常：' + String(e && e.message || e || '未知错误'), sourceText);
+    return;
+  }
+  if (speechJob !== job || job.abortController.signal.aborted || res?.code === 'TTS_ABORTED') return;
+  if (!res || !res.ok || !res.blob) {
+    const msg = officialSpeechErrorMessage(res);
+    stopSpeech();
+    showOfficialSpeechError(msg, sourceText);
+    return;
+  }
+  if (res.model === 'latest' || res.model === 'legacy') job.model = res.model;
+  try {
+    const urlApi = window.URL || URL;
+    const objectUrl = urlApi.createObjectURL(res.blob);
+    job.objectUrl = objectUrl;
+    const audio = createSpeechAudioElement();
+    job.audio = audio;
+    audio.playbackRate = speechPrefs.rate;
+    audio.onended = () => {
+      if (speechJob !== job) return;
+      cleanupOfficialAudio(job);
+      void playNextOfficialChunk(job, sourceText);
+    };
+    audio.onerror = () => {
+      if (speechJob !== job) return;
+      stopSpeech();
+      showOfficialSpeechError('官方语音音频解码或播放失败，可点击下方按钮本次使用系统离线语音。', sourceText);
+    };
+    audio.src = objectUrl;
+    const played = audio.play();
+    if (played && typeof played.catch === 'function') {
+      played.catch(err => {
+        if (speechJob !== job || job.abortController.signal.aborted) return;
+        stopSpeech();
+        showOfficialSpeechError('官方语音播放失败：' + String(err && err.message || err || '未知错误'), sourceText);
+      });
+    }
+  } catch (e) {
+    if (speechJob !== job) return;
+    stopSpeech();
+    showOfficialSpeechError('官方语音播放初始化失败：' + String(e && e.message || e || '未知错误'), sourceText);
+  }
+}
+
+function speakOfficialText(text) {
+  const tts = window.CodexRM?.tts;
+  if (!tts || typeof tts.synthesize !== 'function') {
+    showOfficialSpeechError('当前客户端缺少官方朗读桥接接口，请更新客户端，或手动选择本次使用系统离线语音。', text);
+    return false;
+  }
+  const job = {
+    official: true,
+    chunks: Array.from(speechChunks(text)),
+    index: 0,
+    model: '',
+    abortController: new AbortController(),
+    audio: null,
+    objectUrl: null,
+  };
+  job.stopAudio = () => cleanupOfficialAudio(job);
+  speechJob = job;
+  renderDock();
+  void playNextOfficialChunk(job, text);
+  return true;
+}
+
+function speakWithSystemOnce(text) {
+  const target = String(text || '').trim() || lastFailedSpeechText || selectedOrLatestReply();
+  if (!target) {
+    toast('没有可朗读的正文', '请选择文字，或打开包含助手回复的页面。', 'info');
+    return false;
+  }
+  const started = speakText(target, { engine: 'system', ignoreEnabled: true });
+  if (started) toast('已改用系统离线语音', '本次使用系统离线语音朗读，未更改默认官方朗读设置。', 'info');
+  return started;
 }
 
 function selectedOrLatestReply() {
@@ -611,7 +765,7 @@ function renderDock() {
       <span class="crm-dock-label">队列</span>
       ${unconfirmed + offlineCount ? `<span class="crm-count-pill">${unconfirmed + offlineCount}</span>` : ''}
     </button>
-    ${speechPrefs.enabled ? `<button data-dock="speech" class="${speechJob ? 'crm-active' : ''}" aria-pressed="${!!speechJob}" title="${speechJob ? '停止朗读' : '朗读选中文字或最新助手回复'}">${speechJob ? '停止朗读' : '朗读回复'}</button>` : ''}
+    ${speechPrefs.enabled ? `<button data-dock="speech" class="${speechJob ? 'crm-active' : ''}" aria-pressed="${!!speechJob}" title="${speechJob ? '停止朗读' : (speechPrefs.engine === 'system' ? '使用系统离线语音朗读选中文字或最新助手回复' : '使用官方接口朗读选中文字或最新助手回复')}">${speechJob ? '停止朗读' : '朗读回复'}</button>` : ''}
     <button data-dock="settings" class="${STATE.ui.open && STATE.ui.tab === 'settings' ? 'crm-active' : ''}" title="外观、壁纸、声音与更新">设置</button>
     <button data-dock="toggle-collapse" title="收起快捷栏" style="padding:5px 7px">▾</button>
     <span class="crm-dock-sep" aria-hidden="true"></span>
@@ -1277,11 +1431,19 @@ function renderSettingsTab() {
     <div class="crm-card">
       <div class="crm-card-title">声音与通知</div>
       <label class="crm-check"><input type="checkbox" data-field="speechEnabled" ${speechPrefs.enabled ? 'checked' : ''} /> 朗读回复</label>
-      <div class="crm-sub">点击快捷栏的「朗读回复」，使用系统离线语音朗读选中文字或最新助手回复。再次点击即可停止。</div>
+      <div class="crm-sub">点击快捷栏的「朗读回复」，朗读选中文字或最新助手回复，再次点击即可停止。默认调用 ChatGPT 官方朗读接口（需运行 Codex 的配对电脑已登录 ChatGPT 官方账号）；不可用时不会静默改用系统音色冒充官方语音，可手动本次降级。</div>
+      <label class="crm-label" for="crm-speech-engine">朗读引擎</label>
+      <select class="crm-input" id="crm-speech-engine" data-field="speechEngine" ${speechPrefs.enabled ? '' : 'disabled'}>
+        <option value="official" ${speechPrefs.engine === 'official' ? 'selected' : ''}>官方朗读接口（ChatGPT Read Aloud）</option>
+        <option value="system" ${speechPrefs.engine === 'system' ? 'selected' : ''}>系统离线语音（Web Speech）</option>
+      </select>
       <label class="crm-label" for="crm-speech-rate">朗读速度</label>
       <select class="crm-input" id="crm-speech-rate" data-field="speechRate" ${speechPrefs.enabled ? '' : 'disabled'}>
         ${speechRates.map(rate => `<option value="${rate}" ${rate === speechPrefs.rate ? 'selected' : ''}>${rate}×</option>`).join('')}
       </select>
+      <div class="crm-row-tight" style="margin-top:6px">
+        <button type="button" class="crm-btn crm-xs" data-act="speech-system-once">本次使用系统离线语音</button>
+      </div>
       <div class="crm-hr"></div>
       <label class="crm-check"><input type="checkbox" data-field="prefSoundEnabled" ${p.soundEnabled ? 'checked' : ''} /> 回复完成 / 审批提示音</label>
       <label class="crm-label">提示音量 (${Math.round((p.soundVolume || 0.7) * 100)}%)</label>
@@ -1426,6 +1588,7 @@ async function handleAction(act, el) {
   try {
     switch (act) {
       case 'close-panel': closePanel(); return;
+    case 'speech-system-once': speakWithSystemOnce(lastFailedSpeechText); return;
       case 'toggle-wide': STATE.ui.wide = !STATE.ui.wide; renderPanel(); return;
       case 'switch-device': {
         if (id === STATE.activeDeviceId) { toast('已是当前设备', '当前正在与此远程电脑通信', 'info'); return; }
@@ -1916,13 +2079,22 @@ function onPanelChange(e) {
       savePrefs({ wallpaperOpacity: STATE.prefs.wallpaperOpacity });
       break;
     case 'speechEnabled':
-    case 'speechRate': {
+    case 'speechRate':
+    case 'speechEngine': {
       if (f === 'speechEnabled') {
         speechPrefs.enabled = !!t.checked;
         if (!speechPrefs.enabled) stopSpeech();
         const rate = panelEl?.querySelector('#crm-speech-rate');
         if (rate) rate.disabled = !speechPrefs.enabled;
+        const engineSelect = panelEl?.querySelector('#crm-speech-engine');
+        if (engineSelect) engineSelect.disabled = !speechPrefs.enabled;
         renderDock();
+      } else if (f === 'speechEngine') {
+        if (speechEngines.includes(t.value)) {
+          speechPrefs.engine = t.value;
+          stopSpeech();
+          renderDock();
+        }
       } else if (speechRates.includes(Number(t.value))) {
         speechPrefs.rate = Number(t.value);
       }
@@ -2167,6 +2339,7 @@ function renderToasts() {
     <div class="crm-toast ${t.kind === 'err' ? 'err' : t.kind === 'warn' ? 'warn' : t.kind === 'ok' ? 'ok' : ''}" data-toast-id="${esc(t.id)}">
       <div class="crm-toast-title">${esc(t.title)}</div>
       ${t.body ? `<div class="crm-toast-body">${esc(t.body)}</div>` : ''}
+      ${t.action === 'speech-system-fallback' ? `<div class="crm-toast-actions"><button type="button" class="crm-btn crm-xs crm-primary" data-toast-action="speech-system-fallback">本次使用系统离线语音</button></div>` : ''}
     </div>
   `).join('');
   // Also apply wallpaper & light class consistency on root.
@@ -2176,6 +2349,17 @@ function renderToasts() {
 function onToastClick(e) {
   const card = e.target.closest('[data-toast-id]');
   if (!card) return;
+  const actionBtn = e.target.closest('[data-toast-action]');
+  if (actionBtn) {
+    const item = STATE.ui.toasts.find(x => x.id === card.dataset.toastId);
+    e.stopPropagation?.();
+    if (item) {
+      STATE.ui.toasts = STATE.ui.toasts.filter(x => x.id !== item.id);
+      renderToasts();
+    }
+    if (actionBtn.dataset.toastAction === 'speech-system-fallback') speakWithSystemOnce(lastFailedSpeechText);
+    return;
+  }
   const t = STATE.ui.toasts.find(x => x.id === card.dataset.toastId);
   STATE.ui.toasts = STATE.ui.toasts.filter(x => x.id !== card.dataset.toastId);
   renderToasts();

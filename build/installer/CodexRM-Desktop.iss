@@ -56,7 +56,7 @@ VersionInfoVersion={#AppVersion}
 VersionInfoProductName=CodexRM Desktop
 VersionInfoDescription=CodexRM Desktop Setup
 OutputBaseFilename=CodexRM-Desktop-Setup
-Compression=lzma2/fast
+Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern dynamic
 CloseApplications=yes
@@ -83,6 +83,9 @@ chinesesimplified.MissingRuntime=未检测到 Microsoft Edge WebView2 运行时�
 chinesesimplified.AgentConflict=该目录已安装 CodexRM Agent。请为 CodexRM Desktop 选择其他目录。
 chinesesimplified.DesktopConflict=该目录或应用标识已由其他安装占用。
 chinesesimplified.CloseDesktop=请先退出 CodexRM Desktop，然后重试。
+
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\bin\webview"
 
 [Files]
 Source: "{#DesktopDir}\CodexRM.exe"; DestDir: "{app}\bin"; Flags: ignoreversion

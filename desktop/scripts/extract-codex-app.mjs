@@ -8,6 +8,12 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
+import {
+  classifyWebviewAsset,
+  createTrimSummary,
+  recordTrimDecision,
+  finalizeTrimSummary,
+} from './webview-trim.mjs'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 export const DEFAULT_CSP = [
@@ -326,17 +332,16 @@ export function patchI18nChunk(text) {
   if (typeof text !== 'string' || !text.includes('"72216192"') || !text.includes('"enable_i18n"') || !text.includes('"locale_source"')) {
     return text
   }
-  const enabledAnchor = /\(?[A-Za-z_$][\w$]*\?\.get\(\s*"enable_i18n"\s*,\s*!0\s*\)\s*\?\?\s*!0\)?/g
-  const disabledPattern = /([A-Za-z_$][\w$]*)\?\.get\(\s*"enable_i18n"\s*,\s*!1\s*\)/g
+  const enabledAnchor = /\(\s*[A-Za-z_$][\w$]*\?\.get\(\s*"enable_i18n"\s*,\s*!0\s*\)\s*\?\?\s*!0\s*\)|[A-Za-z_$][\w$]*\?\.get\(\s*"enable_i18n"\s*,\s*!0\s*\)/g
+  const disabledPattern = /[A-Za-z_$][\w$]*\?\.get\(\s*"enable_i18n"\s*,\s*!1\s*\)/g
   const disabledMatches = [...text.matchAll(disabledPattern)]
-  if (disabledMatches.length === 0) {
-    if (enabledAnchor.test(text) || /\.get\(\s*"enable_i18n"\s*,\s*!0\s*\)/.test(text)) return text
+  const enabledMatches = [...text.matchAll(enabledAnchor)]
+  if (disabledMatches.length + enabledMatches.length !== 1) {
     throw new Error('i18n enable_i18n anchor missing or ambiguous')
   }
-  if (disabledMatches.length !== 1) {
-    throw new Error('i18n enable_i18n anchor missing or ambiguous')
-  }
-  return text.replace(disabledPattern, '($1?.get("enable_i18n",!0)??!0)')
+  return disabledMatches.length === 1
+    ? text.replace(disabledPattern, '!0')
+    : text.replace(enabledAnchor, '!0')
 }
 
 export function extractWebviewTree(archive, outDir, opts = {}) {
@@ -350,6 +355,9 @@ export function extractWebviewTree(archive, outDir, opts = {}) {
   let totalBytes = 0
   let capnwebChunkMap = null
   const wantCapnweb = opts.includeCapnweb !== false
+  const trimEnabled = opts.trim !== false && opts.trimOptions?.enabled !== false
+  const trimOpts = opts.trimOptions ? { ...opts.trimOptions, enabled: trimEnabled } : { enabled: trimEnabled }
+  const trimSummary = createTrimSummary()
   const pendingWrites = []
 
   for (const { rel, entry } of files) {
@@ -357,8 +365,13 @@ export function extractWebviewTree(archive, outDir, opts = {}) {
     const dest = path.join(outDir, rel.split('/').join(path.sep))
     if (!withinBase(outDir, dest)) throw new Error('Unsafe path in ASAR: ' + rel)
 
-    // Validate the original bytes before decoding, patching or writing any entry.
+    // Validate the original bytes before decoding, patching, trimming or writing any entry.
     let bytes = readAsarFileRange(archive, entry)
+    if (trimEnabled) {
+      const decision = classifyWebviewAsset(rel, trimOpts)
+      recordTrimDecision(trimSummary, rel, entry.size || bytes.length, decision)
+      if (decision.trim) continue
+    }
     if (rel.endsWith('.js')) {
       let text = bytes.toString('utf8')
       if (wantCapnweb && rel.startsWith('assets/') &&
@@ -420,6 +433,7 @@ export function extractWebviewTree(archive, outDir, opts = {}) {
 
   if (hasPreload) copyRepoShimFiles(shimSrcDir, bridgeDir)
 
+  const trimStats = trimEnabled ? finalizeTrimSummary(trimSummary) : null
   const manifest = {
     format: 1,
     appVersion,
@@ -427,6 +441,7 @@ export function extractWebviewTree(archive, outDir, opts = {}) {
     fileCount: copied,
     totalBytes,
     csp: DEFAULT_CSP,
+    ...(trimStats ? { trim: trimStats } : {}),
   }
   fs.writeFileSync(path.join(outDir, 'codexrm-manifest.json'), JSON.stringify(manifest, null, 2), 'utf8')
   return manifest
@@ -509,13 +524,20 @@ function main() {
     throw new Error('webview.asar not found. Pass --asar <path> or set CODEXRM_CODEX_ASAR / CODEXRM_CODEX_RESOURCES.')
   }
   const outDir = path.resolve(args.out || args.positional[1] || path.join(REPO_ROOT, 'build', 'bin', 'desktop', 'webview'))
+  const trimEnabled = !args['no-trim']
+  const trimOptions = args['hero-videos'] ? { enabled: trimEnabled, trimHeroVideos: true } : { enabled: trimEnabled }
   const start = Date.now()
-  const manifest = extractWebviewAsar(asar, outDir, {})
+  const manifest = extractWebviewAsar(asar, outDir, { trim: trimEnabled, trimOptions })
   process.stdout.write(JSON.stringify({
     ok: true,
     outDir,
     fileCount: manifest.fileCount,
     totalBytes: manifest.totalBytes,
+    ...(manifest.trim ? {
+      trimmedFiles: manifest.trim.trimmedFiles,
+      savedMiB: manifest.trim.savedMiB,
+      savedPercent: manifest.trim.savedPercent,
+    } : {}),
     appVersion: manifest.appVersion,
     mainCss: manifest.mainCss,
     elapsedMs: Date.now() - start,

@@ -148,7 +148,7 @@ class Desktop {
     HBRUSH brush = nullptr;
     UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     bool dark = true, focused = false, toTray = true, quitting = false, maximized = false;
-    bool reported = false, pageLoaded = false, backendExited = false;
+    bool reported = false, pageLoaded = false, backendExited = false, initialNavigated = false;
     int exitCode = 0;
     wstring placementFile, scope;
     UINT64 navigationId = 0;
@@ -548,11 +548,30 @@ class Desktop {
             script.c_str(),
             WV_CALLBACK(ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler,
             [this](HRESULT status, LPCWSTR) {
-                if (!quitting && (FAILED(status) || FAILED(web->Navigate(page.url.c_str()))))
-                    fail("Cannot navigate to the desktop page");
+                if (quitting) return S_OK;
+                if (FAILED(status) || !web) {
+                    fail("Cannot initialize desktop page");
+                    return S_OK;
+                }
+                // In-place patched chunks keep upstream filenames, so drop stale HTTP cache
+                // entries (never cookies/localStorage) and navigate whether or not CDP succeeds.
+                HRESULT cacheHr = web->CallDevToolsProtocolMethod(
+                    L"Network.clearBrowserCache", L"{}",
+                    WV_CALLBACK(ICoreWebView2CallDevToolsProtocolMethodCompletedHandler,
+                        [this](HRESULT, LPCWSTR) -> HRESULT {
+                            navigateDesktopOnce();
+                            return S_OK;
+                        }));
+                if (FAILED(cacheHr)) navigateDesktopOnce();
                 return S_OK;
             }));
         if (FAILED(hr)) fail("Cannot initialize desktop page");
+    }
+    void navigateDesktopOnce() {
+        if (quitting || initialNavigated) return;
+        initialNavigated = true;
+        if (!web || FAILED(web->Navigate(page.url.c_str())))
+            fail("Cannot navigate to the desktop page");
     }
     void startView(wstring url) {
         page.set(std::move(url));

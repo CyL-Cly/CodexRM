@@ -96,6 +96,9 @@ type Server struct {
 
 	cacheMu sync.Mutex
 
+	// ttsCallRPC is an optional test hook for TTS device RPCs; nil uses ensureSession + callRPC.
+	ttsCallRPC func(ctx context.Context, deviceID, method string, params map[string]any, timeout time.Duration) (json.RawMessage, error)
+
 	visMu      sync.Mutex
 	visTickets map[string]visTicket
 }

@@ -187,14 +187,23 @@ test('patchMessagingRoomViewChunk removes the remote-only load-error fallback', 
   assert.throws(() => patchMessagingRoomViewChunk('restricted.aeonMessaging.loadError'), /anchor/i)
 })
 
-test('patchI18nChunk defaults enable_i18n to true idempotently and rejects ambiguous chunks', () => {
+test('patchI18nChunk hardens enable_i18n to constant true idempotently and rejects ambiguous chunks', () => {
+  const expected = 'D=p.O("72216192");x[0]!==D?(t=!0,x[0]=D,x[1]=t):t=x[1];let L=t,U=D?.get("locale_source","IDE")'
   const input = 'D=p.O("72216192");x[0]!==D?(t=D?.get("enable_i18n",!1),x[0]=D,x[1]=t):t=x[1];let L=t,U=D?.get("locale_source","IDE")'
   const out = patchI18nChunk(input)
-  assert.equal(out, 'D=p.O("72216192");x[0]!==D?(t=(D?.get("enable_i18n",!0)??!0),x[0]=D,x[1]=t):t=x[1];let L=t,U=D?.get("locale_source","IDE")')
+  assert.equal(out, expected)
   assert.equal(patchI18nChunk(out), out)
+
+  const legacyPatched = 'D=p.O("72216192");x[0]!==D?(t=(D?.get("enable_i18n",!0)??!0),x[0]=D,x[1]=t):t=x[1];let L=t,U=D?.get("locale_source","IDE")'
+  assert.equal(patchI18nChunk(legacyPatched), expected)
+  assert.equal(patchI18nChunk(expected), expected)
+  const bareEnabled = 'D=p.O("72216192");let t=D?.get("enable_i18n",!0),U=D?.get("locale_source","IDE")'
+  assert.equal(patchI18nChunk(bareEnabled), 'D=p.O("72216192");let t=!0,U=D?.get("locale_source","IDE")')
+
   assert.equal(patchI18nChunk('const x = D?.get("enable_i18n",!1)'), 'const x = D?.get("enable_i18n",!1)')
   assert.throws(() => patchI18nChunk('"72216192" "enable_i18n" "locale_source"'), /anchor/i)
   assert.throws(() => patchI18nChunk('"72216192" "locale_source" a?.get("enable_i18n",!1) b?.get("enable_i18n",!1)'), /anchor/i)
+  assert.throws(() => patchI18nChunk('"72216192" "enable_i18n" "locale_source" a?.get("enable_i18n",!1) (b?.get("enable_i18n",!0)??!0)'), /anchor/i)
 })
 
 test('extractWebviewAsar streams, verifies SHA256 integrity, patches index and stages shim', (t) => {
@@ -524,3 +533,53 @@ try {
 // Silence unused import helper warning if tree-shaken.
 void openAsar
 void pathToFileURL
+
+test('extractWebviewAsar applies moderate trimming after integrity verification and honors trim: false', (t) => {
+  const dir = fs.mkdtempSync(path.join(HERE, 'crm-asar-trim-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const files = [
+    { rel: 'index.html', data: '<html><head><link rel="stylesheet" href="./assets/c1686baad7bb.css"></head><body></body></html>' },
+    { rel: 'assets/c1686baad7bb.css', data: 'body{}' },
+    { rel: 'assets/locales/keys.9a4479b386f00385.json.codex-gzip', data: 'idx' },
+    { rel: 'assets/locales/zh-CN.keys.9a4479b386f00385.1d8f3847cbd1412d.json.codex-gzip', data: 'zh' },
+    { rel: 'assets/locales/ja-JP.keys.9a4479b386f00385.7b93f97327aaa10b.json.codex-gzip', data: 'ja-drop' },
+    { rel: 'assets/orbit-character-abc/runtime/orbit.wasm', data: 'orbit-drop' },
+    { rel: 'assets/business-upgrade/v1/paperclip.glb', data: 'biz-drop' },
+    { rel: 'assets/agent-live.111.mp4', data: 'vid-drop' },
+    { rel: 'assets/appshot-demo.222.mp4', data: 'demo-drop' },
+  ]
+  const built = buildMiniAsar(files)
+  const asarPath = path.join(dir, 'webview.asar')
+  fs.writeFileSync(asarPath, built.buf)
+  const outTrim = path.join(dir, 'out-trim')
+  const m = extractWebviewAsar(asarPath, outTrim, { includeCapnweb: false, appVersion: '1.0.0' })
+  assert.ok(m.trim && m.trim.trimmedFiles === 5)
+  assert.ok(fs.existsSync(path.join(outTrim, 'assets/locales/keys.9a4479b386f00385.json.codex-gzip')))
+  assert.ok(fs.existsSync(path.join(outTrim, 'assets/locales/zh-CN.keys.9a4479b386f00385.1d8f3847cbd1412d.json.codex-gzip')))
+  assert.ok(!fs.existsSync(path.join(outTrim, 'assets/locales/ja-JP.keys.9a4479b386f00385.7b93f97327aaa10b.json.codex-gzip')))
+  assert.ok(!fs.existsSync(path.join(outTrim, 'assets/orbit-character-abc/runtime/orbit.wasm')))
+  assert.ok(!fs.existsSync(path.join(outTrim, 'assets/business-upgrade/v1/paperclip.glb')))
+  assert.ok(!fs.existsSync(path.join(outTrim, 'assets/agent-live.111.mp4')))
+  assert.ok(!fs.existsSync(path.join(outTrim, 'assets/appshot-demo.222.mp4')))
+
+  // Disabling trim keeps everything.
+  const outFull = path.join(dir, 'out-full')
+  const mFull = extractWebviewAsar(asarPath, outFull, { includeCapnweb: false, appVersion: '1.0.0', trim: false })
+  assert.equal(mFull.trim, undefined)
+  assert.ok(fs.existsSync(path.join(outFull, 'assets/locales/ja-JP.keys.9a4479b386f00385.7b93f97327aaa10b.json.codex-gzip')))
+  assert.ok(fs.existsSync(path.join(outFull, 'assets/business-upgrade/v1/paperclip.glb')))
+
+  // Corrupting a trimmed entry must still fail ASAR integrity verification.
+  const badBuf = Buffer.from(built.buf)
+  const opened = openAsar(asarPath)
+  let trimmedOffset = null
+  try {
+    trimmedOffset = Number(opened.header.files.webview.files.assets.files['agent-live.111.mp4'].offset)
+  } finally {
+    opened.close()
+  }
+  badBuf[built.dataOffset + trimmedOffset] ^= 1
+  const badPath = path.join(dir, 'bad.asar')
+  fs.writeFileSync(badPath, badBuf)
+  assert.throws(() => extractWebviewAsar(badPath, path.join(dir, 'out-bad'), { includeCapnweb: false }), /integrity/i)
+})

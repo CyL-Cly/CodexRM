@@ -98,6 +98,10 @@ func routeMethods(path string) []string {
 		return []string{http.MethodGet, http.MethodPost}
 	case "/api/client/wallpaper":
 		return []string{http.MethodDelete, http.MethodPost, http.MethodPut}
+	case "/api/client/tts/synthesize":
+		return []string{http.MethodPost}
+	case "/api/client/tts/status":
+		return []string{http.MethodGet}
 	}
 	if strings.HasPrefix(path, "/api/client/offline/") {
 		return []string{http.MethodDelete}
@@ -538,6 +542,12 @@ func (s *Server) dispatchAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/client/visualization/frame":
 		s.handleVisualizationFrame(w, r)
+		return
+	case "/api/client/tts/synthesize":
+		s.handleTTSSynthesize(w, r)
+		return
+	case "/api/client/tts/status":
+		s.handleTTSStatus(w, r)
 		return
 	}
 

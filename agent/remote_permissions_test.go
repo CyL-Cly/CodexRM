@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -194,6 +195,59 @@ func TestRemotePermissionConfigFilePathValidation(t *testing.T) {
 			if !errors.As(err, &rpcErr) || rpcErr.Code != -32601 {
 				t.Fatalf("%s must remain blocked with -32601 for %v, got %v", method, params, err)
 			}
+		}
+	}
+}
+
+func TestRemotePermissionTTSWhitelist(t *testing.T) {
+	validSynthesize := []map[string]any{
+		{"mode": "read-aloud", "text": "你好"},
+		{"mode": "read-aloud", "messageParts": []string{"第一段", "第二段"}, "format": "mp3", "model": "latest"},
+		{"mode": "read-aloud", "text": "", "messageParts": []any{"override"}, "format": ""},
+		{"mode": "legacy", "conversationId": "conv-abc_123", "messageId": "msg-xyz_456", "format": "opus", "model": "legacy"},
+		{"mode": "legacy", "conversationId": "conv-abc", "messageId": "msg-xyz"},
+	}
+	for _, p := range validSynthesize {
+		if err := remoteRPCPermission("codexrm/tts/synthesize", p); err != nil {
+			t.Fatalf("valid TTS synthesize params rejected: %v (%v)", p, err)
+		}
+	}
+
+	invalidSynthesize := []map[string]any{
+		{"mode": "read-aloud", "text": "hi", "url": "https://evil.example"},
+		{"mode": "read-aloud", "text": "hi", "baseUrl": "https://evil.example"},
+		{"mode": "read-aloud", "text": "hi", "base_url": "https://evil.example"},
+		{"mode": "read-aloud", "text": "hi", "headers": map[string]any{"Cookie": "x"}},
+		{"mode": "read-aloud", "text": "hi", "Authorization": "Bearer stolen"},
+		{"mode": "read-aloud", "text": "hi", "Cookie": "a=b"},
+		{"mode": "read-aloud", "text": "hi", "Host": "evil.example"},
+		{"mode": "read-aloud", "text": "hi", "endpoint": "/synthesize"},
+		{"mode": "read-aloud", "text": "hi", "format": "flac"},
+		{"mode": "read-aloud", "text": "hi", "model": "custom-model"},
+		{"mode": "read-aloud", "text": strings.Repeat("长", 4097)},
+		{"mode": "read-aloud", "text": "hi", "messageParts": []string{"ok", ""}},
+		{"mode": "legacy", "conversationId": "../etc", "messageId": "m"},
+		{"mode": "legacy", "conversationId": "c", "messageId": "m\n"},
+		{"mode": "legacy", "conversationId": "c/d", "messageId": "m"},
+	}
+	for _, p := range invalidSynthesize {
+		err := remoteRPCPermission("codexrm/tts/synthesize", p)
+		var rpcErr *appserver.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != -32602 {
+			t.Fatalf("TTS synthesize must reject %v with -32602, got %v", p, err)
+		}
+	}
+
+	if err := remoteRPCPermission("codexrm/tts/status", nil); err != nil {
+		t.Fatalf("status nil params should pass: %v", err)
+	}
+	for _, p := range []map[string]any{
+		{"authToken": "x"}, {"includeToken": true}, {"url": "https://evil.example"}, {"deviceId": 42},
+	} {
+		err := remoteRPCPermission("codexrm/tts/status", p)
+		var rpcErr *appserver.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != -32602 {
+			t.Fatalf("status invalid params %v must get -32602, got %v", p, err)
 		}
 	}
 }

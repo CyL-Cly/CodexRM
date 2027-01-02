@@ -1192,6 +1192,37 @@ func (a *Agent) handle(ctx context.Context, app *appserver.Client, send sendEnve
 	if params == nil {
 		params = map[string]any{}
 	}
+	if req.Method == "codexrm/tts/synthesize" || req.Method == "codexrm/tts/status" {
+		// 独立 TTS 分发：直接 respond 返回，不进入缓存、delivery 或 timedHistory。
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			return
+		}
+		if env.ClientKind == protocol.ClientKindRobot {
+			a.respond(send, env, nil, &appserver.RPCError{Code: -32603, Message: "机器人客户端禁止调用官方朗读接口"})
+			return
+		}
+		if err := remoteRPCPermission(req.Method, params); err != nil {
+			a.respond(send, env, nil, err)
+			return
+		}
+		if app == nil {
+			a.respond(send, env, nil, &appserver.RPCError{Code: -32000, Message: "app-server 连接不可用"})
+			return
+		}
+		timeout := ttsStatusTimeout
+		if req.Method == "codexrm/tts/synthesize" {
+			timeout = ttsSynthesizeTimeout
+		}
+		callCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		result, err := a.ttsRPC(callCtx, app, req.Method, params)
+		if err != nil {
+			a.respond(send, env, nil, err)
+			return
+		}
+		a.respond(send, env, mustJSON(result), nil)
+		return
+	}
 	if env.ClientKind == protocol.ClientKindRobot {
 		a.handleRobot(ctx, app, send, env, req.Method, params)
 		return

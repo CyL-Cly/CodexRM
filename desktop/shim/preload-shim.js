@@ -2432,6 +2432,304 @@
     };
   }
 
+  // --- Narrow ChatGPT Read Aloud bridge (exact TTS endpoints -> same-origin Go API only) ---
+  var ttsHttpFetchControllers = new Map();
+  var TTS_FORMATS = { "": true, aac: true, mp3: true, opus: true, webm: true };
+
+  function headerValueCI(headers, name) {
+    if (!headers) return "";
+    try {
+      if (typeof headers.get === "function") return headers.get(name) || "";
+    } catch (_) {}
+    var lower = name.toLowerCase();
+    if (Array.isArray(headers)) {
+      for (var i = 0; i < headers.length; i++) {
+        var pair = headers[i];
+        if (Array.isArray(pair) && String(pair[0]).toLowerCase() === lower) return String(pair[1] == null ? "" : pair[1]);
+      }
+      return "";
+    }
+    try {
+      for (var k in headers) {
+        if (Object.prototype.hasOwnProperty.call(headers, k) && String(k).toLowerCase() === lower) {
+          return String(headers[k] == null ? "" : headers[k]);
+        }
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function ttsWhitelistTarget(rawUrl) {
+    var raw = String(rawUrl || "");
+    if (!raw || (raw.charAt(0) === "/" && raw.charAt(1) === "/")) return null;
+    var u = null;
+    try { u = new URL(raw, "https://chatgpt.com"); } catch (_) { return null; }
+    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+    if (raw.charAt(0) !== "/") {
+      var sameOrigin = false;
+      try { sameOrigin = u.origin === window.location.origin; } catch (_) {}
+      if (u.origin !== "https://chatgpt.com" && !sameOrigin) return null;
+    }
+    var p = u.pathname;
+    if (p.indexOf("/backend-api/") === 0) p = p.slice("/backend-api".length);
+    return { pathname: p, searchParams: u.searchParams };
+  }
+
+  function buildTtsHttpFetchBody(url, method, o) {
+    var target = ttsWhitelistTarget(url);
+    if (!target) return null;
+    var mode = null;
+    if (method === "POST" && target.pathname === "/read-aloud/synthesize") mode = "read-aloud";
+    else if (method === "GET" && target.pathname === "/synthesize") mode = "legacy";
+    if (!mode) return null;
+
+    var q = target.searchParams;
+    var out = { mode: mode };
+    var qFormat = q.get("format");
+    if (qFormat != null && Object.prototype.hasOwnProperty.call(TTS_FORMATS, qFormat)) out.format = qFormat;
+    var qModel = q.get("model");
+    if (qModel === "latest" || qModel === "legacy") out.model = qModel;
+    var qDevice = q.get("deviceId");
+    if (qDevice && qDevice.length <= 128) out.deviceId = qDevice;
+    if (mode === "legacy") {
+      var qCid = q.get("conversation_id");
+      var qMid = q.get("message_id");
+      if (qCid != null) out.conversationId = qCid;
+      if (qMid != null) out.messageId = qMid;
+    }
+
+    var parsed = null;
+    try {
+      var rawBody = o.body;
+      if (typeof rawBody === "string") parsed = JSON.parse(rawBody);
+      else if (rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)) {
+        if (typeof ArrayBuffer !== "undefined" && (rawBody instanceof ArrayBuffer || ArrayBuffer.isView(rawBody))) {
+          if (typeof TextDecoder !== "undefined") {
+            var bytes = rawBody instanceof ArrayBuffer ? new Uint8Array(rawBody) : new Uint8Array(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
+            parsed = JSON.parse(new TextDecoder().decode(bytes));
+          }
+        } else if (typeof rawBody.getReader !== "function" && typeof rawBody.append !== "function") {
+          parsed = rawBody;
+        }
+      }
+    } catch (_) { parsed = null; }
+
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (mode === "read-aloud") {
+        if (typeof parsed.text === "string" && parsed.text.trim()) out.text = parsed.text;
+        var rawParts = Array.isArray(parsed.messageParts) ? parsed.messageParts : (Array.isArray(parsed.message_parts) ? parsed.message_parts : null);
+        if (rawParts) {
+          var cleanParts = [];
+          for (var i = 0; i < rawParts.length; i++) {
+            if (typeof rawParts[i] === "string" && rawParts[i].trim()) cleanParts.push(rawParts[i]);
+          }
+          if (cleanParts.length) out.messageParts = cleanParts;
+        }
+      } else {
+        if (!out.conversationId) {
+          if (typeof parsed.conversationId === "string") out.conversationId = parsed.conversationId;
+          else if (typeof parsed.conversation_id === "string") out.conversationId = parsed.conversation_id;
+        }
+        if (!out.messageId) {
+          if (typeof parsed.messageId === "string") out.messageId = parsed.messageId;
+          else if (typeof parsed.message_id === "string") out.messageId = parsed.message_id;
+        }
+      }
+      if (out.format === undefined && typeof parsed.format === "string" && Object.prototype.hasOwnProperty.call(TTS_FORMATS, parsed.format)) {
+        out.format = parsed.format;
+      }
+      if (!out.model && (parsed.model === "latest" || parsed.model === "legacy")) out.model = parsed.model;
+      if (!out.deviceId && typeof parsed.deviceId === "string" && parsed.deviceId && parsed.deviceId.length <= 128) out.deviceId = parsed.deviceId;
+    }
+
+    if (!out.model) {
+      var modelHeader = headerValueCI(o.headers, "OAI-Read-Aloud-Model");
+      if (modelHeader === "latest" || modelHeader === "legacy") out.model = modelHeader;
+    }
+    return out;
+  }
+
+  function ttsStreamFromResponse(resp, onDone) {
+    var body = resp && resp.body;
+    if (!body || typeof body.getReader !== "function") {
+      onDone();
+      return new ReadableStream({ start: function (c) { try { c.close(); } catch (_) {} } });
+    }
+    var reader = body.getReader();
+    return new ReadableStream({
+      pull: function (controller) {
+        return reader.read().then(function (r) {
+          if (r.done) { onDone(); try { controller.close(); } catch (_) {} return; }
+          try { controller.enqueue(r.value); } catch (_) { onDone(); }
+        }, function (err) {
+          onDone();
+          try { controller.error(err); } catch (_) {}
+        });
+      },
+      cancel: function (reason) {
+        onDone();
+        try { return reader.cancel(reason); } catch (_) { return undefined; }
+      },
+    });
+  }
+
+  async function performTtsHttpFetch(id, bodyObj) {
+    var key = String(id);
+    var prev = ttsHttpFetchControllers.get(key);
+    if (prev) { try { prev.abort(); } catch (_) {} }
+    var controller = new AbortController();
+    ttsHttpFetchControllers.set(key, controller);
+    var cleaned = false;
+    function cleanup() {
+      if (cleaned) return;
+      cleaned = true;
+      if (ttsHttpFetchControllers.get(key) === controller) ttsHttpFetchControllers.delete(key);
+    }
+    try {
+      var resp = await nativeFetch("/api/client/tts/synthesize", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-CodexRM-CSRF": "1" },
+        body: JSON.stringify(bodyObj),
+        signal: controller.signal,
+      });
+      var respHeaders = {};
+      var ct = "";
+      try { ct = resp.headers.get("content-type") || ""; } catch (_) {}
+      respHeaders["content-type"] = ct || "application/octet-stream";
+      try {
+        var model = resp.headers.get("oai-read-aloud-model") || "";
+        if (model) respHeaders["oai-read-aloud-model"] = model;
+        var cl = resp.headers.get("content-length");
+        if (cl) respHeaders["content-length"] = cl;
+      } catch (_) {}
+      var status = Number(resp.status) || 502;
+      return {
+        response: {
+          status: status,
+          statusText: resp.statusText || (status === 200 ? "OK" : String(status)),
+          headers: respHeaders,
+          body: ttsStreamFromResponse(resp, cleanup),
+        },
+      };
+    } catch (e) {
+      cleanup();
+      var aborted = controller.signal.aborted || (e && e.name === "AbortError");
+      var st = aborted ? 499 : 502;
+      var errBytes = new TextEncoder().encode(JSON.stringify({
+        ok: false,
+        code: aborted ? "TTS_ABORTED" : "TTS_NETWORK",
+        error: aborted ? "朗读请求已取消" : String(e && e.message || e || "官方朗读网络请求失败"),
+      }));
+      return {
+        response: {
+          status: st,
+          statusText: String(st),
+          headers: { "content-type": "application/json; charset=utf-8" },
+          body: new ReadableStream({
+            start: function (c) { try { c.enqueue(errBytes); c.close(); } catch (_) {} },
+          }),
+        },
+      };
+    }
+  }
+
+  var ttsApi = {
+    status: async function (deviceId, signal) {
+      var url = "/api/client/tts/status";
+      if (typeof deviceId === "string" && deviceId.trim()) url += "?deviceId=" + encodeURIComponent(deviceId.trim());
+      try {
+        var resp = await nativeFetch(url, { method: "GET", credentials: "same-origin", signal: signal });
+        var data = null;
+        try { data = await resp.json(); } catch (_) { data = null; }
+        if (!data || typeof data !== "object") {
+          return { ok: false, available: false, mode: "none", reason: "status_unavailable", message: "朗读状态接口返回异常（HTTP " + resp.status + "）", status: resp.status };
+        }
+        return {
+          ok: !!(resp.ok && data.ok !== false),
+          available: !!data.available,
+          mode: data.mode === "chatgpt" ? "chatgpt" : "none",
+          reason: typeof data.reason === "string" ? data.reason : "",
+          message: typeof data.message === "string" ? data.message : "",
+          status: resp.status,
+        };
+      } catch (e) {
+        var aborted = !!(signal && signal.aborted) || (e && e.name === "AbortError");
+        return { ok: false, available: false, mode: "none", reason: aborted ? "aborted" : "status_unavailable", message: aborted ? "已取消查询" : String(e && e.message || e || "网络请求失败") };
+      }
+    },
+    synthesize: async function (opts) {
+      var o = opts || {};
+      var payload = { mode: o.mode === "legacy" ? "legacy" : "read-aloud" };
+      if (typeof o.format === "string" && Object.prototype.hasOwnProperty.call(TTS_FORMATS, o.format)) payload.format = o.format;
+      if (o.model === "latest" || o.model === "legacy") payload.model = o.model;
+      if (typeof o.deviceId === "string" && o.deviceId.trim()) payload.deviceId = o.deviceId.trim();
+      if (payload.mode === "read-aloud") {
+        if (typeof o.text === "string" && o.text.trim()) payload.text = o.text;
+        if (Array.isArray(o.messageParts)) {
+          var parts = [];
+          for (var i = 0; i < o.messageParts.length; i++) {
+            if (typeof o.messageParts[i] === "string" && o.messageParts[i].trim()) parts.push(o.messageParts[i]);
+          }
+          if (parts.length) payload.messageParts = parts;
+        }
+      } else {
+        if (typeof o.conversationId === "string" && o.conversationId) payload.conversationId = o.conversationId;
+        if (typeof o.messageId === "string" && o.messageId) payload.messageId = o.messageId;
+      }
+      try {
+        var resp = await nativeFetch("/api/client/tts/synthesize", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-CodexRM-CSRF": "1" },
+          body: JSON.stringify(payload),
+          signal: o.signal,
+        });
+        var contentType = "";
+        var model = "";
+        try { contentType = resp.headers.get("content-type") || ""; } catch (_) {}
+        try { model = resp.headers.get("oai-read-aloud-model") || ""; } catch (_) {}
+        var isJson = contentType.toLowerCase().indexOf("application/json") !== -1;
+        if (resp.ok && !isJson) {
+          var blob = await resp.blob();
+          if (!contentType) contentType = blob.type || "audio/mpeg";
+          return { ok: true, status: resp.status, contentType: contentType, model: model, blob: blob };
+        }
+        var errData = null;
+        try { errData = await resp.json(); } catch (_) { errData = null; }
+        var code = "";
+        var errMsg = "";
+        if (errData && typeof errData === "object") {
+          if (typeof errData.code === "string") code = errData.code;
+          if (typeof errData.error === "string") errMsg = errData.error;
+          else if (errData.error && typeof errData.error === "object") {
+            if (!code && typeof errData.error.code === "string") code = errData.error.code;
+            if (typeof errData.error.message === "string") errMsg = errData.error.message;
+          }
+          if (!errMsg && typeof errData.message === "string") errMsg = errData.message;
+        }
+        return {
+          ok: false,
+          status: resp.status,
+          contentType: contentType,
+          model: model,
+          code: code || "TTS_HTTP_" + resp.status,
+          error: errMsg || ("官方朗读请求失败（HTTP " + resp.status + "）"),
+        };
+      } catch (e) {
+        var aborted = !!(o.signal && o.signal.aborted) || (e && e.name === "AbortError");
+        return {
+          ok: false,
+          status: aborted ? 499 : 0,
+          contentType: "",
+          model: "",
+          code: aborted ? "TTS_ABORTED" : "TTS_NETWORK",
+          error: aborted ? "已取消朗读" : String(e && e.message || e || "官方朗读网络请求失败"),
+        };
+      }
+    },
+  };
+
   var explicitServices = {
     appServer: {
       request: function (env) {
@@ -2983,6 +3281,8 @@
         var url = String(o.url || "");
         var method = String(o.method || "GET").toUpperCase();
         try { debug.httpFetchUrls.push(method + " " + url.split(/[?#]/)[0]); if (debug.httpFetchUrls.length > 120) debug.httpFetchUrls.shift(); } catch (_) {}
+        var ttsBody = buildTtsHttpFetchBody(url, method, o);
+        if (ttsBody) return performTtsHttpFetch(id, ttsBody);
         var payload = "";
         var payloadBytes = new Uint8Array(0);
         var status = 200;
@@ -3031,7 +3331,14 @@
           },
         };
       },
-      cancel: async function () {},
+      cancel: async function (id) {
+        var key = String(id);
+        var ctrl = ttsHttpFetchControllers.get(key);
+        if (ctrl) {
+          ttsHttpFetchControllers.delete(key);
+          try { ctrl.abort(); } catch (_) {}
+        }
+      },
     },
   };
 
@@ -3490,6 +3797,7 @@
     },
     postNative: postNative,
     api: apiJSON,
+    tts: ttsApi,
     nativeFetch: localFetch,
     mentionedFiles: function () { return Array.from(mentionedFiles.values()).filter(f => f.deviceId === getActiveDeviceId()).reverse(); },
     navigate: function (threadId) {

@@ -320,9 +320,82 @@ func TestStaticCodexGzipLocalesServedRaw(t *testing.T) {
 	if !bytes.Equal(body, gzBuf.Bytes()) {
 		t.Fatalf("locale codex-gzip was modified instead of served raw (len=%d want=%d)", len(body), gzBuf.Len())
 	}
+	if cc := hdr.Get("Cache-Control"); cc != "public, max-age=86400" || strings.Contains(cc, "immutable") {
+		t.Fatalf("locale codex-gzip Cache-Control = %q, want public, max-age=86400 without immutable", cc)
+	}
+	if ct := hdr.Get("Content-Type"); ct != "application/gzip" {
+		t.Fatalf("locale codex-gzip Content-Type = %q, want application/gzip", ct)
+	}
 
 	code, hdr, body = doTestRequest(t, "GET", base+"/assets/learning-block/demo.json.codex-gzip", nil, "", nil)
 	if code != http.StatusOK || string(body) != `["hello"]` || !strings.Contains(hdr.Get("Content-Type"), "application/json") {
 		t.Fatalf("non-locale codex-gzip unexpected: status=%d ct=%q body=%q", code, hdr.Get("Content-Type"), body)
+	}
+}
+
+func TestStaticCacheControlAndCSPHeaders(t *testing.T) {
+	dir := writeFixtureWebDir(t)
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("assets/async/509236.test.mjs", "export default 1;")
+	mustWrite("codexrm/preload-shim.js", "window.__shim=1;")
+	mustWrite("assets/logo.png", "png-bytes")
+	mustWrite("assets/locales/zh-CN.keys.json.codex-gzip", "raw-gzip-placeholder")
+	mustWrite("sub/page.html", "<!doctype html><html><body>sub</body></html>")
+
+	s := startTestServer(t, Options{WebDir: dir})
+	base := strings.TrimRight(s.URL(), "/")
+
+	for _, p := range []string{
+		"/assets/348410.abc.js",
+		"/assets/async/509236.test.mjs",
+		"/codexrm/preload-shim.js",
+		"/assets/c1686baad7bb.css",
+	} {
+		code, hdr, _ := doTestRequest(t, "GET", base+p, nil, "", nil)
+		cc := hdr.Get("Cache-Control")
+		if code != http.StatusOK || cc != "no-cache" || strings.Contains(cc, "immutable") {
+			t.Fatalf("GET %s status=%d Cache-Control=%q, want no-cache without immutable", p, code, cc)
+		}
+	}
+
+	code, hdr, _ := doTestRequest(t, "GET", base+"/assets/logo.png", nil, "", nil)
+	if code != http.StatusOK || hdr.Get("Cache-Control") != "public, max-age=86400" || strings.Contains(hdr.Get("Cache-Control"), "immutable") {
+		t.Fatalf("png Cache-Control = %q, want public, max-age=86400 without immutable", hdr.Get("Cache-Control"))
+	}
+
+	code, hdr, body := doTestRequest(t, "GET", base+"/assets/locales/zh-CN.keys.json.codex-gzip", nil, "", nil)
+	if code != http.StatusOK || string(body) != "raw-gzip-placeholder" {
+		t.Fatalf("locale gzip status=%d body=%q", code, body)
+	}
+	if hdr.Get("Content-Type") != "application/gzip" {
+		t.Fatalf("locale gzip Content-Type = %q, want application/gzip", hdr.Get("Content-Type"))
+	}
+	if hdr.Get("Content-Encoding") != "" {
+		t.Fatalf("locale gzip must not set Content-Encoding, got %q", hdr.Get("Content-Encoding"))
+	}
+	if cc := hdr.Get("Cache-Control"); cc != "public, max-age=86400" || strings.Contains(cc, "immutable") {
+		t.Fatalf("locale gzip Cache-Control = %q, want public, max-age=86400 without immutable", cc)
+	}
+
+	for _, p := range []string{"/", "/index.html", "/sub/page.html", "/settings"} {
+		code, hdr, _ = doTestRequest(t, "GET", base+p, nil, "", nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET %s status=%d, want 200", p, code)
+		}
+		if csp := hdr.Get("Content-Security-Policy"); csp != webviewCSP {
+			t.Fatalf("GET %s CSP changed: got %q want %q", p, csp, webviewCSP)
+		}
+		if cc := hdr.Get("Cache-Control"); cc != "no-cache" {
+			t.Fatalf("GET %s Cache-Control = %q, want no-cache", p, cc)
+		}
 	}
 }

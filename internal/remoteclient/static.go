@@ -254,10 +254,10 @@ func (s *Server) serveStaticFile(w http.ResponseWriter, r *http.Request, root *o
 	}
 	w.Header().Set("Content-Type", mimeForStatic(ext))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if strings.HasPrefix(rel, "codexrm/") {
+	if strings.HasPrefix(rel, "codexrm/") || ext == ".js" || ext == ".mjs" || ext == ".css" {
 		w.Header().Set("Cache-Control", "no-cache")
 	} else {
-		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
 	}
 	if st, serr := f.Stat(); serr == nil {
 		http.ServeContent(w, r, path.Base(rel), st.ModTime(), f)

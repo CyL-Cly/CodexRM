@@ -483,8 +483,8 @@ test('composer atom patches isolate device, workspace, thread and attachments wi
 })
 
 // Exercise the actual dock, panel and native-dialog event handlers in the shim VM.
-async function mountedOverlay() {
-  const { context, drawer, saved, calls } = await client()
+async function mountedOverlay(handler) {
+  const { context, drawer, saved, calls } = await client(handler)
   const ui = drawer()
   const timers = new Map()
   context.setTimeout = (fn, ms) => { timers.set(fn, ms); return fn }
@@ -535,8 +535,9 @@ function mockSpeech(context) {
 }
 
 test('reply speech reads the selection first, falls back to the latest assistant and stops on toggle or close', async () => {
-  const { context, clickSpeech, open, close, dock } = await mountedOverlay()
+  const { context, clickSpeech, open, close, dock, change } = await mountedOverlay()
   const spoken = mockSpeech(context)
+  change('speechEngine', { value: 'system' })
   const reply = textContent => ({
     getClientRects: () => [1], closest: () => null,
     cloneNode: () => ({ textContent, querySelectorAll: () => [] }),
@@ -570,6 +571,8 @@ test('reply speech persists only the toggle and rate, chunks safely and cancels 
   const { speakText, stopSpeech } = context.CodexRM
   open('settings')
   assert.match(panel.innerHTML, /data-field="speechEnabled"/)
+  assert.match(panel.innerHTML, /data-field="speechEngine"/)
+  change('speechEngine', { value: 'system' })
   change('speechRate', { value: '1.5' })
   const longText = 'a'.repeat(239) + '😀ok'
   assert.equal(speakText(longText), true)
@@ -591,7 +594,7 @@ test('reply speech persists only the toggle and rate, chunks safely and cancels 
   assert.doesNotMatch(dock.innerHTML, /data-dock="speech"/)
   assert.equal(speakText('disabled'), false)
   const prefs = saved.get('codexrm:replySpeech')
-  assert.deepEqual(JSON.parse(prefs), { enabled: false, rate: 1.5 })
+  assert.deepEqual(JSON.parse(prefs), { enabled: false, rate: 1.5, engine: 'system' })
   const reloaded = await client()
   reloaded.saved.set('codexrm:replySpeech', prefs)
   const ui = reloaded.drawer()
@@ -610,6 +613,7 @@ test('reply speech is safe without an engine, a matching local voice or working 
   context.localStorage = { getItem() { throw Error() }, setItem() { throw Error() } }
   const ui = drawer()
   const { speakText, stopSpeech } = context.CodexRM
+  vm.runInContext("onPanelChange({target:{dataset:{field:'speechEngine'},value:'system'}})", context)
   assert.equal(speakText('hello'), false)
   stopSpeech()
   assert.match(ui.STATE.ui.toasts[0].body, /不支持系统朗读/)
@@ -624,8 +628,9 @@ test('reply speech is safe without an engine, a matching local voice or working 
 })
 
 test('reply speech waits for voice discovery but ignores late events after stop', async () => {
-  const { context, timers, ui } = await mountedOverlay()
+  const { context, timers, ui, change } = await mountedOverlay()
   const spoken = mockSpeech(context)
+  change('speechEngine', { value: 'system' })
   const engine = context.speechSynthesis
   const voices = engine.getVoices()
   let retry
@@ -655,6 +660,346 @@ test('reply speech waits for voice discovery but ignores late events after stop'
   assert.ok(!timers.has(timeout))
   assert.match(ui.STATE.ui.toasts[0].body, /离线语音/)
   assert.equal(spoken.length, 1)
+})
+
+const flushAsync = async (turns = 3) => {
+  for (let i = 0; i < turns; i++) await new Promise(resolve => setImmediate(resolve))
+}
+
+function mockAudioElements(context) {
+  const OriginalURL = context.URL
+  const created = [], revoked = [], audios = []
+  class MockURL extends OriginalURL {}
+  MockURL.createObjectURL = blob => {
+    const url = 'blob:tts-test-' + (created.length + 1)
+    created.push({ url, blob })
+    return url
+  }
+  MockURL.revokeObjectURL = url => { revoked.push(url) }
+  context.URL = MockURL
+  context.Audio = class {
+    constructor() {
+      this.src = ''
+      this.playbackRate = 1
+      this.paused = false
+      this.playCount = 0
+      this.onended = null
+      this.onerror = null
+      audios.push(this)
+    }
+    play() { this.playCount++; return Promise.resolve() }
+    pause() { this.paused = true }
+    removeAttribute(name) { if (name === 'src') this.src = '' }
+    load() {}
+  }
+  return { created, revoked, audios }
+}
+
+test('httpFetch forwards only exact TTS endpoints and whitelisted fields with binary fidelity', async () => {
+  const audioBytes = new Uint8Array([0x49, 0x44, 0x33, 0, 1, 2, 3, 0xff, 0xfb, 0x90, 0x64])
+  const { services, calls } = await client(({ url }) => {
+    if (url === '/api/client/tts/synthesize') {
+      return new Response(audioBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg', 'OAI-Read-Aloud-Model': 'latest', 'Content-Length': String(audioBytes.length) },
+      })
+    }
+  })
+
+  const hostileHeaders = {
+    'Content-Type': 'application/json',
+    'X-OpenAI-Attach-Auth': '1',
+    Authorization: 'Bearer should-not-leak',
+    Cookie: 'session=secret',
+    Host: 'evil.example',
+    'OAI-Read-Aloud-Model': 'legacy',
+  }
+  const { response } = await services.httpFetch.fetch('r1', {
+    url: '/read-aloud/synthesize?format=mp3&evil=drop-me&token=bad',
+    method: 'POST',
+    headers: hostileHeaders,
+    body: '{"text":"你好世界","extra":"not-whitelisted"}',
+  })
+  assert.equal(response.status, 200)
+  assert.equal(response.headers['content-type'], 'audio/mpeg')
+  assert.equal(response.headers['oai-read-aloud-model'], 'latest')
+  assert.equal(response.headers['content-length'], String(audioBytes.length))
+  assert.equal(response.headers['set-cookie'], undefined)
+  const roundTrip = new Uint8Array(await new Response(response.body).arrayBuffer())
+  assert.deepEqual([...roundTrip], [...audioBytes])
+
+  const ttsCalls = () => calls.filter(c => c.url === '/api/client/tts/synthesize')
+  assert.equal(ttsCalls().length, 1)
+  const first = ttsCalls()[0]
+  assert.equal(first.method, 'POST')
+  assert.equal(first.credentials, 'same-origin')
+  assert.deepEqual(Object.keys(first.headers).map(k => k.toLowerCase()).sort(), ['content-type', 'x-codexrm-csrf'])
+  assert.equal(new Headers(first.headers).get('Content-Type'), 'application/json')
+  assert.equal(new Headers(first.headers).get('X-CodexRM-CSRF'), '1')
+  assert.equal(first.body.mode, 'read-aloud')
+  assert.equal(first.body.format, 'mp3')
+  assert.equal(first.body.text, '你好世界')
+  assert.equal(first.body.model, 'legacy') // mapped from whitelisted OAI-Read-Aloud-Model value, not raw header
+  const serializedFirst = JSON.stringify(first.body)
+  for (const forbidden of ['X-OpenAI-Attach-Auth', 'should-not-leak', 'Cookie', 'Host', 'evil', 'token', 'not-whitelisted', 'bad']) {
+    assert.ok(!serializedFirst.includes(forbidden), `leaked ${forbidden} in ${serializedFirst}`)
+  }
+
+  const urlsAndBodies = [
+    ['POST', 'https://chatgpt.com/backend-api/read-aloud/synthesize?format=opus', '{"message_parts":["甲","乙"]}', 'read-aloud'],
+    ['POST', '/backend-api/read-aloud/synthesize', '{"text":"relative backend-api"}', 'read-aloud'],
+    ['GET', 'https://chatgpt.com/backend-api/synthesize?conversation_id=c1&message_id=m1&format=aac&evil=1', null, 'legacy'],
+    ['GET', '/synthesize?conversation_id=c2&message_id=m2&format=webm', null, 'legacy'],
+    ['GET', '/backend-api/synthesize?conversation_id=c3&message_id=m3', null, 'legacy'],
+  ]
+  for (const [method, url, body, expectedMode] of urlsAndBodies) {
+    const { response: r } = await services.httpFetch.fetch('multi-' + ttsCalls().length, {
+      url, method, body, headers: { 'Content-Type': 'application/json', 'X-OpenAI-Attach-Auth': '1' },
+    })
+    const got = new Uint8Array(await new Response(r.body).arrayBuffer())
+    assert.deepEqual([...got], [...audioBytes])
+    const sent = ttsCalls().at(-1).body
+    assert.equal(sent.mode, expectedMode)
+    const allowedKeys = ['mode', 'format', 'text', 'messageParts', 'conversationId', 'messageId', 'model', 'deviceId']
+    for (const key of Object.keys(sent)) assert.ok(allowedKeys.includes(key), `unexpected key ${key}`)
+  }
+  assert.equal(ttsCalls()[1].body.format, 'opus')
+  assert.deepEqual(plain(ttsCalls()[1].body.messageParts), ['甲', '乙'])
+  assert.equal(ttsCalls()[2].body.text, 'relative backend-api')
+  const legacyOne = ttsCalls()[3].body
+  assert.deepEqual(plain(legacyOne), { mode: 'legacy', format: 'aac', conversationId: 'c1', messageId: 'm1' })
+  const legacyThree = ttsCalls()[5].body
+  assert.equal(legacyThree.conversationId, 'c3')
+  assert.equal(legacyThree.messageId, 'm3')
+
+  // Non-whitelist paths, wrong methods and foreign origins never reach nativeFetch or the TTS endpoint.
+  const before = calls.length
+  const rejected = [
+    ['POST', '/read-aloud/synthesize-evil'],
+    ['POST', '/backend-api/read-aloud/synthesize-evil'],
+    ['POST', '/read-aloud/synthesize/extra'],
+    ['POST', '/backend-api/anything'],
+    ['GET', '/read-aloud/synthesize?format=mp3'],
+    ['POST', '/synthesize'],
+    ['GET', '/synthesize-evil'],
+    ['POST', 'https://evil.example/read-aloud/synthesize'],
+    ['POST', '//evil.example/read-aloud/synthesize'],
+    ['POST', 'http://chatgpt.com.evil.example/backend-api/synthesize'],
+  ]
+  for (const [method, url] of rejected) {
+    const { response: r } = await services.httpFetch.fetch('reject', { url, method, body: '{"text":"nope"}' })
+    assert.ok(r && r.body)
+  }
+  assert.equal(calls.length, before, 'non-whitelist TTS-like paths must not call nativeFetch')
+
+  // Existing usage/account stubs remain untouched.
+  const usage = await services.httpFetch.fetch('u1', { url: 'https://chatgpt.com/backend-api/wham/usage' })
+  assert.equal(usage.response.status, 200)
+  assert.ok((await new Response(usage.response.body).json()).rate_limit.allowed)
+})
+
+test('httpFetch passes through real TTS error statuses and cancel aborts in-flight requests', async () => {
+  let currentStatus = 401
+  let inFlightSignal = null
+  const { services } = await client(({ url, signal }) => {
+    if (url !== '/api/client/tts/synthesize') return undefined
+    if (currentStatus === 0) {
+      inFlightSignal = signal
+      return new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true })
+      })
+    }
+    return Response.json({ ok: false, code: currentStatus === 401 ? 'TTS_NO_CHATGPT_AUTH' : 'TTS_ERR', error: 'upstream failed' }, { status: currentStatus })
+  })
+
+  for (const status of [401, 403, 404, 409, 422, 429]) {
+    currentStatus = status
+    const { response } = await services.httpFetch.fetch('err-' + status, {
+      url: '/read-aloud/synthesize?format=mp3', method: 'POST', body: '{"text":"hi"}',
+    })
+    assert.equal(response.status, status, `status ${status} must pass through unchanged`)
+    assert.match(response.headers['content-type'], /application\/json/)
+    const errBody = await new Response(response.body).json()
+    assert.equal(errBody.ok, false)
+    assert.equal(errBody.code, status === 401 ? 'TTS_NO_CHATGPT_AUTH' : 'TTS_ERR')
+  }
+
+  currentStatus = 0
+  const pending = services.httpFetch.fetch('cancel-me', { url: '/read-aloud/synthesize?format=mp3', method: 'POST', body: '{"text":"hi"}' })
+  await flushAsync(1)
+  assert.ok(inFlightSignal, 'in-flight TTS request started')
+  assert.equal(inFlightSignal.aborted, false)
+  await services.httpFetch.cancel('cancel-me')
+  assert.equal(inFlightSignal.aborted, true)
+  const cancelledResult = await pending
+  assert.notEqual(cancelledResult.response.status, 200)
+})
+
+test('CodexRM.tts status and synthesize use only same-origin APIs and whitelist JSON fields', async () => {
+  const audioBytes = new Uint8Array([1, 2, 3, 4, 5])
+  let failNext = false
+  const { context, calls } = await client(({ url }) => {
+    if (url.startsWith('/api/client/tts/status')) {
+      return { ok: true, available: true, mode: 'chatgpt', reason: '', message: '' }
+    }
+    if (url === '/api/client/tts/synthesize') {
+      if (failNext) return Response.json({ ok: false, code: 'TTS_NO_CHATGPT_AUTH', error: '未登录 ChatGPT 官方账号' }, { status: 409 })
+      return new Response(audioBytes, { status: 200, headers: { 'Content-Type': 'audio/mpeg', 'OAI-Read-Aloud-Model': 'legacy' } })
+    }
+  })
+
+  const st = await context.CodexRM.tts.status('dev 1')
+  assert.deepEqual(plain(st), { ok: true, available: true, mode: 'chatgpt', reason: '', message: '', status: 200 })
+  const statusCall = calls.at(-1)
+  assert.equal(statusCall.url, '/api/client/tts/status?deviceId=dev%201')
+  assert.equal(statusCall.credentials, 'same-origin')
+
+  const ctrl = new AbortController()
+  const res = await context.CodexRM.tts.synthesize({
+    text: '官方朗读文本', format: 'mp3', model: 'latest', signal: ctrl.signal,
+    url: 'https://evil.invalid', headers: { Authorization: 'Bearer x' }, cookie: 'a=b',
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.status, 200)
+  assert.equal(res.contentType, 'audio/mpeg')
+  assert.equal(res.model, 'legacy')
+  assert.equal(res.blob.size, audioBytes.length)
+  const synthCall = calls.at(-1)
+  assert.equal(synthCall.url, '/api/client/tts/synthesize')
+  assert.equal(synthCall.method, 'POST')
+  assert.equal(synthCall.credentials, 'same-origin')
+  assert.equal(new Headers(synthCall.headers).get('X-CodexRM-CSRF'), '1')
+  assert.deepEqual(plain(synthCall.body), { mode: 'read-aloud', format: 'mp3', model: 'latest', text: '官方朗读文本' })
+  assert.equal(synthCall.signal, ctrl.signal)
+
+  failNext = true
+  const err = await context.CodexRM.tts.synthesize({ text: 'fail' })
+  assert.deepEqual(plain(err), {
+    ok: false, status: 409, contentType: 'application/json', model: '', code: 'TTS_NO_CHATGPT_AUTH', error: '未登录 ChatGPT 官方账号',
+  })
+})
+
+test('reply speech defaults to official TTS, plays sequential audio blobs and revokes URLs', async () => {
+  const audioBytes = new Uint8Array([0x49, 0x44, 0x33, 9, 8, 7])
+  const { context, calls, dock, change, open } = await mountedOverlay(({ url }) => url === '/api/client/tts/synthesize'
+    ? new Response(audioBytes, { status: 200, headers: { 'Content-Type': 'audio/mpeg', 'OAI-Read-Aloud-Model': 'latest' } })
+    : undefined)
+  const spoken = mockSpeech(context)
+  const media = mockAudioElements(context)
+  assert.equal(vm.runInContext('speechPrefs.engine', context), 'official')
+
+  open('settings')
+  change('speechRate', { value: '1.5' })
+  const text = '一'.repeat(230) + '。' + '二'.repeat(30)
+  assert.equal(context.CodexRM.speakText(text), true)
+  assert.match(dock.innerHTML, /停止朗读/)
+  await flushAsync()
+
+  const ttsCalls = () => calls.filter(c => c.url === '/api/client/tts/synthesize')
+  assert.equal(ttsCalls().length, 1, 'second segment must wait until first audio finishes')
+  assert.equal(media.audios.length, 1)
+  assert.equal(media.audios[0].src, media.created[0].url)
+  assert.match(media.audios[0].src, /^blob:/)
+  assert.equal(media.audios[0].playbackRate, 1.5)
+  assert.equal(media.audios[0].playCount, 1)
+  assert.equal(spoken.length, 0, 'official mode must never use speechSynthesis')
+  assert.equal(ttsCalls()[0].body.text, '一'.repeat(230) + '。')
+  assert.equal(ttsCalls()[0].body.format, 'mp3')
+  assert.equal(ttsCalls()[0].body.mode, 'read-aloud')
+  assert.equal(ttsCalls()[0].credentials, 'same-origin')
+  assert.equal(new Headers(ttsCalls()[0].headers).get('X-CodexRM-CSRF'), '1')
+
+  media.audios[0].onended()
+  assert.deepEqual(media.revoked, [media.created[0].url], 'first objectURL revoked on ended')
+  await flushAsync()
+  assert.equal(ttsCalls().length, 2)
+  assert.equal(ttsCalls()[1].body.text, '二'.repeat(30))
+  assert.equal(ttsCalls()[0].body.model, undefined)
+  assert.equal(ttsCalls()[1].body.model, 'latest')
+  assert.equal(media.audios.length, 2)
+  assert.equal(media.audios[1].src, media.created[1].url)
+
+  media.audios[1].onended()
+  await flushAsync()
+  assert.deepEqual(media.revoked, [media.created[0].url, media.created[1].url])
+  assert.equal(vm.runInContext('speechJob', context), null)
+  assert.doesNotMatch(dock.innerHTML, /停止朗读/)
+  assert.equal(spoken.length, 0)
+})
+
+test('official TTS missing auth reports Chinese error and only falls back on explicit user action', async () => {
+  const { context, calls, root, ui, saved } = await mountedOverlay(({ url }) => url === '/api/client/tts/synthesize'
+    ? Response.json({ ok: false, code: 'TTS_NO_CHATGPT_AUTH', error: '当前配对电脑未登录 ChatGPT 官方账号' }, { status: 409 })
+    : undefined)
+  const spoken = mockSpeech(context)
+  const media = mockAudioElements(context)
+
+  assert.equal(context.CodexRM.speakText('测试回复内容'), true)
+  await flushAsync()
+  assert.equal(vm.runInContext('speechJob', context), null)
+  assert.equal(spoken.length, 0, 'must not silently fall back to speechSynthesis on TTS_NO_CHATGPT_AUTH')
+  assert.equal(media.audios.length, 0)
+  const toastItem = ui.STATE.ui.toasts[0]
+  assert.match(toastItem.body, /当前配对电脑未登录 ChatGPT 官方账号/)
+  assert.equal(toastItem.action, 'speech-system-fallback')
+  const toastStack = root.querySelector('#crm-toast-stack')
+  assert.match(toastStack.innerHTML, /本次使用系统离线语音/)
+  assert.match(toastStack.innerHTML, /data-toast-action="speech-system-fallback"/)
+  assert.ok(calls.some(c => c.url === '/api/client/tts/synthesize'))
+
+  // Explicitly click the "本次使用系统离线语音" button inside the toast.
+  const toastId = toastItem.id
+  vm.runInContext(`onToastClick({
+    target: { closest: sel => sel === '[data-toast-id]' ? { dataset: { toastId: ${JSON.stringify(toastId)} } } : { dataset: { toastAction: 'speech-system-fallback' } } },
+    stopPropagation() {},
+  })`, context)
+  assert.equal(spoken.length, 1, 'explicit fallback button starts system speech')
+  assert.equal(spoken[0].text, '测试回复内容')
+  assert.equal(spoken[0].voice.localService, true)
+  assert.equal(vm.runInContext('speechPrefs.engine', context), 'official')
+  const persisted = saved.get('codexrm:replySpeech')
+  if (persisted) assert.notEqual(JSON.parse(persisted).engine, 'system')
+})
+
+test('official TTS stop and Escape abort unfinished requests and revoke active object URLs', async () => {
+  const audioBytes = new Uint8Array([1, 2, 3])
+  let hang = true
+  const { context, calls } = await mountedOverlay(({ url, signal }) => {
+    if (url !== '/api/client/tts/synthesize') return undefined
+    if (hang) {
+      return new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true })
+      })
+    }
+    return new Response(audioBytes, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } })
+  })
+  const spoken = mockSpeech(context)
+  const media = mockAudioElements(context)
+
+  assert.equal(context.CodexRM.speakText('等待中的请求'), true)
+  await flushAsync()
+  const pendingCall = calls.find(c => c.url === '/api/client/tts/synthesize')
+  assert.ok(pendingCall?.signal, 'synthesize request carries an AbortSignal')
+  assert.equal(pendingCall.signal.aborted, false)
+
+  context.dispatchEvent({ type: 'keydown', key: 'Escape' })
+  assert.equal(pendingCall.signal.aborted, true, 'Escape aborts in-flight request signal')
+  assert.equal(vm.runInContext('speechJob', context), null)
+  await flushAsync()
+  assert.equal(media.audios.length, 0)
+  assert.equal(spoken.length, 0)
+
+  hang = false
+  context.dispatchEvent({ type: 'keydown', key: 'Escape' })
+  assert.equal(context.CodexRM.speakText('正在播放的段落'), true)
+  await flushAsync()
+  assert.equal(media.audios.length, 1)
+  assert.equal(media.created.length, 1)
+  context.CodexRM.stopSpeech()
+  assert.equal(media.audios[0].paused, true)
+  assert.deepEqual(media.revoked, [media.created[0].url])
+  assert.equal(vm.runInContext('speechJob', context), null)
+  assert.equal(spoken.length, 0)
 })
 
 async function cameraOverlay() {
