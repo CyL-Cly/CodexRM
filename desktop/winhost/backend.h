@@ -89,14 +89,17 @@ public:
 
     void start(const Options& opt, const wstring& stateDir) {
         wstring exe = opt.backend.empty() ? binaryDir() + L"\\codexrm-agent.exe" : opt.backend;
-        wstring command = quoteArg(exe) + L" --desktop-host";
+        // Pure remote client mode: never launches local Codex or local Agent on this PC.
+        wstring command = quoteArg(exe) + L" --remote-client";
         if (opt.backend.empty() && !opt.mock) {
             const auto root = desktopInstallRoot(parent(exe));
             if (!root.empty() && standaloneAgentAbsent()) command += L" --update-dir " + quoteArg(root);
         }
-        if (opt.mock) command += L" --desktop-mock";
-        if (!opt.webDir.empty()) command += L" --desktop-web-dir " + quoteArg(opt.webDir);
-        if (!opt.config.empty()) command += L" --config " + quoteArg(opt.config);
+        const wstring dataRoot = !opt.userData.empty() ? opt.userData : dataDir();
+        command += L" --client-data-dir " + quoteArg(dataRoot);
+        command += L" --client-state-dir " + quoteArg(stateDir);
+        wstring web = opt.webDir.empty() ? binaryDir() + L"\\webview" : opt.webDir;
+        command += L" --client-web-dir " + quoteArg(web);
 
         job_.reset(CreateJobObjectW(nullptr, nullptr));
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};

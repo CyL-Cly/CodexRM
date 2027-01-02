@@ -79,6 +79,7 @@ class Desktop {
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> web;
     std::deque<Json> pending;
+    wstring pendingPairLink;
 
     int scale(int n) const { return MulDiv(n, GetDpiForWindow(hwnd), 96); }
     COLORREF background() const { return dark ? darkColor : lightColor; }
@@ -176,12 +177,14 @@ class Desktop {
         if (!cmd) return;
         if (cmd == shell::Tray::quit) { quit(); return; }
         auto thread = event == NIN_BALLOONUSERCLICK ? tray.takeThread() : string{};
+        auto devId = event == NIN_BALLOONUSERCLICK ? tray.takeDevice() : string{};
         show();
         const char* action = cmd == shell::Tray::newThread ? "new-thread" :
                              cmd == shell::Tray::transfers ? "transfers" :
                              cmd == shell::Tray::settings ? "settings" : "show";
         Obj data{{"action", action}};
         if (!thread.empty()) data["threadId"] = std::move(thread);
+        if (!devId.empty()) data["deviceId"] = std::move(devId);
         push("tray:action", std::move(data));
     }
     void quit() {
@@ -226,6 +229,7 @@ class Desktop {
 
     Json action(std::string_view name, const Json& p) {
         if (name == "window:minimize") ShowWindow(hwnd, SW_MINIMIZE);
+        else if (name == "window:show") { show(); }
         else if (name == "window:toggleMaximize") {
             ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
             return Obj{{"maximized", zoomed()}};
@@ -255,6 +259,8 @@ class Desktop {
             toTray = p["enabled"].boolean();
         } else if (name == "dialog:pickFolder" || name == "dialog:pickFiles") {
             return shell::pick(hwnd, p, name == "dialog:pickFolder");
+        } else if (name == "dialog:saveFile") {
+            return shell::pickSave(hwnd, p);
         } else if (name == "shell:openExternal") {
             if (!shell::external(hwnd, wide(p["url"].str()))) throw std::runtime_error("URL blocked or unavailable");
         } else if (name == "shell:openPath" || name == "shell:revealPath") {
@@ -336,6 +342,10 @@ class Desktop {
             [this](auto*, auto* args) {
                 BOOL success = FALSE;
                 pageLoaded = SUCCEEDED(args->get_IsSuccess(&success)) && success;
+                if (pageLoaded && !pendingPairLink.empty()) {
+                    push("deep:link", {{"input", utf8(pendingPairLink)}});
+                    pendingPairLink.clear();
+                }
                 return S_OK;
             }), &token);
         if (FAILED(hr)) return false;
@@ -489,7 +499,7 @@ class Desktop {
             break;
         case WM_TIMER:
             if (quitting) return 0;
-            if (wp == smokeTimer) fail("Frontend smoke report timed out (25s)");
+            if (wp == smokeTimer) fail("Frontend smoke report timed out (60s)");
             if (wp == backendTimer && page.url.empty()) {
                 auto url = backend.poll();
                 if (!url.empty()) {
@@ -526,7 +536,7 @@ class Desktop {
         catch (const std::exception& e) { self->fail(e.what()); return 0; }
     }
 public:
-    Desktop(const Options& o, const Runtime& r) : opt(o), runtime(r) {}
+    Desktop(const Options& o, const Runtime& r) : opt(o), runtime(r), pendingPairLink(o.pairLink) {}
     ~Desktop() {
         quitting = true;
         tray.remove();
@@ -562,7 +572,7 @@ public:
         }
         if (!opt.noTray) tray.add(hwnd, icon);
         if (!opt.hidden || !tray.active() || !opt.report.empty()) show();
-        if (!opt.report.empty() && !SetTimer(hwnd, smokeTimer, 25000, nullptr))
+        if (!opt.report.empty() && !SetTimer(hwnd, smokeTimer, 60000, nullptr))
             throw std::runtime_error("Cannot start smoke timer");
         if (opt.url.empty()) {
             backend.start(opt, opt.stateDir());

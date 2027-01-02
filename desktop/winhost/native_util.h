@@ -66,10 +66,19 @@ inline wstring binaryDir() {
     return parent(path);
 }
 inline wstring dataDir() {
+    DWORD n = GetEnvironmentVariableW(L"CODEXRM_CLIENT_DATA_DIR", nullptr, 0);
+    if (n > 1) {
+        wstring v(n, 0);
+        DWORD r = GetEnvironmentVariableW(L"CODEXRM_CLIENT_DATA_DIR", v.data(), n);
+        if (r && r < n) {
+            v.resize(r);
+            return absolute(v);
+        }
+    }
     TaskString path;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &path.p)))
         throw std::runtime_error("Cannot locate LocalAppData");
-    return path.get() + L"\\CodexRM-Desktop";
+    return path.get() + L"\\CodexRM-Client";
 }
 inline bool ensureDir(const wstring& path) {
     int result = SHCreateDirectoryExW(nullptr, path.c_str(), nullptr);
@@ -102,12 +111,13 @@ inline Json readPlacement(const wstring& path) {
 }
 
 struct Options {
-    wstring backend, webDir, userData, config, report, url;
+    wstring backend, webDir, userData, config, report, url, pairLink;
     bool mock = false, devtools = false, noTray = false, hidden = false, multi = false, version = false;
 
     void parse(int argc, LPWSTR* argv) {
         for (int i = 1; i < argc; ++i) {
             wstring flag = argv[i];
+            if (flag.rfind(L"codexrm://", 0) == 0 || flag.rfind(L"CODEXRM://", 0) == 0) { pairLink = flag; continue; }
             if (flag == L"--mock") mock = true;
             else if (flag == L"--no-tray") noTray = true;
             else if (flag == L"--devtools") devtools = true;
@@ -122,6 +132,7 @@ struct Options {
                 else if (flag == L"--config") config = absolute(argv[i]);
                 else if (flag == L"--smoke-test") report = absolute(argv[i]);
                 else if (flag == L"--url") url = argv[i];
+                else if (flag == L"--pair-link") pairLink = argv[i];
                 else throw std::invalid_argument("Unknown option");
             }
         }
@@ -177,6 +188,7 @@ struct Destination {
         return !file.empty() && filePath(candidate) == file;
     }
     bool allowsFrame(const wstring& candidate) const {
-        return candidate == L"about:srcdoc" || candidate == L"about:blank" || allows(candidate);
+        return candidate == L"about:srcdoc" || candidate == L"about:blank" || allows(candidate) ||
+               (!origin.empty() && candidate.rfind(L"blob:" + origin + L"/", 0) == 0);
     }
 };

@@ -29,7 +29,7 @@ VersionInfoVersion={#AppVersion}
 VersionInfoProductName=CodexRM Desktop
 VersionInfoDescription=CodexRM Desktop Setup
 OutputBaseFilename=CodexRM-Desktop-Setup
-Compression=lzma2
+Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern dynamic
 CloseApplications=yes
@@ -59,6 +59,7 @@ chinesesimplified.CloseDesktop=请先退出 CodexRM Desktop，然后重试。
 Source: "{#DesktopDir}\CodexRM.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "{#DesktopDir}\codexrm-agent.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "{#DesktopDir}\WebView2Loader.dll"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "{#DesktopDir}\webview\*"; DestDir: "{app}\bin\webview"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{userprograms}\CodexRM"; Filename: "{app}\bin\CodexRM.exe"; WorkingDir: "{app}"
@@ -67,16 +68,18 @@ Name: "{userdesktop}\CodexRM Desktop"; Filename: "{app}\bin\CodexRM.exe"; Workin
 [Registry]
 Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "CodexRM.Desktop"; ValueData: """{app}\bin\CodexRM.exe"" --hidden-start"; Flags: uninsdeletevalue; Tasks: autostart
 Root: HKCU; Subkey: "{#RunKey}"; ValueName: "CodexRM.Desktop"; Flags: deletevalue; Tasks: not autostart
+Root: HKCU; Subkey: "Software\Classes\codexrm"; ValueType: string; ValueName: ""; ValueData: "URL:CodexRM Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\codexrm"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\codexrm\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\bin\CodexRM.exe,0"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\codexrm\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\bin\CodexRM.exe"" ""%1"""; Flags: uninsdeletekey
 
 [InstallDelete]
 Type: files; Name: "{userdesktop}\CodexRM Desktop.lnk"; Tasks: not desktopicon; Check: IsDesktopUpgrade
+Type: filesandordirs; Name: "{app}\bin\webview"
 
 [UninstallDelete]
-Type: files; Name: "{localappdata}\CodexRM-Desktop\.state\window.json"
-Type: files; Name: "{localappdata}\CodexRM-Desktop\.state\desktop-backend.log"
-Type: dirifempty; Name: "{localappdata}\CodexRM-Desktop\.state"
-Type: dirifempty; Name: "{localappdata}\CodexRM-Desktop\WebView2"
-Type: dirifempty; Name: "{localappdata}\CodexRM-Desktop"
+Type: filesandordirs; Name: "{localappdata}\CodexRM-Client"
+Type: filesandordirs; Name: "{app}\bin\webview"
 Type: dirifempty; Name: "{app}\bin"
 
 [Run]
@@ -175,11 +178,26 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  I: Integer;
+  AppDir, ClientDataDir: String;
 begin
-  { On reinstall Inno may no longer own the existing uninstall directory.
-    Both operations run after log removal and only remove empty directories. }
+  { Remove all remaining files, WebView2 runtime caches, and empty directories after
+    log removal so uninstall leaves zero files and zero empty directories behind. }
   if CurUninstallStep = usPostUninstall then begin
     RemoveDir(ExpandConstant('{app}\.desktop-uninstall'));
-    RemoveDir(ExpandConstant('{app}'));
+    AppDir := ExpandConstant('{app}');
+    ClientDataDir := ExpandConstant('{localappdata}\CodexRM-Client');
+    for I := 1 to 12 do begin
+      if DirExists(ClientDataDir) then
+        DelTree(ClientDataDir, True, True, True);
+      if DirExists(AppDir) then
+        DelTree(AppDir, True, True, True);
+      if (not DirExists(ClientDataDir)) and (not DirExists(AppDir)) then
+        Break;
+      Sleep(500);
+    end;
+    RemoveDir(ClientDataDir);
+    RemoveDir(AppDir);
   end;
 end;

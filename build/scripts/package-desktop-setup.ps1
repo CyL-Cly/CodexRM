@@ -23,6 +23,11 @@ foreach ($binary in @($hostExe, $agent, (Join-Path $InputDir 'WebView2Loader.dll
     if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Missing $binary. Run build-desktop.ps1 first." }
     if ($binary -ieq $OutputPath) { throw 'Setup output must not overwrite an input file.' }
 }
+foreach ($asset in @('webview\index.html', 'webview\codexrm\capnweb-iife.js', 'webview\codexrm\preload-shim.js', 'webview\codexrm\overlay.js', 'webview\codexrm\overlay.css')) {
+    if (!(Test-Path -LiteralPath (Join-Path $InputDir $asset) -PathType Leaf)) {
+        throw "Missing staged asset $asset in $InputDir. Run build-desktop.ps1 first."
+    }
+}
 if (!$SkipUpdateOrigin) {
     $origin = Resolve-DesktopUpdateOrigin $UpdateOrigin
     Assert-ReleaseOriginEmbedded $agent $origin

@@ -3,7 +3,11 @@ param(
     [string]$SdkDir,
     [string]$GoExe,
     [string]$UpdateOrigin,
-    [switch]$SkipUpdateOrigin
+    [switch]$SkipUpdateOrigin,
+    [string]$CodexAsar,
+    [string]$WebviewDir,
+    [string]$NodeExe,
+    [switch]$SkipWebviewExtract
 )
 $ErrorActionPreference = 'Stop'
 $buildRoot = Split-Path -Parent $PSScriptRoot
@@ -100,3 +104,34 @@ try {
 if ($origin) { Assert-ReleaseOriginEmbedded $agent $origin }
 $version = (Get-CodexRMBinaryVersion $agent).versionName
 & (Join-Path $root 'desktop\winhost\build.ps1') -OutputDir $OutputDir -SdkDir $SdkDir -Version $version
+
+if (!$SkipWebviewExtract) {
+    if (!$NodeExe) {
+        $nodeCmd = Get-Command 'node.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($nodeCmd) { $NodeExe = $nodeCmd.Source }
+        elseif (Test-Path -LiteralPath 'D:\Program Files\nodejs\node.exe' -PathType Leaf) { $NodeExe = 'D:\Program Files\nodejs\node.exe' }
+        else { throw 'Node.js runtime unavailable. Pass -NodeExe to extract Codex webview assets.' }
+    }
+    if (!$WebviewDir) { $WebviewDir = Join-Path $OutputDir 'webview' }
+    $WebviewDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WebviewDir)
+    if (Test-Path -LiteralPath $WebviewDir) {
+        $safeParent = [IO.Path]::GetFullPath((Join-Path $root 'build')) + [IO.Path]::DirectorySeparatorChar
+        $fullTarget = [IO.Path]::GetFullPath($WebviewDir)
+        if (!$fullTarget.StartsWith($safeParent, [StringComparison]::OrdinalIgnoreCase) -and
+            $fullTarget -ne [IO.Path]::GetFullPath((Join-Path $OutputDir 'webview'))) {
+            throw "Refusing to clean unexpected WebviewDir outside build tree: $WebviewDir"
+        }
+        Remove-Item -LiteralPath $fullTarget -Recurse -Force
+    }
+    $extractScript = Join-Path $root 'desktop\scripts\extract-codex-app.mjs'
+    $extractArgs = @($extractScript, '--out', $WebviewDir)
+    if ($CodexAsar) { $extractArgs += @('--asar', $CodexAsar) }
+    & $NodeExe @extractArgs
+    if ($LASTEXITCODE) { throw "Codex webview extraction failed ($LASTEXITCODE)." }
+}
+foreach ($required in @('index.html', 'codexrm\capnweb-iife.js', 'codexrm\preload-shim.js', 'codexrm\overlay.js', 'codexrm\overlay.css')) {
+    $checkBase = if ($WebviewDir) { $WebviewDir } else { Join-Path $OutputDir 'webview' }
+    if (!(Test-Path -LiteralPath (Join-Path $checkBase $required) -PathType Leaf)) {
+        throw "Desktop webview staging is missing $required. Run build-desktop.ps1 without -SkipWebviewExtract."
+    }
+}

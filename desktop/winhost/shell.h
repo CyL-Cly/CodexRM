@@ -48,6 +48,42 @@ inline Json pick(HWND owner, const Json& payload, bool folder) {
     return Obj{{"paths", std::move(paths)}};
 }
 
+inline Json pickSave(HWND owner, const Json& payload) {
+    ComPtr<IFileSaveDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IFileSaveDialog, reinterpret_cast<void**>(dialog.GetAddressOf()))))
+        throw std::runtime_error("Cannot create save file dialog");
+    FILEOPENDIALOGOPTIONS flags{};
+    dialog->GetOptions(&flags);
+    flags |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_OVERWRITEPROMPT;
+    if (FAILED(dialog->SetOptions(flags))) throw std::runtime_error("Invalid save dialog options");
+    auto title = wide(payload["title"].str());
+    if (!title.empty()) dialog->SetTitle(title.c_str());
+    auto defName = wide(payload["defaultName"].str());
+    if (defName.empty()) defName = L"download.bin";
+    dialog->SetFileName(defName.c_str());
+    auto initial = wide(payload["defaultPath"].str());
+    if (!initial.empty()) {
+        ComPtr<IShellItem> item;
+        if (SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(), nullptr, IID_IShellItem,
+                                                  reinterpret_cast<void**>(item.GetAddressOf()))))
+            dialog->SetFolder(item.Get());
+    }
+    Json pathValue;
+    HRESULT result = dialog->Show(owner);
+    if (SUCCEEDED(result)) {
+        ComPtr<IShellItem> item;
+        TaskString path;
+        if (FAILED(dialog->GetResult(item.GetAddressOf())) ||
+            FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path.p)))
+            throw std::runtime_error("Cannot read save path");
+        pathValue = utf8(path.get());
+    } else if (result != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        throw std::runtime_error("Save file dialog failed");
+    }
+    return Obj{{"path", std::move(pathValue)}};
+}
+
 inline bool open(HWND owner, const wstring& value) {
     SHELLEXECUTEINFOW info{};
     info.cbSize = sizeof info;
@@ -96,6 +132,7 @@ class Tray {
     bool active_ = false;
     wstring tip_ = L"CodexRM";
     string thread_;
+    string device_;
 public:
     static constexpr UINT message = WM_APP + 1;
     static constexpr UINT show = 1, newThread = 2, transfers = 3, settings = 4, quit = 5;
@@ -115,6 +152,7 @@ public:
         if (active_) Shell_NotifyIconW(NIM_DELETE, &data_);
         active_ = false;
         thread_.clear();
+        device_.clear();
     }
     void update(const Json& p) {
         tip_ = trayTooltip(p);
@@ -130,9 +168,11 @@ public:
         StringCchCopyW(data_.szInfo, ARRAYSIZE(data_.szInfo), wide(p["body"].str()).c_str());
         if (!Shell_NotifyIconW(NIM_MODIFY, &data_)) return false;
         thread_ = p["threadId"].str();
+        device_ = p["deviceId"].str();
         return true;
     }
     string takeThread() { return std::exchange(thread_, {}); }
+    string takeDevice() { return std::exchange(device_, {}); }
     UINT menu() const {
         HMENU menu = CreatePopupMenu();
         if (!menu) return 0;
