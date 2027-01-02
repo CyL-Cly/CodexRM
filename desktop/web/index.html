@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>CodexRM Desktop</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./tokens.css">
+  <link rel="stylesheet" href="./styles.css">
+  <script>
+    window.startupErrors = []
+    addEventListener('error', () => window.startupErrors.push('JavaScript error'))
+    addEventListener('unhandledrejection', () => window.startupErrors.push('Unhandled rejection'))
+    try {
+      const theme = localStorage.getItem('crm.theme')
+      if (['light','dark'].includes(theme)) document.documentElement.dataset.theme = theme
+    } catch {}
+  </script>
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <div id="splash" role="status">
+    <svg width="68" height="68" viewBox="0 0 64 64" aria-hidden="true">
+      <path fill="#4f8cff" d="M32 2 58 17v11L32 13 16 22v20l16 9 10-6 10 6-20 11L6 47V17z"/>
+      <path fill="#22d3ee" d="M6 17 32 2l9.5 5.5L16 22v11L6 39z"/>
+      <path fill="#6671f5" d="m24 27 9-5 25 14v11l-10-6-8 5-9-5 8-5z"/>
+      <path fill="#329cf3" d="m24 27 9-5 15 8.5-9 5.5z"/>
+    </svg>
+    <strong>CodexRM</strong><div class="shimmer"></div>
+  </div>
+  <header id="titlebar" data-webview-drag></header>
+  <div id="layout">
+    <aside id="sidebar">
+      <div id="sidebar-top"></div>
+      <div id="tree" class="scroll"></div>
+      <div id="hub"></div>
+      <div class="resize" data-resize="left" role="separator" aria-orientation="vertical" tabindex="0"></div>
+    </aside>
+    <button id="shade" data-action="dismiss" aria-label="关闭"></button>
+    <main>
+      <div id="banner" role="alert" hidden></div>
+      <div id="conversation" class="scroll">
+        <section id="hero"></section>
+        <section id="transcript" role="log" aria-live="polite"></section>
+        <section id="requests"></section>
+      </div>
+      <button id="jump" data-action="latest" hidden></button>
+      <footer id="dock">
+        <div id="composer">
+          <div id="attachments"></div>
+          <textarea id="prompt" rows="1" dir="auto" spellcheck="false"></textarea>
+          <input id="upload" type="file" multiple hidden>
+          <div id="toolbar"></div>
+        </div>
+        <div id="hint"></div>
+      </footer>
+    </main>
+    <aside id="inspector" hidden>
+      <div class="resize" data-resize="right" role="separator" aria-orientation="vertical" tabindex="0"></div>
+      <div id="tabs"></div>
+      <div id="inspection" class="scroll"></div>
+    </aside>
+  </div>
+  <dialog id="settings"></dialog>
+  <dialog id="palette"></dialog>
+  <dialog id="confirm"></dialog>
+  <dialog id="picker"></dialog>
+  <div id="popover" popover="auto"></div>
+  <div id="toasts" role="status" aria-live="polite"></div>
+</body>
+</html>

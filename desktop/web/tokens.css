@@ -1,0 +1,42 @@
+@import url("./assets/reference-tokens.css") layer(reference);
+
+:root {
+  font-family: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  --left: 260px;
+  --right: 392px;
+  --fast: var(--crm-transition-duration-basic) var(--crm-ease-out);
+  --enter: var(--crm-transition-duration-moderate) var(--crm-ease-enter-snappy);
+  --radius: var(--crm-radius-lg);
+  --card: var(--crm-radius-xl);
+  --edge: clamp(16px, 4.2cqw, 48px);
+  --max: 820px;
+  --accent: light-dark(#2563eb, #4f8cff);
+  --cyan: light-dark(#0783aa, #22d3ee);
+  --indigo: light-dark(#6954d9, #aaa1ff);
+  --link: light-dark(#235adc, #80b0ff);
+  --ink: light-dark(#1b2333, #e9eef7);
+  --soft: light-dark(#465368, #bbc6d8);
+  --muted: light-dark(#596579, #91a0b7);
+  --crm-canvas: light-dark(#fdfdfc, #141820);
+  --crm-rail: light-dark(#f2f4f8, #10141b);
+  --surface: light-dark(#fff, #1c222e);
+  --raised: light-dark(#fff, #222937);
+  --subtle: light-dark(#f6f7fa, #191f2a);
+  --line: light-dark(#e1e5ed, #2d3544);
+  --border: light-dark(#d3dae5, #3b4659);
+  --crm-thumb: light-dark(#c9d0dc, #394355);
+  --crm-thumb-hover: light-dark(#aeb8c9, #536078);
+  --hover: color-mix(in srgb, var(--muted) 12%, transparent);
+  --selected: color-mix(in srgb, var(--accent) 11%, transparent);
+  --red: light-dark(#c33245, #ff8494);
+  --amber: light-dark(#a66609, #ffbf61);
+  --green: light-dark(#117855, #54d5a6);
+  --shadow: 0 12px 48px light-dark(#24345612, #0003), 0 2px 6px light-dark(#3e547609, #0002);
+  --float: 0 16px 48px #05133321, 0 3px 12px #0513330c;
+  color-scheme: light;
+}
+:root[data-theme="dark"] { color-scheme: dark }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { color-scheme: dark }
+}

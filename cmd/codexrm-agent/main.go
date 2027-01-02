@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -18,6 +19,7 @@ import (
 	"github.com/CyL-Cly/CodexRM/internal/agenthost"
 	"github.com/CyL-Cly/CodexRM/internal/clientconfig"
 	"github.com/CyL-Cly/CodexRM/internal/desktop"
+	"github.com/CyL-Cly/CodexRM/internal/desktopapp"
 	"github.com/CyL-Cly/CodexRM/internal/installation"
 	"github.com/CyL-Cly/CodexRM/internal/release"
 	"github.com/CyL-Cly/CodexRM/internal/tray"
@@ -103,7 +105,25 @@ func main() {
 	uninstallDir := flag.String("uninstall-dir", "", "internal: uninstall using a temporary helper")
 	wxInstallHelper := flag.Bool("wx-install-helper", false, "install signed Docker Engine and Compose packages on Linux")
 	sendToPhone := flag.String("send-to-phone", "", "stage a local file for a paired Android phone")
+	desktopHost := flag.Bool("desktop-host", false, "run the loopback desktop backend until stdin closes")
+	desktopMock := flag.Bool("desktop-mock", false, "use the desktop mock app-server")
+	desktopWeb := flag.String("desktop-web-dir", "", "desktop frontend directory")
+	desktopPort := flag.Int("desktop-port", 0, "desktop loopback port (0 selects a free port)")
 	flag.Parse()
+	if *desktopHost {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		go func() { _, _ = io.Copy(io.Discard, os.Stdin); cancel() }()
+		log.SetOutput(os.Stderr)
+		err := desktopapp.Run(ctx, desktopapp.Options{
+			ConfigPath: *configPath, CodexPath: *codexPath, Cwd: *cwd, Name: *name, DataDir: *dataDir, Server: *serverURL,
+			InstallDir: *updateDir, Mock: *desktopMock, WebDir: *desktopWeb, Port: *desktopPort, Stdout: os.Stdout,
+		})
+		cancel()
+		if err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	if *loopbackSettings && *lanSettings {
 		log.Fatal("--loopback-settings and --lan-settings are mutually exclusive")
 	}

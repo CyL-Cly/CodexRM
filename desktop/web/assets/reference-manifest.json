@@ -1,0 +1,62 @@
+{
+  "reference": "Codex desktop 26.1218.14179.0",
+  "attribution": "UI sounds adapted from the local application. Original rights remain with their respective owners.",
+  "stylesheet": {
+    "source": "webview.asar/webview/assets/c1686baad7bb.css",
+    "metrics": [
+      "spacing",
+      "radius-sm-base",
+      "radius-md-base",
+      "radius-lg-base",
+      "radius-xl-base",
+      "radius-2xl-base",
+      "radius-3xl-base",
+      "radius-full",
+      "ease-out",
+      "ease-in-out",
+      "ease-enter-snappy",
+      "transition-duration-basic",
+      "transition-duration-moderate",
+      "loading-shimmer-default-duration",
+      "radius-token-composer-single-line",
+      "spacing-token-button-composer",
+      "spacing-nav-row-gap",
+      "spacing-menu-row-content"
+    ],
+    "remappedRoles": {
+      "color-token-main-surface-primary": "canvas",
+      "color-surface-secondary": "rail",
+      "color-token-scrollbar-slider-background": "thumb",
+      "color-token-scrollbar-slider-hover-background": "thumb-hover",
+      "color-token-scrollbar-slider-active-background": "thumb-hover"
+    },
+    "output": "reference-tokens.css"
+  },
+  "brandingAssetsCopied": false,
+  "fontsCopied": false,
+  "bundleCopied": false,
+  "audioFormat": "PCM 16-bit 48000 Hz mono",
+  "audio": [
+    {
+      "source": "webview.asar/webview/assets/start.e9857bd838.wav",
+      "path": "audio/start.wav",
+      "bytes": 133966
+    },
+    {
+      "source": "webview.asar/webview/assets/done.d76e2e7cf4.wav",
+      "path": "audio/done.wav",
+      "bytes": 117728
+    },
+    {
+      "source": "webview.asar/webview/assets/fail.c73d8fe565.wav",
+      "path": "audio/fail.wav",
+      "bytes": 73744
+    },
+    {
+      "source": "codex-notification.wav",
+      "path": "audio/codex-notification.wav",
+      "bytes": 54848
+    }
+  ],
+  "totalBytes": 380286
+}

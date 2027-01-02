@@ -63,6 +63,7 @@ type Host struct {
 	newUpdater             func(updater.Config) (*updater.Updater, error)
 	activeUpdater          *updater.Updater
 	pendingUpdate          *updater.Plan
+	desktopConfirmUpdate   bool // guarded by opMu; the desktop window owns Apply
 	linuxUpdate            *updater.LinuxUpdate
 	updateRetryAt          time.Time
 	updateWake             chan struct{}
@@ -317,7 +318,7 @@ func (h *Host) applyPendingUpdate() error {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.pendingUpdate == nil || h.ctx.Err() != nil || time.Now().Before(h.updateRetryAt) {
+	if h.desktopConfirmUpdate || h.pendingUpdate == nil || h.ctx.Err() != nil || time.Now().Before(h.updateRetryAt) {
 		return nil
 	}
 	plan := h.pendingUpdate
