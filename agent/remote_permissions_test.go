@@ -160,3 +160,40 @@ func TestRemotePermissionSwitchesAreIndependent(t *testing.T) {
 		}
 	}
 }
+
+func TestRemotePermissionConfigFilePathValidation(t *testing.T) {
+	for _, method := range []string{"config/value/write", "config/batchWrite"} {
+		for _, params := range []map[string]any{
+			nil,
+			{},
+			{"filePath": nil},
+			{"filePath": ""},
+			{"filePath": "   "},
+			{"filePath": "\t\n"},
+			{"filePath": 123},
+			{"filePath": false},
+			{"filePath": map[string]any{"path": "not-a-string"}},
+		} {
+			if err := remoteRPCPermission(method, params); err != nil {
+				t.Fatalf("%s should allow non-nonempty-string filePath %v, got %v", method, params, err)
+			}
+		}
+		for _, fp := range []string{"config.toml", " C:\\Users\\test\\.codex\\config.toml ", "/abs/path/config.toml"} {
+			err := remoteRPCPermission(method, map[string]any{"filePath": fp})
+			var rpcErr *appserver.RPCError
+			if !errors.As(err, &rpcErr) || rpcErr.Code != -32602 {
+				t.Fatalf("%s filePath=%q expected -32602, got %v", method, fp, err)
+			}
+		}
+	}
+
+	for _, method := range []string{"fs/readFile", "fs/writeFile", "fs/list", "fs/stat", "fs/open"} {
+		for _, params := range []map[string]any{nil, {}, {"filePath": ""}, {"filePath": "x.txt"}} {
+			err := remoteRPCPermission(method, params)
+			var rpcErr *appserver.RPCError
+			if !errors.As(err, &rpcErr) || rpcErr.Code != -32601 {
+				t.Fatalf("%s must remain blocked with -32601 for %v, got %v", method, params, err)
+			}
+		}
+	}
+}

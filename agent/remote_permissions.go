@@ -38,7 +38,7 @@ func remoteRPCPermission(method string, params map[string]any) error {
 	case strings.HasPrefix(method, "fs/"), strings.HasPrefix(method, "fuzzyFileSearch"),
 		strings.HasPrefix(method, "command/exec"), strings.HasPrefix(method, "process/"), method == "thread/shellCommand":
 		return &appserver.RPCError{Code: -32601, Message: "不支持直接调用 Codex 文件系统或命令执行接口"}
-	case (method == "config/value/write" || method == "config/batchWrite") && params["filePath"] != nil:
+	case (method == "config/value/write" || method == "config/batchWrite") && hasNonEmptyFilePath(params["filePath"]):
 		return &appserver.RPCError{Code: -32602, Message: "远程配置写入不能指定本机文件路径"}
 	case method == "thread/inject_items", method == "thread/resume" && params["history"] != nil,
 		(method == "thread/resume" || method == "thread/fork") && (params["path"] != nil || params["cwd"] != nil || config["cwd"] != nil):
@@ -46,6 +46,11 @@ func remoteRPCPermission(method string, params map[string]any) error {
 	default:
 		return nil
 	}
+}
+
+func hasNonEmptyFilePath(v any) bool {
+	fp, ok := v.(string)
+	return ok && strings.TrimSpace(fp) != ""
 }
 
 const maxMentionedPaths = 4096

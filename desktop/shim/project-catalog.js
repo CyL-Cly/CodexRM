@@ -13,6 +13,7 @@
     PINNED_PROJECT_IDS: "pinned-project-ids",
     SIDEBAR_PROJECT_THREAD_ORDERS: "sidebar-project-thread-orders",
     THREAD_WORKSPACE_ROOT_HINTS: "thread-workspace-root-hints",
+    THREAD_PROJECTLESS_OUTPUT_DIRECTORIES: "thread-projectless-output-directories",
   });
   const K = GLOBAL_KEYS;
   const keys = new Set(Object.values(K));
@@ -75,7 +76,8 @@
   }
 
   function isProjectlessCwd(raw) {
-    return /^(?:[\\/]*|~(?:[\\/].*)?)$/s.test(trim(raw));
+    const p = trim(raw);
+    return p === "" || p === "~";
   }
 
   function projectDisplayName(rawPath, explicitName) {
@@ -285,6 +287,8 @@
       sidebarProjectThreadOrders: validMap(source.sidebarProjectThreadOrders, validateThreadOrder),
       threadProjectAssignments: validMap(source.threadProjectAssignments, assignment),
       projectlessThreadIds: ids(source.projectlessThreadIds),
+      threadWorkspaceRootHints: validMap(source.threadWorkspaceRootHints, pathValue),
+      threadProjectlessOutputDirectories: validMap(source.threadProjectlessOutputDirectories, pathValue),
     };
   }
 
@@ -327,6 +331,18 @@
   const getStorageKey = deviceId => "codexrm:projects:v1:" + deviceId;
   const pathValue = value => isString(value) ? value : null;
 
+  function mergeRemoteHints(p) {
+    const removed = new Set(p.removedProjectlessHintIds);
+    for (const [id, value] of Object.entries(p.snapshot.threadWorkspaceRootHints || {})) {
+      if (!removed.has(id) && !Object.hasOwn(p.threadWorkspaceRootHints, id)) p.threadWorkspaceRootHints[id] = value;
+    }
+    for (const [id, value] of Object.entries(p.snapshot.threadProjectlessOutputDirectories || {})) {
+      if (!removed.has(id) && !Object.hasOwn(p.threadProjectlessOutputDirectories, id)) {
+        p.threadProjectlessOutputDirectories[id] = value;
+      }
+    }
+  }
+
   function parseStorage(deviceId, raw) {
     if (isString(raw)) {
       try { raw = JSON.parse(raw); } catch { raw = {}; }
@@ -356,6 +372,8 @@
       clearedProjectlessIds: ids(p.clearedProjectlessIds),
       membershipHosts: validMap(p.membershipHosts, pathValue),
       threadWorkspaceRootHints: validMap(p.threadWorkspaceRootHints, pathValue),
+      threadProjectlessOutputDirectories: validMap(p.threadProjectlessOutputDirectories, pathValue),
+      removedProjectlessHintIds: ids(p.removedProjectlessHintIds),
       remoteProjects: list(p.remoteProjects).map(remoteProject).filter(Boolean),
       selectedProject: selection(p.selectedProject),
       projectOrder: strings(p.projectOrder) ? ids(p.projectOrder) : null,
@@ -459,6 +477,7 @@
       [K.PINNED_PROJECT_IDS]: (p.pinnedProjectIds ?? remote.pinnedProjectIds).filter(id => !removed.has(id)),
       [K.SIDEBAR_PROJECT_THREAD_ORDERS]: overlay(remote.sidebarProjectThreadOrders, p.sidebarProjectThreadOrders, removed),
       [K.THREAD_WORKSPACE_ROOT_HINTS]: p.threadWorkspaceRootHints,
+      [K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES]: p.threadProjectlessOutputDirectories,
     };
   }
 
@@ -492,6 +511,7 @@
 
     function loadPersistedSnapshot(deviceId, obj) {
       const data = parseStorage(deviceId, obj);
+      mergeRemoteHints(data);
       const context = { deviceId, data };
       reconcile(context, now);
       devices.set(deviceId, context);
@@ -520,28 +540,37 @@
         [K.LOCAL_PROJECTS]: JSON.stringify(globals[K.LOCAL_PROJECTS]),
         [K.REMOTE_PROJECTS]: JSON.stringify(globals[K.REMOTE_PROJECTS]),
         [K.THREAD_WORKSPACE_ROOT_HINTS]: JSON.stringify(globals[K.THREAD_WORKSPACE_ROOT_HINTS]),
+        [K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES]: JSON.stringify(globals[K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES]),
       };
       edit(data);
       reconcile(context, now);
       const next = JSON.stringify(data);
       if (before === next) return false;
       try { call("getStorage")?.setItem(getStorageKey(deviceId), next); } catch { /* memory only */ }
+      const changedKeys = [];
       for (const key of keys) {
         const previous = old[key] ?? JSON.stringify(globals[key]);
         const serialized = JSON.stringify(context.globals[key]);
         if (previous !== serialized) {
+          changedKeys.push(key);
           call("onPersistedChange", key, JSON.parse(serialized), deviceId);
         }
       }
-      call("onStateChange", deviceId);
+      call("onStateChange", deviceId, changedKeys);
       return true;
     }
 
     function threadPaths(threads) {
+      const context = current();
+      const known = new Set([
+        ...context.globals[K.PROJECTLESS_THREAD_IDS],
+        ...context.data.manualProjectlessIds,
+        ...context.data.snapshot.projectlessThreadIds,
+      ]);
       const paths = {};
       for (const thread of list(threads)) {
         const id = thread?.id ?? thread?.threadId;
-        if (!isId(id) || thread.archived || thread.isArchived || thread.workspaceKind === "projectless" ||
+        if (!isId(id) || known.has(id) || thread.archived || thread.isArchived || thread.workspaceKind === "projectless" ||
             isProjectlessCwd(thread.cwd)) continue;
         const path = cleanDisplayPath(thread.cwd);
         if (!isProjectlessCwd(path)) paths[id] = path;
@@ -573,7 +602,10 @@
           if (!isCurrent(context, epoch)) return false;
           if (!deps.fetchRemoteProjects || snapshot?.available === true) context.loaded = epoch;
           return commit(context, p => {
-            if (snapshot?.available === true) p.snapshot = parseRemote(snapshot);
+            if (snapshot?.available === true) {
+              p.snapshot = parseRemote(snapshot);
+              mergeRemoteHints(p);
+            }
             if (workspaces != null && workspaces.available !== false) p.workspaces = workspacePaths(workspaces);
             Object.assign(p.threadCwds, threadPaths(request.threads));
           });
@@ -656,6 +688,7 @@
           case K.PROJECT_ORDER: p.projectOrder = ids(value); break;
           case K.PINNED_PROJECT_IDS: p.pinnedProjectIds = ids(value); break;
           case K.THREAD_WORKSPACE_ROOT_HINTS: p.threadWorkspaceRootHints = validMap(value, pathValue); break;
+          case K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES: p.threadProjectlessOutputDirectories = validMap(value, pathValue); break;
           case K.PROJECT_APPEARANCES:
           case K.SIDEBAR_PROJECT_THREAD_ORDERS: {
             const appearances = key === K.PROJECT_APPEARANCES;
@@ -785,15 +818,42 @@
     }
 
     function updateProjectlessThread(input) {
-      const threadId = input?.threadId;
-      if (!isId(threadId)) return { success: false };
+      if (!input || typeof input !== "object" || Array.isArray(input)) {
+        throw new TypeError("Projectless thread update must be an object");
+      }
+      const threadId = input.threadId;
+      if (!isId(threadId)) throw new TypeError("threadId must be a non-empty string");
+      if (input.projectless !== undefined && typeof input.projectless !== "boolean") {
+        throw new TypeError("projectless must be a boolean");
+      }
+      if (input.outputDirectory !== undefined && input.outputDirectory !== null && typeof input.outputDirectory !== "string") {
+        throw new TypeError("outputDirectory must be a string or null");
+      }
+      if (input.workspaceRoot !== undefined && input.workspaceRoot !== null && typeof input.workspaceRoot !== "string") {
+        throw new TypeError("workspaceRoot must be a string or null");
+      }
       const context = current();
       commit(context, p => {
-        if (input.projectless === true) setManual(p, input);
+        if (input.projectless === true) {
+          setManual(p, input);
+          p.removedProjectlessHintIds = p.removedProjectlessHintIds.filter(id => id !== threadId);
+        }
         if (input.projectless === false) clearProjectless(p, threadId);
-        if (Object.hasOwn(input, "workspaceRoot") || Object.hasOwn(input, "outputDirectory")) {
-          const path = trim(input.workspaceRoot ?? input.outputDirectory);
-          if (path) p.threadWorkspaceRootHints[threadId] = path;
+        if (input.projectless === false && input.outputDirectory == null) {
+          if (!p.removedProjectlessHintIds.includes(threadId)) p.removedProjectlessHintIds.push(threadId);
+          delete p.threadWorkspaceRootHints[threadId];
+          delete p.threadProjectlessOutputDirectories[threadId];
+          return;
+        }
+        if (p.removedProjectlessHintIds.includes(threadId)) return;
+        if (input.outputDirectory !== undefined) {
+          const output = trim(input.outputDirectory);
+          if (output) p.threadProjectlessOutputDirectories[threadId] = output;
+          else delete p.threadProjectlessOutputDirectories[threadId];
+        }
+        if (input.workspaceRoot !== undefined) {
+          const root = trim(input.workspaceRoot);
+          if (root) p.threadWorkspaceRootHints[threadId] = root;
           else delete p.threadWorkspaceRootHints[threadId];
         }
       });
@@ -828,7 +888,15 @@
       setMembership, setAssignment: setMembership,
       setProjectless: updateProjectlessThread, updateProjectlessThread,
       restoreMemberships: updateMemberships,
-      getThreadStartProjectId: value => assignment(value)?.projectId ?? null,
+      getThreadStartProjectId(value) {
+        if (value?.projectless === true || value?.workspaceKind === "projectless") return null;
+        const parsed = assignment(value) || (isId(value?.threadId)
+          ? assignment(current().globals[K.THREAD_PROJECT_ASSIGNMENTS][value.threadId]) : null);
+        if (!parsed || parsed.projectKind !== "local") return null;
+        const p = current().data;
+        if (p.removedProjectIds.includes(parsed.projectId)) return null;
+        return Object.hasOwn(p.snapshot.localProjects, parsed.projectId) ? parsed.projectId : null;
+      },
       writeMemberships, updateMemberships,
     };
 
@@ -1085,6 +1153,10 @@
 
     return {
       getStorageKey, loadPersistedSnapshot, observeThreads, refresh, isGlobalKey, readGlobalKey, writeGlobalKey,
+      getPersistedSnapshot(deviceId) {
+        const context = devices.get(deviceId) || current(deviceId);
+        return JSON.stringify(context.data);
+      },
       applyDefaultAtoms, readWorkspaceRoots, getProjectForCwd, projectCatalog, projectPresentation,
       threadProjectAssignments, projects, pinnedThreads,
     };

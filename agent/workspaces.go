@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/CyL-Cly/CodexRM/internal/appserver"
@@ -64,6 +66,12 @@ func directoryPath(path string) (string, error) {
 func (a *Agent) workspaceRPC(method string, params map[string]any) (any, error) {
 	if method == "codexrm/projects/create-paths" {
 		return a.projectCreatePaths(params)
+	}
+	if method == "codexrm/projectless/default-root" {
+		return a.projectlessDefaultRootResult()
+	}
+	if method == "codexrm/projectless/create-paths" {
+		return a.projectCreateProjectlessPaths(params)
 	}
 	path, _ := params["path"].(string)
 	if method == "codexrm/fs/list" {
@@ -223,6 +231,239 @@ func isLocalNonUNCPath(p string) bool {
 		!strings.HasPrefix(p, `\\`) && !strings.HasPrefix(p, "//")
 }
 
+var projectlessClockNow = time.Now
+var projectlessSlugPattern = regexp.MustCompile(`[a-z0-9]+`)
+var projectlessTildePattern = regexp.MustCompile(`^~(?:[\\/]|$)`)
+
+func defaultProjectlessRootFromHome(home string) string {
+	return cleanLocalDirPath(filepath.Join(home, "Documents", "Codex"))
+}
+
+func defaultProjectlessRootPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("无法获取用户主目录: %w", err)
+	}
+	if strings.TrimSpace(home) == "" {
+		return "", errors.New("用户主目录为空")
+	}
+	root := defaultProjectlessRootFromHome(home)
+	if !isLocalNonUNCPath(root) {
+		return "", errors.New("默认项目外目录必须是本机绝对路径")
+	}
+	return root, nil
+}
+
+func (a *Agent) projectlessDefaultRootResult() (any, error) {
+	root, err := defaultProjectlessRootPath()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"workspaceRoot": root}, nil
+}
+
+func projectlessDirectorySlug(directoryName string, hasDirectoryName bool, prompt string) string {
+	source := prompt
+	if hasDirectoryName {
+		source = directoryName
+	}
+	parts := projectlessSlugPattern.FindAllString(strings.ToLower(source), -1)
+	if len(parts) == 0 {
+		return "new-chat"
+	}
+	if !hasDirectoryName && len(parts) > 6 {
+		parts = parts[:6]
+	}
+	slug := strings.Join(parts, "-")
+	if len(slug) > 80 {
+		slug = slug[:80]
+	}
+	switch slug {
+	case "con", "prn", "aux", "nul":
+		return "new-chat"
+	}
+	if len(slug) == 4 && (strings.HasPrefix(slug, "com") || strings.HasPrefix(slug, "lpt")) &&
+		slug[3] >= '1' && slug[3] <= '9' {
+		return "new-chat"
+	}
+	return slug
+}
+
+func resolveProjectlessDirectory(path, label string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("无法检查%s: %w", label, err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%s必须是普通文件夹，不能是符号链接", label)
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("无法解析%s: %w", label, err)
+	}
+	return cleanLocalDirPath(resolved), nil
+}
+
+func projectlessRootOverlapsPrivate(root, private string) bool {
+	return private != "" && (samePath(private, root) || pathInside(private, root) || pathInside(root, private))
+}
+
+func prepareProjectlessRoot(root, private string) (string, error) {
+	if projectlessRootOverlapsPrivate(root, private) {
+		return "", errDirectFilePrivate
+	}
+	if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
+		for parent := filepath.Dir(root); ; parent = filepath.Dir(parent) {
+			resolved, err := filepath.EvalSymlinks(parent)
+			if errors.Is(err, os.ErrNotExist) && parent != filepath.Dir(parent) {
+				continue
+			}
+			if err != nil {
+				return "", fmt.Errorf("无法解析项目外根目录的父目录: %w", err)
+			}
+			resolved = cleanLocalDirPath(resolved)
+			if !isLocalNonUNCPath(resolved) {
+				return "", invalidProjectPathError("请输入本机绝对工作区路径")
+			}
+			if private != "" && pathInside(private, resolved) {
+				return "", errDirectFilePrivate
+			}
+			break
+		}
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return "", fmt.Errorf("无法创建项目外根目录: %w", err)
+	}
+	resolvedRoot, err := resolveProjectlessDirectory(root, "项目外根目录")
+	if err != nil {
+		return "", err
+	}
+	if !isLocalNonUNCPath(resolvedRoot) {
+		return "", invalidProjectPathError("请输入本机绝对工作区路径")
+	}
+	if projectlessRootOverlapsPrivate(resolvedRoot, private) {
+		return "", errDirectFilePrivate
+	}
+	return resolvedRoot, nil
+}
+
+func claimProjectlessDirectory(dateDir, slug string) (string, error) {
+	const numberedAttempts = 100
+	for attempt := 0; attempt < numberedAttempts+5; attempt++ {
+		name := slug
+		switch {
+		case attempt >= numberedAttempts:
+			name = fmt.Sprintf("%s-%s", slug, uuid.NewString())
+		case attempt > 0:
+			name = fmt.Sprintf("%s-%d", slug, attempt+1)
+		}
+		candidate := filepath.Join(dateDir, name)
+		err := os.Mkdir(candidate, 0700)
+		if err == nil {
+			return candidate, nil
+		}
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if _, statErr := os.Lstat(candidate); statErr != nil {
+			return "", fmt.Errorf("无法创建聊天目录: %w", err)
+		}
+	}
+	return "", errors.New("无法分配唯一的聊天目录")
+}
+
+func createProjectlessSplitDirectories(cwd string) string {
+	outputs := filepath.Join(cwd, "outputs")
+	outputsErr := os.Mkdir(outputs, 0700)
+	workErr := os.Mkdir(filepath.Join(cwd, "work"), 0700)
+	if outputsErr != nil || workErr != nil {
+		return cwd
+	}
+	return outputs
+}
+
+func (a *Agent) projectCreateProjectlessPaths(params map[string]any) (any, error) {
+	for _, field := range []string{"path", "directoryName", "prompt", "hostId"} {
+		if raw := params[field]; raw != nil {
+			if _, ok := raw.(string); !ok {
+				return nil, invalidProjectPathError(field + " 必须是字符串")
+			}
+		}
+	}
+	createSplitDirectories := true
+	if raw := params["createSplitDirectories"]; raw != nil {
+		var ok bool
+		createSplitDirectories, ok = raw.(bool)
+		if !ok {
+			return nil, invalidProjectPathError("createSplitDirectories 必须是布尔值")
+		}
+	}
+
+	requestedPath, _ := params["path"].(string)
+	requestedPath = strings.TrimSpace(requestedPath)
+	var root string
+	if requestedPath == "" {
+		var err error
+		root, err = defaultProjectlessRootPath()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if projectlessTildePattern.MatchString(requestedPath) {
+			return nil, invalidProjectPathError("项目外目录必须是绝对路径，不支持波浪号前缀")
+		}
+		root = cleanLocalDirPath(requestedPath)
+		if !isLocalNonUNCPath(root) || strings.IndexByte(requestedPath, 0) >= 0 ||
+			(runtime.GOOS != "windows" && strings.HasPrefix(requestedPath, "//")) {
+			return nil, invalidProjectPathError("请输入本机绝对工作区路径")
+		}
+	}
+
+	private := a.directPrivatePath()
+	if private != "" {
+		private = cleanLocalDirPath(private)
+	}
+	resolvedRoot, err := prepareProjectlessRoot(root, private)
+	if err != nil {
+		return nil, err
+	}
+
+	dateDir := filepath.Join(resolvedRoot, projectlessClockNow().Format("2006-01-02"))
+	if err := os.MkdirAll(dateDir, 0700); err != nil {
+		return nil, fmt.Errorf("无法创建日期目录: %w", err)
+	}
+	realDateDir, err := resolveProjectlessDirectory(dateDir, "日期目录")
+	if err != nil {
+		return nil, err
+	}
+	if !pathInside(resolvedRoot, realDateDir) {
+		return nil, errors.New("日期目录超出项目外根目录")
+	}
+
+	directoryName, hasDirectoryName := params["directoryName"].(string)
+	prompt, _ := params["prompt"].(string)
+	cwd, err := claimProjectlessDirectory(dateDir, projectlessDirectorySlug(directoryName, hasDirectoryName, prompt))
+	if err != nil {
+		return nil, err
+	}
+	realCwd, err := resolveProjectlessDirectory(cwd, "聊天目录")
+	if err != nil {
+		return nil, err
+	}
+	if !pathInside(resolvedRoot, realCwd) || samePath(resolvedRoot, realCwd) {
+		return nil, errors.New("聊天目录超出项目外根目录")
+	}
+	if private != "" && (samePath(private, realCwd) || pathInside(private, realCwd)) {
+		return nil, errDirectFilePrivate
+	}
+
+	outputDirectory := cwd
+	if createSplitDirectories {
+		outputDirectory = createProjectlessSplitDirectories(cwd)
+	}
+	return &projectPathsResult{Cwd: cwd, OutputDirectory: outputDirectory, WorkspaceRoot: resolvedRoot}, nil
+}
+
 // sanitizeProjectDirectoryName returns "" for blank input so the caller can pick
 // a fresh unique name, and rejects any non-empty unsafe single path segment.
 func sanitizeProjectDirectoryName(raw string) (string, error) {
@@ -308,6 +549,15 @@ func (a *Agent) projectWorkspaceRoots() []string {
 }
 
 func (a *Agent) projectCreatePaths(params map[string]any) (any, error) {
+	if raw := params["projectless"]; raw != nil {
+		projectless, ok := raw.(bool)
+		if !ok {
+			return nil, invalidProjectPathError("projectless 必须是布尔值")
+		}
+		if projectless {
+			return a.projectCreateProjectlessPaths(params)
+		}
+	}
 	directoryName := ""
 	if raw, ok := params["directoryName"]; ok && raw != nil {
 		s, ok := raw.(string)

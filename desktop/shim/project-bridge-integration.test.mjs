@@ -251,9 +251,23 @@ test('integrated bridge implements findExistingPaths, readHomePaths, and scoped 
   const l3 = services.clientSessions.subscribe(keys => sessionEvents.push(keys))
 
   await services.localThreadCatalog.readPage({ limit: 10 })
-  await services.projects.createLocal({ name: '新建项目', sources: ['D:\\新建项目'] })
+  appEvents.length = 0
+  const created = await services.projects.createLocal({ name: '新建项目', sources: ['D:\\新建项目'] })
   assert.ok(appEvents.some(keys => Array.isArray(keys) && keys.includes('local-projects')))
+  assert.ok(appEvents.some(keys => Array.isArray(keys) && keys.includes('selected-project')))
+  assert.ok(!appEvents.some(keys => Array.isArray(keys) && keys.includes('thread-project-assignments')))
+  assert.ok(!appEvents.some(keys => Array.isArray(keys) && keys.includes('projectless-thread-ids')))
+  appEvents.length = 0
+  await services.threadProjectAssignments.setMembership({
+    threadId: 't-sub-1', assignment: { projectKind: 'local', projectId: created.projectId },
+  })
   assert.ok(appEvents.some(keys => Array.isArray(keys) && keys.includes('thread-project-assignments')))
+  assert.ok(!appEvents.some(keys => Array.isArray(keys) && keys.includes('projectless-thread-ids')))
+  assert.ok(!appEvents.some(keys => Array.isArray(keys) && keys.includes('selected-project')))
+  appEvents.length = 0
+  const nonGlobalWrite = await services.applicationState.write('custom-non-global-key', { hello: 1 })
+  assert.deepEqual(plain(nonGlobalWrite), { success: true })
+  assert.deepEqual(plain(appEvents), [['custom-non-global-key']])
   assert.equal(lifecycleEvents.length, 0)
   assert.equal(sessionEvents.length, 0)
 
@@ -363,24 +377,293 @@ test('integrated bridge merges all 5 CCSwitch groups, routes composite keys, swi
   assert.ok(calls.length > 0)
 })
 
-test('integrated bridge defaults locale to zh-CN and persists localeOverride changes', async () => {
-  const saved = new Map()
-  const events = []
-  const c1 = await createIntegratedClient({ deviceId: 'dev-loc', savedStorage: saved })
+test('integrated bridge settings contract uses remote desktop config, {configured,effective}, and Promise<Disposable> subscribe', async () => {
+  const saved = new Map([
+    ['codexrm:settings:v1', JSON.stringify({ projectlessWorkspaceRoot: { stale: true }, customLocal: 'keep' })],
+  ])
+  const remoteDesktop = { projectlessWorkspaceRoot: 'E:\\root', localeOverride: 'zh-CN' }
+  const configReads = []
+  const batchWrites = []
+  const settingsHandler = ({ url, body }) => {
+    if (url.endsWith('/rpc')) {
+      if (body.method === 'config/read') {
+        configReads.push(body.params)
+        return ok({ config: { desktop: { ...remoteDesktop }, model_providers: { secret: { experimental_bearer_token: 'do-not-leak' } } } })
+      }
+      if (body.method === 'config/batchWrite') {
+        batchWrites.push(body.params)
+        for (const edit of body.params.edits || []) {
+          if (edit.keyPath === 'desktop.projectlessWorkspaceRoot') remoteDesktop.projectlessWorkspaceRoot = edit.value
+        }
+        return ok({ status: 'ok' })
+      }
+      if (body.method === 'codexrm/projects/list') return { ok: false, code: -32601, error: { code: -32601, message: 'Unknown' } }
+    }
+  }
+  const c1 = await createIntegratedClient({ deviceId: 'dev-loc', savedStorage: saved, handler: settingsHandler })
+
+  // Legacy localStorage projectlessWorkspaceRoot object is scrubbed at startup.
+  const scrubbedLS = JSON.parse(saved.get('codexrm:settings:v1'))
+  assert.equal(Object.hasOwn(scrubbedLS, 'projectlessWorkspaceRoot'), false)
+  assert.equal(scrubbedLS.customLocal, 'keep')
+
+  assert.deepEqual(plain(await c1.services.settings.read('projectlessWorkspaceRoot')), { configured: 'E:\\root', effective: 'E:\\root' })
+  assert.deepEqual(plain(await c1.services.settings.read('localeOverride')), { configured: 'zh-CN', effective: 'zh-CN' })
+  const all = plain(await c1.services.settings.readAll())
+  assert.equal(all.values.projectlessWorkspaceRoot, 'E:\\root')
+  assert.equal(all.configuredValues.projectlessWorkspaceRoot, 'E:\\root')
+  assert.equal(all.values.localeOverride, 'zh-CN')
+  assert.equal(Object.hasOwn(all.values, 'projectlessWorkspaceRoot'), true)
+  assert.ok(!JSON.stringify(all).includes('do-not-leak'), 'config model_providers must never leak into settings')
+  assert.ok(saved.get('codexrm:settings:v1').indexOf('do-not-leak') === -1)
+  assert.ok(configReads.every(p => p.includeLayers === false && p.cwd === null && p.excludeOrigins === true))
+
+  // subscribe(key, cb) returns a real Promise resolving to a Disposable, and filters by key.
+  const rootEvents = []
+  const subPromise = c1.services.settings.subscribe('projectlessWorkspaceRoot', value => rootEvents.push(plain(value)))
+  assert.equal(typeof subPromise?.then, 'function')
+  const sub = await subPromise
+  assert.ok(typeof sub.unsubscribe === 'function' || typeof sub.dispose === 'function')
+
+  const locEvents = []
+  const allSettingsEvents = []
+  const locSub = await c1.services.settings.subscribe('localeOverride', value => locEvents.push(plain(value)))
+  const singleArgSub = await c1.services.settings.subscribe(value => allSettingsEvents.push(plain(value)))
+  assert.ok(typeof singleArgSub.unsubscribe === 'function' || typeof singleArgSub[Symbol.dispose] === 'function')
+
+  await c1.services.settings.write('projectlessWorkspaceRoot', 'E:\\newroot')
+  await new Promise(r => setTimeout(r, 0))
+  assert.equal(batchWrites.length, 1)
+  assert.equal(Object.hasOwn(batchWrites[0], 'filePath'), false)
+  assert.deepEqual(plain(batchWrites[0].edits), [
+    { keyPath: 'desktop.projectlessWorkspaceRoot', mergeStrategy: 'replace', value: 'E:\\newroot' },
+  ])
+  assert.equal(remoteDesktop.projectlessWorkspaceRoot, 'E:\\newroot')
+  assert.deepEqual(rootEvents, [{ configured: 'E:\\newroot', effective: 'E:\\newroot' }])
+  assert.deepEqual(locEvents, [])
+  assert.deepEqual(allSettingsEvents, [{ configured: 'E:\\newroot', effective: 'E:\\newroot' }])
+
+  // Invalid root values are rejected locally without RPC writes.
+  for (const bad of ['~', '~/foo', '~\\foo', 'relative/path', '', '   ', {}, { path: 'E:\\x' }, new String('E:\\str'), undefined, 123]) {
+    await assert.rejects(c1.services.settings.write('projectlessWorkspaceRoot', bad), /绝对路径/)
+  }
+  assert.equal(batchWrites.length, 1)
+
+  // Reset root writes null to config/batchWrite (no filePath), not localStorage.
+  await c1.services.settings.write('projectlessWorkspaceRoot', null)
+  await new Promise(r => setTimeout(r, 0))
+  assert.equal(batchWrites[1].edits[0].value, null)
+  assert.equal(Object.hasOwn(batchWrites[1], 'filePath'), false)
+  assert.equal(rootEvents.at(-1).effective, null)
+  assert.deepEqual(plain(await c1.services.settings.read('projectlessWorkspaceRoot')), { configured: null, effective: null })
+
+  // localeOverride stays local-first with {configured, effective} notifications.
   assert.deepEqual(plain(await c1.services.appInfo.getLocaleInfo()), { ideLocale: 'zh-CN', systemLocale: 'zh-CN' })
-  assert.deepEqual(plain(await c1.services.settings.read('localeOverride')), { value: 'zh-CN' })
-  assert.equal((await c1.services.settings.readAll()).values.localeOverride, 'zh-CN')
-  const sub = c1.services.settings.subscribe(patch => events.push(plain(patch)))
   await c1.services.settings.write('localeOverride', 'en-US')
+  await new Promise(r => setTimeout(r, 0))
   assert.deepEqual(plain(await c1.services.appInfo.getLocaleInfo()), { ideLocale: 'en-US', systemLocale: 'en-US' })
   assert.equal(c1.context.document.documentElement.lang, 'en-US')
-  assert.deepEqual(events.at(-1), { localeOverride: 'en-US' })
-  sub.unsubscribe()
+  assert.deepEqual(locEvents.at(-1), { configured: 'en-US', effective: 'en-US' })
+  assert.deepEqual(plain(await c1.services.settings.read('localeOverride')), { configured: 'en-US', effective: 'en-US' })
 
-  const c2 = await createIntegratedClient({ deviceId: 'dev-loc', savedStorage: saved })
-  assert.deepEqual(plain(await c2.services.appInfo.getLocaleInfo()), { ideLocale: 'en-US', systemLocale: 'en-US' })
+  // capnweb RpcStub dup() is used so remote proxies are not released prematurely.
+  let dupedCalls = []
+  const originalStub = Object.assign(function () {}, {
+    dup() {
+      return Object.assign(value => dupedCalls.push(plain(value)), { [Symbol.dispose]() { this.disposed = true } })
+    },
+  })
+  const dupSub = await c1.services.settings.subscribe('localeOverride', originalStub)
+  await c1.services.settings.write('localeOverride', 'fr-FR')
+  await new Promise(r => setTimeout(r, 0))
+  assert.deepEqual(dupedCalls, [{ configured: 'fr-FR', effective: 'fr-FR' }])
+  await dupSub.unsubscribe()
+
+  locSub.unsubscribe()
+  sub.unsubscribe()
+  const countBeforeDisposed = rootEvents.length
+  await c1.services.settings.write('projectlessWorkspaceRoot', 'E:\\after-dispose')
+  await new Promise(r => setTimeout(r, 0))
+  assert.equal(rootEvents.length, countBeforeDisposed)
+
+  const c2 = await createIntegratedClient({ deviceId: 'dev-loc', savedStorage: saved, handler: settingsHandler })
+  assert.deepEqual(plain(await c2.services.appInfo.getLocaleInfo()), { ideLocale: 'fr-FR', systemLocale: 'fr-FR' })
   await c2.services.settings.write('localeOverride', null)
   assert.deepEqual(plain(await c2.services.appInfo.getLocaleInfo()), { ideLocale: 'zh-CN', systemLocale: 'zh-CN' })
+
+  // config/read failure surfaces to settings.read rather than falling back to fake {} config.
+  const failing = await createIntegratedClient({
+    deviceId: 'dev-cfg-fail',
+    handler: ({ url, body }) => {
+      if (url.endsWith('/rpc') && body?.method === 'config/read') {
+        return { ok: false, code: -32601, error: { code: -32601, message: 'not implemented' } }
+      }
+    },
+  })
+  await assert.rejects(failing.services.settings.read('projectlessWorkspaceRoot'), /not implemented/)
+  // Non-critical renderer config/read soft fallback still works via OPTIONAL_FALLBACKS.
+  const mgr = failing.services.appServerManagers.openAccount('local')
+  assert.deepEqual(plain(await mgr.request({ request: { method: 'config/read', params: {} } })), { config: {} })
+})
+
+test('Bug 1 regression: copilot service is null, copilot provider injection is stripped, composite and chip routes work', async () => {
+  const rpcCalls = []
+  const sendCalls = []
+  const { context, services, calls } = await createIntegratedClient({
+    deviceId: 'dev-bug1',
+    handler: ({ url, body }) => {
+      if (url.endsWith('/send')) {
+        sendCalls.push(body)
+        return { ok: true, raw: { turn: { id: 'turn-bug1', status: 'inProgress', items: [] } } }
+      }
+      if (url.endsWith('/rpc')) {
+        rpcCalls.push(body)
+        if (body.method === 'config/read') return ok({ config: { desktop: {} } })
+        if (body.method === 'model/list') {
+          return ok({ data: [
+            { id: 'gpt-6.3-astra', model: 'gpt-6.3-astra', displayName: '6.3 Astra', isDefault: true, supportedReasoningEfforts: [] },
+          ], nextCursor: null })
+        }
+        if (body.method === 'codexrm/model/list') {
+          return ok({
+            providers: [
+              { id: '', runtimeId: 'custom', name: 'Native', aliasOf: 'ccswitch_sub2api', switchableRuntimeId: 'custom', models: [] },
+              { id: 'ccswitch_sub2api', runtimeId: 'ccswitch_sub2api', name: '我的sub2api', source: 'CCSwitch', models: [{ id: 'gpt-6.3-astra', model: 'gpt-6.3-astra' }] },
+              { id: 'ccswitch_free', runtimeId: 'ccswitch_free', name: 'Free', source: 'CCSwitch', models: [{ id: 'gpt-5.6-terra', model: 'gpt-5.6-terra' }] },
+              { id: 'ccswitch_pirten', runtimeId: 'ccswitch_pirten', name: 'Pirten', source: 'CCSwitch', models: [{ id: 'gpt-6.3-astra', model: 'gpt-6.3-astra' }] },
+            ],
+          })
+        }
+        if (body.method === 'thread/start') {
+          return ok({ thread: { id: 't-bug1-' + rpcCalls.length, cwd: body.params.cwd || 'E:\\work', modelProvider: body.params.codexrmProvider || 'custom', model: body.params.model } })
+        }
+        if (body.method === 'thread/resume') {
+          return ok({ thread: { id: body.params.threadId, cwd: 'E:\\work', modelProvider: body.params.codexrmProvider || 'custom', model: body.params.model || 'gpt-6.3-astra', turns: [] } })
+        }
+        if (body.method === 'codexrm/projects/list') return ok({ available: true, localProjects: {}, projectlessThreadIds: [] })
+        if (body.method === 'codexrm/thread/pins') return ok({ ids: [] })
+      }
+    },
+  })
+
+  // 1. servicesProxy('copilot') must be null (not generic {unsubscribe,...} stub object).
+  assert.equal(services.copilot, null)
+  assert.equal(Reflect.get(services, 'copilot'), null)
+  const fetchProxyConfig = async () => services.copilot == null ? null : services.copilot.getProxyInfo()
+  assert.equal(await fetchProxyConfig(), null)
+
+  const manager = services.appServerManagers.openAccount('local')
+  const rpc = (method, params) => manager.request({ request: { method, params } })
+
+  const forgedConfig = () => ({
+    model_provider: 'codex_vscode_copilot',
+    modelProvider: 'codex_vscode_copilot',
+    'model_providers.codex_vscode_copilot': { name: 'Copilot', wire_api: 'responses' },
+    'model_providers.codex_vscode_copilot.base_url': 'https://api.openai.com/v1',
+    model_reasoning_effort: 'high',
+  })
+  const assertCleanOutbound = params => {
+    assert.notEqual(params.modelProvider, 'codex_vscode_copilot')
+    assert.equal(Object.hasOwn(params, 'modelProvider'), false)
+    const cfg = params.config || {}
+    assert.equal(cfg.model_provider, undefined)
+    assert.equal(cfg.modelProvider, undefined)
+    assert.equal(cfg['model_providers.codex_vscode_copilot'], undefined)
+    assert.ok(Object.keys(cfg).every(k => !k.startsWith('model_providers.codex_vscode_copilot.')))
+  }
+
+  await rpc('thread/start', { model: 'gpt-6.3-astra', cwd: 'E:\\work', modelProvider: 'codex_vscode_copilot', config: forgedConfig() })
+  let startOut = rpcCalls.filter(c => c.method === 'thread/start').at(-1).params
+  assertCleanOutbound(startOut)
+  assert.equal(startOut.config.model_reasoning_effort, 'high')
+  assert.equal(startOut.model, 'gpt-6.3-astra')
+
+  // Also clean when a real codexrmProvider is present (agent merges model_providers but never overwrites config.model_provider).
+  await rpc('thread/start', {
+    model: 'gpt-6.3-astra', cwd: 'E:\\work', codexrmProvider: 'ccswitch_sub2api',
+    modelProvider: 'codex_vscode_copilot', config: forgedConfig(),
+  })
+  startOut = rpcCalls.filter(c => c.method === 'thread/start').at(-1).params
+  assertCleanOutbound(startOut)
+  assert.equal(startOut.codexrmProvider, 'ccswitch_sub2api')
+
+  await rpc('thread/resume', {
+    threadId: 't-res-1', model: 'gpt-6.3-astra', modelProvider: 'codex_vscode_copilot',
+    config: { cwd: 'C:\\forged', ...forgedConfig() }, excludeTurns: true,
+  })
+  const resumeOut = rpcCalls.filter(c => c.method === 'thread/resume').at(-1).params
+  assertCleanOutbound(resumeOut)
+  assert.equal(resumeOut.config.cwd, undefined)
+  assert.equal(resumeOut.cwd, undefined)
+
+  // thread/resume composite model aligns codexrmProvider with model and cleans copilot leftovers.
+  await rpc('thread/resume', {
+    threadId: 't-res-2', model: 'crm-model:ccswitch_free:gpt-5.6-terra',
+    modelProvider: 'codex_vscode_copilot', config: forgedConfig(), excludeTurns: true,
+  })
+  const resumeAligned = rpcCalls.filter(c => c.method === 'thread/resume').at(-1).params
+  assertCleanOutbound(resumeAligned)
+  assert.equal(resumeAligned.model, 'gpt-5.6-terra')
+  assert.equal(resumeAligned.codexrmProvider, 'ccswitch_free')
+
+  // 2. Native dropdown composite keys for non-current groups carry routing cleanly.
+  const merged = await rpc('model/list', {})
+  const freeItem = merged.data.find(m => m.displayName === 'Free · gpt-5.6-terra')
+  const pirtenItem = merged.data.find(m => m.displayName === 'Pirten · gpt-6.3-astra')
+  assert.ok(freeItem && pirtenItem)
+  await rpc('thread/start', { model: freeItem.model, cwd: 'E:\\work' })
+  startOut = rpcCalls.filter(c => c.method === 'thread/start').at(-1).params
+  assert.equal(startOut.model, 'gpt-5.6-terra')
+  assert.equal(startOut.codexrmProvider, 'ccswitch_free')
+  assertCleanOutbound(startOut)
+
+  await rpc('thread/start', { model: pirtenItem.model, cwd: 'E:\\work' })
+  startOut = rpcCalls.filter(c => c.method === 'thread/start').at(-1).params
+  assert.equal(startOut.model, 'gpt-6.3-astra')
+  assert.equal(startOut.codexrmProvider, 'ccswitch_pirten')
+
+  // 3. Overlay model-group chip followed by SPA default model name still switches to selected group (one-shot draft).
+  context.CodexRM.models.select('ccswitch_free', 'gpt-5.6-terra')
+  await rpc('thread/start', { model: 'gpt-6.3-astra', cwd: 'E:\\work' })
+  startOut = rpcCalls.filter(c => c.method === 'thread/start').at(-1).params
+  assert.equal(startOut.codexrmProvider, 'ccswitch_free')
+  assert.equal(startOut.model, 'gpt-5.6-terra')
+
+  // Draft is consumed so the next new session without chip selection is not hijacked.
+  await rpc('thread/start', { model: 'gpt-6.3-astra', cwd: 'E:\\work' })
+  startOut = rpcCalls.filter(c => c.method === 'thread/start').at(-1).params
+  assert.equal(startOut.codexrmProvider, undefined)
+  assert.equal(startOut.model, 'gpt-6.3-astra')
+
+  // Same-slug chip on another group works when default slug matches.
+  context.CodexRM.models.select('ccswitch_pirten', 'gpt-6.3-astra')
+  await rpc('thread/start', { model: 'gpt-6.3-astra', cwd: 'E:\\work' })
+  startOut = rpcCalls.filter(c => c.method === 'thread/start').at(-1).params
+  assert.equal(startOut.codexrmProvider, 'ccswitch_pirten')
+
+  // 4. sendNative forwards structured sandboxPolicy / runtimeWorkspaceRoots / client metadata on /send.
+  await rpc('turn/start', {
+    threadId: 't-send-1',
+    input: [{ type: 'text', text: 'hello projectless' }],
+    model: 'gpt-6.3-astra',
+    cwd: 'E:\\root\\2027-01-02\\plan\\work',
+    sandboxPolicy: { type: 'workspaceWrite', writableRoots: ['E:\\root\\2027-01-02\\plan\\work'], networkAccess: false },
+    runtimeWorkspaceRoots: ['E:\\root'],
+    responsesapiClientMetadata: { workspace_kind: 'projectless', origin: 'test' },
+  })
+  assert.equal(sendCalls.length, 1)
+  assert.deepEqual(plain(sendCalls[0].sandboxPolicy), {
+    type: 'workspaceWrite', writableRoots: ['E:\\root\\2027-01-02\\plan\\work'], networkAccess: false,
+  })
+  assert.deepEqual(plain(sendCalls[0].runtimeWorkspaceRoots), ['E:\\root'])
+  assert.deepEqual(plain(sendCalls[0].responsesapiClientMetadata), { workspace_kind: 'projectless', origin: 'test' })
+
+  await rpc('turn/start', {
+    threadId: 't-send-2', input: [{ type: 'text', text: 'snake' }],
+    responsesapi_client_metadata: { workspace_kind: 'projectless' },
+  })
+  assert.deepEqual(plain(sendCalls[1].responsesapi_client_metadata), { workspace_kind: 'projectless' })
+  assert.ok(calls.every(c => !c.url.includes('api.openai.com')))
 })
 
 test('integrated bridge syncs 920 threads across 160 Windows projects once and returns complete filtered pages', async () => {

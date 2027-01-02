@@ -193,24 +193,109 @@ test('live fixes sanitize resume, downgrade only listed metadata, and keep real 
   await assert.rejects(rpc('fs/readFile', { path: 'x' }), /not implemented/)
 })
 
-test('live create-paths fallback uses a real workspace or a clear Chinese error', async () => {
-  const first = await client(({ url }) => {
-    if (url.endsWith('/create-paths')) return Response.json({ error: 'gateway route unavailable' }, { status: 502 })
+test('live projectless create-paths rejects on 502 and business errors without shared workspace fallback', async () => {
+  const first = await client(({ url, body }) => {
     if (url.endsWith('/workspaces')) return ok({ workspaces: [{ path: 'D:\\ExistingWorkspace' }] })
+    if (url.endsWith('/rpc')) {
+      if (body.method === 'config/read') return ok({ config: { desktop: { projectlessWorkspaceRoot: 'E:\\root' } } })
+      if (body.method === 'codexrm/projectless/create-paths') {
+        return Response.json({ error: 'gateway route unavailable' }, { status: 502 })
+      }
+    }
   })
-  const paths = await first.services.projectlessThreads.createPaths({ directoryName: 'demo' }).wait()
-  assert.deepEqual(plain(paths), {
-    cwd: 'D:\\ExistingWorkspace', workspaceRoot: 'D:\\ExistingWorkspace', outputDirectory: 'D:\\ExistingWorkspace',
-  })
-  assert.ok(first.calls.some(call => call.url.endsWith('/workspaces')))
-  assert.ok(!JSON.stringify(paths).includes('CodexRM-Workspaces'))
+  first.context.localStorage.setItem('codexrm:workspace:a', 'D:\\ExistingWorkspace')
+  await assert.rejects(first.services.projectlessThreads.createPaths({ directoryName: 'demo' }).wait())
+  assert.ok(!first.calls.some(c => !c.url.endsWith('/rpc') && c.url.endsWith('/create-paths')))
 
-  const second = await client(({ url }) => {
-    if (url.endsWith('/create-paths')) return Response.json({ error: 'not implemented' }, { status: 501 })
-    if (url.endsWith('/workspaces')) return Response.json({ error: 'not implemented' }, { status: 501 })
-    if (url.endsWith('/overview')) return ok({ cwd: '' })
+  const business = await client(({ url, body }) => {
+    if (url.endsWith('/workspaces')) return ok({ workspaces: [{ path: 'D:\\ExistingWorkspace' }] })
+    if (url.endsWith('/rpc')) {
+      if (body.method === 'config/read') return ok({ config: { desktop: { projectlessWorkspaceRoot: null } } })
+      if (body.method === 'codexrm/projectless/create-paths') {
+        return { ok: false, code: -32602, error: { code: -32602, message: '聊天目录只能创建在合法绝对路径下' } }
+      }
+    }
   })
-  await assert.rejects(second.services.projectlessThreads.createPaths({ directoryName: 'demo' }).wait(), /没有可用的远程工作区/)
+  business.context.localStorage.setItem('codexrm:workspace:a', 'D:\\ExistingWorkspace')
+  await assert.rejects(
+    business.services.projectlessThreads.createPaths({ prompt: 'Hello world' }).wait(),
+    /聊天目录只能创建在合法绝对路径下/,
+  )
+  const createCalls = business.calls.filter(c => c.url.endsWith('/rpc') && c.body?.method === 'codexrm/projectless/create-paths')
+  assert.equal(createCalls.length, 1)
+  assert.equal(createCalls[0].method, 'POST')
+  assert.equal(createCalls[0].url, '/api/client/devices/a/rpc')
+  assert.equal(createCalls[0].body.params.path, undefined)
+  assert.ok(!JSON.stringify(createCalls[0].body.params).includes('ExistingWorkspace'))
+  assert.equal(createCalls[0].body.params.prompt, 'Hello world')
+  assert.equal(createCalls[0].body.params.createSplitDirectories, true)
+  assert.equal(typeof createCalls[0].body.params.hostId, 'string')
+
+  // -32601 on new method tries legacy codexrm/projects/create-paths with projectless:true once, then fails visibly.
+  const legacy = await client(({ url, body }) => {
+    if (url.endsWith('/rpc')) {
+      if (body.method === 'config/read') return ok({ config: { desktop: { projectlessWorkspaceRoot: 'E:\\legacy-root' } } })
+      if (body.method === 'codexrm/projectless/create-paths') {
+        return { ok: false, code: -32601, error: { code: -32601, message: 'Unknown method' } }
+      }
+      if (body.method === 'codexrm/projects/create-paths') {
+        if (body.params.projectless !== true) throw new Error('missing projectless opt-in')
+        return ok({ cwd: 'E:\\legacy-root\\d\\legacy-demo', workspaceRoot: 'E:\\legacy-root', outputDirectory: 'E:\\legacy-root\\d\\legacy-demo\\outputs' })
+      }
+    }
+  })
+  const legacyPaths = await legacy.services.projectlessThreads.createPaths({ directoryName: 'demo' }).wait()
+  assert.equal(legacyPaths.cwd, 'E:\\legacy-root\\d\\legacy-demo')
+  assert.ok(legacy.calls.some(c => c.body?.method === 'codexrm/projects/create-paths' && c.body.params.projectless === true))
+
+  const legacyMissing = await client(({ url, body }) => {
+    if (url.endsWith('/rpc')) {
+      if (body.method === 'config/read') return ok({ config: { desktop: {} } })
+      if (body.method === 'codexrm/projectless/create-paths' || body.method === 'codexrm/projects/create-paths') {
+        return { ok: false, code: -32601, error: { code: -32601, message: 'Unknown CodexRM method' } }
+      }
+    }
+  })
+  await assert.rejects(legacyMissing.services.projectlessThreads.createPaths({}).wait(), /升级远端 Agent/)
+})
+
+test('live projectless readWorkspaceRoot returns { workspaceRoot } object from config, default-root, or -32601 compat', async () => {
+  const configured = await client(({ url, body }) => {
+    if (url.endsWith('/rpc') && body?.method === 'config/read') {
+      return ok({ config: { desktop: { projectlessWorkspaceRoot: 'E:\\root' } } })
+    }
+  })
+  assert.deepEqual(plain(await configured.services.projectlessThreads.readWorkspaceRoot()), { workspaceRoot: 'E:\\root' })
+
+  const viaDefault = await client(({ url, body }) => {
+    if (url.endsWith('/rpc')) {
+      if (body.method === 'config/read') return ok({ config: { desktop: {} } })
+      if (body.method === 'codexrm/projectless/default-root') return ok({ workspaceRoot: 'C:\\Users\\Remote\\Documents\\Codex' })
+    }
+  })
+  assert.deepEqual(plain(await viaDefault.services.projectlessThreads.readWorkspaceRoot()),
+    { workspaceRoot: 'C:\\Users\\Remote\\Documents\\Codex' })
+
+  const compat = await client(({ url, body }) => {
+    if (url.endsWith('/workspaces')) return ok({ workspaces: [{ path: 'D:\\ExistingWorkspace' }] })
+    if (url.endsWith('/rpc')) {
+      if (body.method === 'config/read') return ok({ config: { desktop: { projectlessWorkspaceRoot: null } } })
+      if (body.method === 'codexrm/projectless/default-root') {
+        return { ok: false, code: -32601, error: { code: -32601, message: 'Unknown method' } }
+      }
+    }
+  })
+  assert.deepEqual(plain(await compat.services.projectlessThreads.readWorkspaceRoot()), { workspaceRoot: 'D:\\ExistingWorkspace' })
+
+  const denied = await client(({ url, body }) => {
+    if (url.endsWith('/rpc')) {
+      if (body.method === 'config/read') return ok({ config: { desktop: { projectlessWorkspaceRoot: null } } })
+      if (body.method === 'codexrm/projectless/default-root') {
+        return { ok: false, code: -32602, error: { code: -32602, message: '远端目录权限不足' } }
+      }
+    }
+  })
+  await assert.rejects(denied.services.projectlessThreads.readWorkspaceRoot(), /远端目录权限不足/)
 })
 
 test('inline favicon and Usage quota route stay type-safe', async () => {

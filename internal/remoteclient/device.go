@@ -354,7 +354,8 @@ func (d *deviceSession) cachedInfoMap() map[string]any {
 
 func isSideEffectingMethod(method string) bool {
 	switch method {
-	case "turn/start", "turn/steer", "thread/start", "thread/fork", "codexrm/queue/add", "thread/archive", "thread/unarchive", "thread/delete":
+	case "turn/start", "turn/steer", "thread/start", "thread/fork", "codexrm/queue/add", "thread/archive", "thread/unarchive", "thread/delete",
+		"codexrm/projects/create-paths", "codexrm/projectless/create-paths":
 		return true
 	}
 	return strings.HasPrefix(method, "config/") || strings.HasPrefix(method, "codexrm/provider/save") || strings.HasPrefix(method, "codexrm/provider/delete")

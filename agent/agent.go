@@ -1286,8 +1286,17 @@ func (a *Agent) handle(ctx context.Context, app *appserver.Client, send sendEnve
 	case strings.HasPrefix(method, "codexrm/"):
 		result, err = a.workspaceRPC(method, params)
 	default:
-		if method == "thread/start" && params["cwd"] == nil {
-			params["cwd"] = a.cfg.Cwd
+		if method == "thread/start" {
+			if cwdVal, exists := params["cwd"]; !exists {
+				params["cwd"] = a.cfg.Cwd
+			} else if cwd, ok := cwdVal.(string); ok {
+				if cwd == "" {
+					params["cwd"] = a.cfg.Cwd
+				} else if !filepath.IsAbs(cwd) {
+					err = &appserver.RPCError{Code: -32602, Message: "thread/start cwd 必须是绝对路径"}
+					break
+				}
+			}
 		}
 		if len(req.ID) == 0 {
 			_ = app.Notify(method, params)

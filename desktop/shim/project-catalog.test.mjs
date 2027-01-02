@@ -46,7 +46,7 @@ test("classic script works alone without a module loader, a document or external
   await store.refresh("device", { threads: [thread("a")] });
   assert.equal(store.getProjectForCwd(path).id, makeProjectId("device", key(path)));
   assert.equal(store.getStorageKey("device"), "codexrm:projects:v1:device");
-  assert.equal(Object.keys(K).length, 10);
+  assert.equal(Object.keys(K).length, 11);
   for (const [name, value] of Object.entries(K)) {
     assert.equal(name.toLowerCase().replaceAll("_", "-"), value);
     assert.ok(store.isGlobalKey(value));
@@ -88,12 +88,11 @@ test("comparison merges drive spellings and WSL, retains POSIX case and distingu
   assert.notEqual(official(path), official(path + "\\"));
 });
 
-test("projectless sentinels do not absorb ordinary tilde-prefixed names", () => {
-  for (const value of ["", "  ", "/", "\\", "///", "\\/\\", "~", "~/foo", " ~/临时 ", "~\\chat", undefined]) {
-    assert.ok(isProjectlessCwd(value));
-  }
-  for (const value of ["~me", "C:\\", "/work", "D:/~/test", "E:\\root\\2027-01-02\\search", "C:\\Documents\\期末\\数据结构"]) {
-    assert.equal(isProjectlessCwd(value), false);
+test("projectless sentinels only match empty roots or exact tilde and preserve POSIX root", () => {
+  for (const value of ["", "  ", "~", " ~ ", undefined, null]) assert.ok(isProjectlessCwd(value), String(value));
+  for (const value of ["/", "\\", "///", "\\/\\", "~/", "~/foo", " ~/临时 ", "~\\chat",
+    "~me", "C:\\", "/work", "D:/~/test", "E:\\root\\2027-01-02\\search", "C:\\Documents\\期末\\数据结构"]) {
+    assert.equal(isProjectlessCwd(value), false, String(value));
   }
 });
 
@@ -512,8 +511,152 @@ test("assignment and projectless are mutually exclusive through individual, glob
   ]);
   service.setProjectless({ threadId: "t", projectless: false });
   assert.deepEqual(memberships(store).projectlessThreadIds, []);
-  assert.equal(service.getThreadStartProjectId(local("p")), "p");
+  // "p" is a local-only project created on the client, not an official app-server project ID.
+  assert.equal(service.getThreadStartProjectId(local("p")), null);
   assert.equal(service.getThreadStartProjectId(null), null);
+  assert.equal(service.getThreadStartProjectId({ projectKind: "remote", projectId: "p" }), null);
+});
+
+test("updateProjectlessThread keeps workspaceRoot and outputDirectory maps separate and guards removed hints", () => {
+  const stateEvents = [];
+  const env = environment({
+    onStateChange: (device, keys) => stateEvents.push([device, keys]),
+  });
+  const { store } = env;
+  const service = store.threadProjectAssignments;
+
+  for (const bad of [null, undefined, "t", [], {}, { threadId: "" }, { threadId: 7 },
+    { threadId: "t", projectless: "true" }, { threadId: "t", projectless: 1 },
+    { threadId: "t", outputDirectory: 123 }, { threadId: "t", outputDirectory: {} },
+    { threadId: "t", workspaceRoot: false }, { threadId: "t", workspaceRoot: [] }]) {
+    assert.throws(() => service.updateProjectlessThread(bad), TypeError);
+  }
+
+  stateEvents.length = 0;
+  service.updateProjectlessThread({ threadId: "t1", workspaceRoot: "E:\\root" });
+  service.updateProjectlessThread({ threadId: "t1", outputDirectory: "E:\\root\\2027-01-02\\a\\outputs" });
+  assert.deepEqual(store.readGlobalKey(K.THREAD_WORKSPACE_ROOT_HINTS), { t1: "E:\\root" });
+  assert.deepEqual(store.readGlobalKey(K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES),
+    { t1: "E:\\root\\2027-01-02\\a\\outputs" });
+  assert.deepEqual(stateEvents.map(([, keys]) => keys), [
+    [K.THREAD_WORKSPACE_ROOT_HINTS],
+    [K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES],
+  ]);
+
+  service.updateProjectlessThread({ threadId: "t2", outputDirectory: "D:/out" });
+  service.updateProjectlessThread({ threadId: "t2", workspaceRoot: "D:/root" });
+  assert.equal(store.readGlobalKey(K.THREAD_WORKSPACE_ROOT_HINTS).t2, "D:/root");
+  assert.equal(store.readGlobalKey(K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES).t2, "D:/out");
+
+  // Deleting one hint map does not touch the other.
+  stateEvents.length = 0;
+  service.updateProjectlessThread({ threadId: "t1", outputDirectory: null });
+  assert.equal(store.readGlobalKey(K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES).t1, undefined);
+  assert.equal(store.readGlobalKey(K.THREAD_WORKSPACE_ROOT_HINTS).t1, "E:\\root");
+  assert.deepEqual(stateEvents.at(-1), ["one", [K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES]]);
+
+  service.updateProjectlessThread({ threadId: "t2", workspaceRoot: null });
+  assert.equal(store.readGlobalKey(K.THREAD_WORKSPACE_ROOT_HINTS).t2, undefined);
+  assert.equal(store.readGlobalKey(K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES).t2, "D:/out");
+
+  // projectless:false with null/omitted outputDirectory clears both hints and blocks late hints.
+  service.updateProjectlessThread({ threadId: "t1", workspaceRoot: "E:\\root", outputDirectory: "E:\\root\\out" });
+  service.updateProjectlessThread({ threadId: "t1", projectless: true });
+  assert.ok(memberships(store).projectlessThreadIds.includes("t1"));
+  service.updateProjectlessThread({ threadId: "t1", projectless: false, outputDirectory: null });
+  assert.ok(!memberships(store).projectlessThreadIds.includes("t1"));
+  assert.equal(store.readGlobalKey(K.THREAD_WORKSPACE_ROOT_HINTS).t1, undefined);
+  assert.equal(store.readGlobalKey(K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES).t1, undefined);
+  service.updateProjectlessThread({ threadId: "t1", workspaceRoot: "E:\\late-root" });
+  service.updateProjectlessThread({ threadId: "t1", outputDirectory: "E:\\late-out" });
+  assert.equal(store.readGlobalKey(K.THREAD_WORKSPACE_ROOT_HINTS).t1, undefined);
+  assert.equal(store.readGlobalKey(K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES).t1, undefined);
+
+  // Survives reload from storage; projectless:true explicitly resets removal guard.
+  const reloaded = env.reload();
+  assert.equal(reloaded.readGlobalKey(K.THREAD_WORKSPACE_ROOT_HINTS).t1, undefined);
+  reloaded.threadProjectAssignments.updateProjectlessThread({
+    threadId: "t1", projectless: true, workspaceRoot: "E:\\fresh-root",
+  });
+  assert.equal(reloaded.readGlobalKey(K.THREAD_WORKSPACE_ROOT_HINTS).t1, "E:\\fresh-root");
+
+  // writeGlobalKey / readGlobalKey for output directories & exact non-global empty key broadcast.
+  stateEvents.length = 0;
+  store.writeGlobalKey(K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES, { tx: "E:\\out-x" });
+  assert.deepEqual(store.readGlobalKey(K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES), { tx: "E:\\out-x" });
+  assert.deepEqual(stateEvents, [["one", [K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES]]]);
+  stateEvents.length = 0;
+  store.pinnedThreads.setOrder({ threadIds: ["tx"] });
+  assert.deepEqual(stateEvents, [["one", []]]);
+
+  // Global keys list & getPersistedSnapshot return JSON string with both maps and selectedProject:null.
+  store.writeGlobalKey(K.SELECTED_PROJECT, { type: "local", projectId: "p" });
+  assert.deepEqual(store.readGlobalKey(K.SELECTED_PROJECT), { type: "local", projectId: "p" });
+  store.writeGlobalKey(K.SELECTED_PROJECT, null);
+  assert.equal(store.projectCatalog.readSelection(), null);
+  const snapJson = store.getPersistedSnapshot("one");
+  assert.equal(typeof snapJson, "string");
+  assert.equal(JSON.parse(snapJson).selectedProject, null);
+  assert.equal(Object.hasOwn(JSON.parse(snapJson), "selectedProject"), true);
+  const afterReload = env.reload();
+  assert.equal(afterReload.projectCatalog.readSelection(), null);
+  assert.equal(afterReload.readGlobalKey(K.SELECTED_PROJECT), null);
+});
+
+test("remote hints fill missing local entries without resurrecting removed hints, threadPaths skips known projectless", async () => {
+  let snap = snapshot({
+    projectlessThreadIds: ["pl-known"],
+    threadWorkspaceRootHints: { r1: "E:\\remote-root", plKnownRoot: "E:\\pl-root" },
+    threadProjectlessOutputDirectories: { r1: "E:\\remote-out", plKnownRoot: "E:\\pl-out" },
+  });
+  const env = environment({ fetchRemoteProjects: () => snap });
+  const { store } = env;
+  store.threadProjectAssignments.updateProjectlessThread({ threadId: "t1", workspaceRoot: "E:\\local-root" });
+  store.threadProjectAssignments.updateProjectlessThread({ threadId: "plKnownRoot", projectless: false, outputDirectory: null });
+  await store.refresh("one", { force: true, threads: [
+    { id: "pl-known", cwd: "E:\\known-pl-dir" },
+    { id: "pl-known", cwd: "/" },
+  ] });
+  assert.equal(store.readGlobalKey(K.THREAD_WORKSPACE_ROOT_HINTS).r1, "E:\\remote-root");
+  assert.equal(store.readGlobalKey(K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES).r1, "E:\\remote-out");
+  assert.equal(store.readGlobalKey(K.THREAD_WORKSPACE_ROOT_HINTS).t1, "E:\\local-root");
+  assert.equal(store.readGlobalKey(K.THREAD_WORKSPACE_ROOT_HINTS).plKnownRoot, undefined);
+  assert.equal(store.readGlobalKey(K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES).plKnownRoot, undefined);
+
+  const savedRaw = JSON.parse(env.storage.get(store.getStorageKey("one")));
+  assert.equal(Object.hasOwn(savedRaw.threadCwds, "pl-known"), false);
+
+  // Linux "/" is a legitimate project root now, not a projectless sentinel.
+  await store.refresh("one", { force: true, threads: [{ id: "root-thread", cwd: "/" }] });
+  assert.equal(store.readWorkspaceRoots().roots.includes("/"), true);
+
+  // Late snapshot merge still respects local precedence and removal guard.
+  snap = snapshot({
+    threadWorkspaceRootHints: { t1: "E:\\should-not-override-local", t3: "E:\\remote-three" },
+    threadProjectlessOutputDirectories: { t3: "E:\\remote-three\\out" },
+  });
+  await store.refresh("one", { force: true });
+  assert.equal(store.readGlobalKey(K.THREAD_WORKSPACE_ROOT_HINTS).t1, "E:\\local-root");
+  assert.equal(store.readGlobalKey(K.THREAD_WORKSPACE_ROOT_HINTS).t3, "E:\\remote-three");
+  assert.equal(store.readGlobalKey(K.THREAD_PROJECTLESS_OUTPUT_DIRECTORIES).t3, "E:\\remote-three\\out");
+});
+
+test("getThreadStartProjectId only returns confirmed official snapshot local project IDs", async () => {
+  const store = createProjectStore({
+    getDeviceId: () => "one",
+    fetchRemoteProjects: () => snapshot({
+      localProjects: { p: project() },
+      projectOrder: ["p"],
+    }),
+    fetchWorkspaces: () => [],
+  });
+  await store.refresh("one");
+  assert.equal(store.threadProjectAssignments.getThreadStartProjectId(local("p")), "p");
+  assert.equal(store.threadProjectAssignments.getThreadStartProjectId({ threadId: "t", assignment: local("p") }), null);
+  store.threadProjectAssignments.setMembership({ threadId: "t", assignment: local("p") });
+  assert.equal(store.threadProjectAssignments.getThreadStartProjectId({ threadId: "t" }), "p");
+  assert.equal(store.threadProjectAssignments.getThreadStartProjectId(local("crm-proj-0123456789abcdef")), null);
+  assert.equal(store.threadProjectAssignments.getThreadStartProjectId(null), null);
 });
 
 test("remote create/reuse, host-scoped roots, rename, removal and indexed restore", () => {
@@ -716,9 +859,12 @@ test("optional callback exceptions, rejected promises and storage failures leave
 });
 
 test("clearing a remote projectless flag re-enables inference but an explicit removal stays removed", async () => {
-  const env = environment({ fetchRemoteProjects: () => snapshot({ projectlessThreadIds: ["x", "y"] }) });
+  let remoteProjectless = [];
+  const env = environment({ fetchRemoteProjects: () => snapshot({ projectlessThreadIds: remoteProjectless }) });
   const { store } = env;
   await store.refresh("one", { threads: [thread("x"), thread("y")] });
+  remoteProjectless = ["x", "y"];
+  await store.refresh("one", { force: true, threads: [thread("x"), thread("y")] });
   assert.deepEqual(memberships(store).assignments, {});
   store.threadProjectAssignments.setProjectless({ threadId: "x", projectless: false });
   assert.deepEqual(assignmentOf(store, "x"), local("p"));

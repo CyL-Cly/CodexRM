@@ -20,6 +20,10 @@
       }
     }
   } catch (_) {}
+  if (Object.hasOwn(persistedSettings, "projectlessWorkspaceRoot")) {
+    delete persistedSettings.projectlessWorkspaceRoot;
+    try { safeSetLS(SETTINGS_KEY, JSON.stringify(persistedSettings)); } catch (_) {}
+  }
   function currentLocale() {
     var loc = persistedSettings.localeOverride || safeGetLS(LOCALE_KEY) || "zh-CN";
     return typeof loc === "string" && loc.trim() ? loc.trim() : "zh-CN";
@@ -27,18 +31,23 @@
   function savePersistedSettings() {
     safeSetLS(SETTINGS_KEY, JSON.stringify(persistedSettings));
   }
-  function notifySettingsSubscribers(changed) {
-    settingsSubscribers.forEach(function (cb) {
-      try { Promise.resolve(cb(changed)).catch(function () {}); } catch (_) {}
+  function notifySettingsSubscribers(key, configured, effective) {
+    settingsSubscribers.forEach(function (entry) {
+      if (entry.key !== null && entry.key !== key) return;
+      Promise.resolve().then(function () {
+        return entry.cb({ configured: configured, effective: effective });
+      }).catch(function () {});
     });
   }
   function setLocalePreference(locale) {
-    var next = typeof locale === "string" && locale.trim() ? locale.trim() : "zh-CN";
-    persistedSettings.localeOverride = next;
+    var hasValue = typeof locale === "string" && locale.trim().length > 0;
+    var next = hasValue ? locale.trim() : "zh-CN";
+    if (hasValue) persistedSettings.localeOverride = next;
+    else delete persistedSettings.localeOverride;
     safeSetLS(LOCALE_KEY, next);
     savePersistedSettings();
     try { rootEl.lang = next; } catch (_) {}
-    notifySettingsSubscribers({ localeOverride: next });
+    notifySettingsSubscribers("localeOverride", hasValue ? next : null, next);
     try { window.dispatchEvent(new CustomEvent("codexrm:locale-changed", { detail: { locale: next } })); } catch (_) {}
     return next;
   }
@@ -821,12 +830,33 @@
     delete clean.history;
     delete clean.path;
     delete clean.cwd;
+    if (clean.modelProvider === "codex_vscode_copilot") delete clean.modelProvider;
     if (clean.config && typeof clean.config === "object" && !Array.isArray(clean.config)) {
-      clean.config = Object.assign({}, clean.config);
+      clean.config = stripCopilotConfigOverrides(clean.config);
       delete clean.config.cwd;
       if (!Object.keys(clean.config).length) delete clean.config;
     }
     return clean;
+  }
+
+  function stripCopilotConfigOverrides(config) {
+    if (!config || typeof config !== "object" || Array.isArray(config)) return config;
+    var out = Object.assign({}, config);
+    delete out.model_provider;
+    delete out.modelProvider;
+    for (var k of Object.keys(out)) {
+      if (k === "model_providers.codex_vscode_copilot" || k.indexOf("model_providers.codex_vscode_copilot.") === 0) {
+        delete out[k];
+      }
+    }
+    if (out.model_providers && typeof out.model_providers === "object" && !Array.isArray(out.model_providers) &&
+        Object.hasOwn(out.model_providers, "codex_vscode_copilot")) {
+      var providers = Object.assign({}, out.model_providers);
+      delete providers.codex_vscode_copilot;
+      if (Object.keys(providers).length) out.model_providers = providers;
+      else delete out.model_providers;
+    }
+    return out;
   }
 
   function withMetadata(res) {
@@ -976,6 +1006,26 @@
       steer: method === "turn/steer", expectedTurnId: params.expectedTurnId, queue: method === "thread/queue/add",
       allowOfflineQueue: !attachments.length && method !== "turn/steer",
     };
+    if (params.sandboxPolicy && typeof params.sandboxPolicy === "object" && !Array.isArray(params.sandboxPolicy)) {
+      body.sandboxPolicy = normalizeSandboxPolicy(params.sandboxPolicy, params, body.cwd);
+    }
+    if (Array.isArray(params.runtimeWorkspaceRoots)) {
+      body.runtimeWorkspaceRoots = params.runtimeWorkspaceRoots.slice();
+    }
+    if (params.responsesapiClientMetadata !== undefined) {
+      body.responsesapiClientMetadata = params.responsesapiClientMetadata;
+    }
+    if (params.responsesapi_client_metadata !== undefined) {
+      body.responsesapi_client_metadata = params.responsesapi_client_metadata;
+    }
+    if (body.responsesapiClientMetadata === undefined && body.responsesapi_client_metadata === undefined && projectStore) {
+      try {
+        var plIds = projectStore.readGlobalKey("projectless-thread-ids");
+        if (Array.isArray(plIds) && plIds.indexOf(tid) !== -1) {
+          body.responsesapiClientMetadata = { workspace_kind: "projectless" };
+        }
+      } catch (_) {}
+    }
     if (deviceId !== getActiveDeviceId()) throw new Error("远程设备已切换");
     var res;
     try {
@@ -1072,6 +1122,23 @@
     }
     if (method === "thread/start" || method === "thread/resume" || method === "thread/settings/update") {
       params = await prepareModelParams(deviceId, method, params, options.signal);
+    }
+    if (method === "thread/start") {
+      var isProjectlessStart = params.workspaceKind === "projectless" ||
+        params.config?.workspace_kind === "projectless";
+      if (isProjectlessStart) {
+        var startCwd = typeof params.cwd === "string" ? params.cwd.trim() : "";
+        if (!startCwd || startCwd === "~") {
+          throw rpcError({ code: -32602, message: "项目外聊天缺少有效的远端工作目录（cwd），请重新选择目录后重试" });
+        }
+      }
+      if (params.projectId !== undefined && params.projectId !== null) {
+        if (isProjectlessStart || !(await isKnownRemoteProjectId(deviceId, params.projectId))) {
+          var cleanedStart = Object.assign({}, params);
+          delete cleanedStart.projectId;
+          params = cleanedStart;
+        }
+      }
     }
     if (["turn/start", "turn/addUserMessage", "turn/steer", "thread/queue/add"].includes(method)) {
       return normalizeRendererPayload(method, await sendNative(deviceId, method, params, options.signal));
@@ -1391,8 +1458,15 @@
   var DRAFT_ATOM = "composer-prompt-drafts-v2";
   var threadWorkspaces = new Map(), storedDrafts = new Map(), draftWrites = new Map();
   var draftWorkspace = "", draftDevice = null;
+  function isProjectGlobalAtomKey(k) {
+    if (projectStore && typeof projectStore.isGlobalKey === "function" && projectStore.isGlobalKey(k)) return true;
+    if (projectCatalogMod && projectCatalogMod.GLOBAL_KEYS &&
+        Object.values(projectCatalogMod.GLOBAL_KEYS).indexOf(k) !== -1) return true;
+    return false;
+  }
   function sharedAtoms(atoms) {
-    return Object.fromEntries(Object.entries(atoms).filter(([k]) => !/^(?:composer-|chatgpt-conversation-prompt-drafts|codexrm:projects:)/.test(k)));
+    return Object.fromEntries(Object.entries(atoms).filter(([k]) =>
+      !/^(?:composer-|chatgpt-conversation-prompt-drafts|codexrm:projects:)/.test(k) && !isProjectGlobalAtomKey(k)));
   }
 
   // --- Per-device CCSwitch model catalog & composite routing bridge ---
@@ -1431,6 +1505,16 @@
     safeSetLS(modelDraftKey(deviceId), JSON.stringify(sel));
     try { window.dispatchEvent(new CustomEvent("codexrm:model-selection-changed", { detail: Object.assign({ deviceId: deviceId }, sel) })); } catch (_) {}
     return sel;
+  }
+  function clearDraftModelSelection(deviceId) {
+    if (!deviceId) return;
+    if (modelSelectionStore) modelSelectionStore.clearDraft(deviceId);
+    try {
+      if (window.localStorage) {
+        if (typeof window.localStorage.removeItem === "function") window.localStorage.removeItem(modelDraftKey(deviceId));
+        else window.localStorage.setItem(modelDraftKey(deviceId), "");
+      }
+    } catch (_) {}
   }
   function rememberKnownThread(thread) {
     if (!thread || !thread.id) return;
@@ -1522,8 +1606,8 @@
     }
     if (allowDraft && !providerId && (!thread || !thread.id)) {
       var draft = getDraftModelSelection(deviceId);
-      if (draft && draft.providerId && (!model || model === draft.model)) {
-        return { providerId: draft.providerId, model: draft.model, isComposite: false };
+      if (draft && draft.providerId && draft.model) {
+        return { providerId: draft.providerId, model: draft.model, isComposite: false, fromDraft: true };
       }
     }
     if (!providerId && model && meta && modelCatalogMod && typeof modelCatalogMod.resolveModelSelection === "function") {
@@ -1567,6 +1651,12 @@
     var thread = next.threadId ? (knownThreads.get(next.threadId) || null) : null;
     var rawModel = next.model ?? next.collaborationMode?.settings?.model;
     var resolved = resolveRequestedModel(deviceId, rawModel, next.codexrmProvider, thread, method === "thread/start");
+    if (method === "thread/start" || method === "thread/resume") {
+      if (next.modelProvider === "codex_vscode_copilot") delete next.modelProvider;
+      if (next.config && typeof next.config === "object" && !Array.isArray(next.config)) {
+        next.config = stripCopilotConfigOverrides(next.config);
+      }
+    }
     if (resolved.model && next.model !== undefined) next.model = resolved.model;
     else if (resolved.model && method === "thread/start") next.model = resolved.model;
     if (next.collaborationMode?.settings?.model && resolved.model) {
@@ -1575,6 +1665,9 @@
       });
     }
     if (method === "thread/start") {
+      clearDraftModelSelection(deviceId);
+      if (resolved.providerId) next.codexrmProvider = resolved.providerId;
+    } else if (method === "thread/resume") {
       if (resolved.providerId) next.codexrmProvider = resolved.providerId;
     } else if (method === "thread/settings/update" && next.threadId && resolved.providerId && resolved.model) {
       await ensureThreadProviderSwitched(deviceId, next.threadId, resolved.providerId, resolved.model, signal);
@@ -1582,12 +1675,44 @@
     return next;
   }
 
+  async function isKnownRemoteProjectId(deviceId, id) {
+    if (typeof id !== "string" || !id || id.indexOf("crm-proj-") === 0) return false;
+    if (!projectStore || deviceId !== getActiveDeviceId()) return false;
+    try {
+      await ensureProjectsReady();
+      var locals = projectStore.readGlobalKey("local-projects") || {};
+      return !!(locals[id] && locals[id].id === id);
+    } catch (_) {
+      return false;
+    }
+  }
+
   // --- Per-device project catalog & sidebar grouping bridge ---
   var projectCatalogMod = globalThis.CodexRMProjectCatalog || null;
   var projectRefreshPromise = null;
   var projectRefreshDevice = null;
+  var projectLastRefreshAt = 0;
+  var lastAutoProjectRefreshAt = 0;
   var projectAtomMirrorTimer = null;
-  var pendingProjectAtoms = {};
+  var dirtyProjectAtomDevices = {};
+  var persistedAtomsReadyResolve = null;
+  var persistedAtomsReadyPromise = new Promise(function (r) { persistedAtomsReadyResolve = r; });
+
+  function flushProjectAtomMirror() {
+    var devs = Object.keys(dirtyProjectAtomDevices);
+    dirtyProjectAtomDevices = {};
+    if (!projectStore || !devs.length) return;
+    var payload = {};
+    for (var i = 0; i < devs.length; i++) {
+      try {
+        var snap = projectStore.getPersistedSnapshot(devs[i]);
+        payload[projectStore.getStorageKey(devs[i])] = typeof snap === "string" ? snap : JSON.stringify(snap);
+      } catch (_) {}
+    }
+    if (Object.keys(payload).length) {
+      apiJSON("/api/client/persisted-atoms", { method: "PUT", body: { state: payload } }).catch(function () {});
+    }
+  }
   var projectStore = projectCatalogMod && typeof projectCatalogMod.createProjectStore === "function"
     ? projectCatalogMod.createProjectStore({
         getDeviceId: getActiveDeviceId,
@@ -1624,25 +1749,22 @@
         },
         onPersistedChange: function (key, value, dev) {
           if (!dev || !key) return;
-          var parsed = null;
-          try { parsed = typeof value === "string" ? JSON.parse(value) : value; } catch (_) { return; }
-          pendingProjectAtoms[key] = parsed;
+          dirtyProjectAtomDevices[dev] = true;
           if (projectAtomMirrorTimer) clearTimeout(projectAtomMirrorTimer);
           projectAtomMirrorTimer = setTimeout(function () {
             projectAtomMirrorTimer = null;
-            var payload = pendingProjectAtoms;
-            pendingProjectAtoms = {};
-            apiJSON("/api/client/persisted-atoms", { method: "PUT", body: { state: payload } }).catch(function () {});
+            flushProjectAtomMirror();
           }, 300);
         },
         onStateChange: function (dev, changedKeys) {
           if (!dev || dev !== getActiveDeviceId()) return;
-          var allKeys = projectCatalogMod && projectCatalogMod.GLOBAL_KEYS ? Object.values(projectCatalogMod.GLOBAL_KEYS) : [];
-          var keys = Array.isArray(changedKeys) && changedKeys.length ? changedKeys.filter(Boolean) : allKeys;
+          if (!Array.isArray(changedKeys)) return;
+          var keys = changedKeys.filter(Boolean);
+          if (!keys.length) return;
           for (var i = 0; i < keys.length; i++) {
             try { notifyAtom(keys[i], projectStore.readGlobalKey(keys[i])); } catch (_) {}
           }
-          if (keys.length) notifyGlobalState(keys);
+          notifyGlobalState(keys);
           try { window.dispatchEvent(new CustomEvent("codexrm:projects-changed", { detail: { deviceId: dev, keys: keys } })); } catch (_) {}
         },
         now: function () { return Date.now(); },
@@ -1652,22 +1774,51 @@
   function ensureProjectsReady() {
     var dev = getActiveDeviceId();
     if (!projectStore || !dev) return Promise.resolve();
-    if (projectRefreshPromise && projectRefreshDevice === dev) return projectRefreshPromise;
-    projectRefreshDevice = dev;
-    projectRefreshPromise = projectStore.refresh(dev, { force: false }).catch(function (e) {
-      recordNote("Project refresh skipped: " + (e && e.message || e));
+    return persistedAtomsReadyPromise.then(function () {
+      if (dev !== getActiveDeviceId()) return;
+      if (projectRefreshPromise && projectRefreshDevice === dev) return projectRefreshPromise;
+      if (projectRefreshDevice === dev && projectLastRefreshAt && Date.now() - projectLastRefreshAt < 10000) return;
+      return refreshProjectsAndCatalog(dev, projectLastRefreshAt > 0);
     });
-    return projectRefreshPromise;
   }
 
   function refreshProjectsAndCatalog(dev, force) {
-    if (!projectStore || !dev || dev !== getActiveDeviceId()) return Promise.resolve();
-    projectRefreshDevice = dev;
-    projectRefreshPromise = projectStore.refresh(dev, { force: !!force }).catch(function (e) {
-      recordNote("Project refresh failed: " + (e && e.message || e));
+    if (!projectStore || !dev) return Promise.resolve();
+    return persistedAtomsReadyPromise.then(function () {
+      if (dev !== getActiveDeviceId()) return;
+      projectRefreshDevice = dev;
+      var p = projectStore.refresh(dev, { force: !!force }).catch(function (e) {
+        recordNote("Project refresh failed: " + (e && e.message || e));
+      });
+      projectRefreshPromise = p;
+      return p.then(function (value) {
+        if (projectRefreshPromise === p) {
+          projectRefreshPromise = null;
+          projectLastRefreshAt = Date.now();
+        }
+        return value;
+      });
     });
-    return projectRefreshPromise;
   }
+
+  function maybeAutoRefreshProjects() {
+    try {
+      if (typeof document !== "undefined" && (document.hidden || document.visibilityState === "hidden")) return;
+    } catch (_) {}
+    var now = Date.now();
+    if (now - lastAutoProjectRefreshAt < 20000) return;
+    lastAutoProjectRefreshAt = now;
+    var dev = getActiveDeviceId();
+    if (dev && projectStore) refreshProjectsAndCatalog(dev, true);
+  }
+  try {
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", maybeAutoRefreshProjects);
+    }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("focus", maybeAutoRefreshProjects);
+    }
+  } catch (_) {}
   function draftIdentity(deviceId, workspace, threadId) {
     return JSON.stringify([deviceId, workspace, threadId]);
   }
@@ -1755,7 +1906,8 @@
   }
 
   async function updateAtom(key, value, patch) {
-    var previous = atomState[key] || {};
+    var previous = projectStore && projectStore.isGlobalKey(key)
+      ? (projectStore.readGlobalKey(key) || {}) : (atomState[key] || {});
     if (patch?.entries) {
       if (patch.expectedEntries && Object.entries(patch.expectedEntries).some(([name, expected]) =>
         expected.absent ? Object.hasOwn(previous, name) : JSON.stringify(previous[name]) !== JSON.stringify(expected.value))) return;
@@ -1772,6 +1924,7 @@
       return projectStore.writeGlobalKey(key, gVal);
     }
     saveAtom(key, value);
+    notifyGlobalState([key]);
     if (key !== DRAFT_ATOM) return;
     var changed = new Set([...Object.keys(previous), ...Object.keys(value || {})]);
     var writes = [];
@@ -1888,33 +2041,99 @@
     return roots[0];
   }
 
+  function isRemoteConfigSetting(key) {
+    return key === "projectlessWorkspaceRoot";
+  }
+
+  var remoteDesktopConfigCache = { deviceId: null, desktop: null, ts: 0 };
+  async function fetchRemoteDesktopConfig(force) {
+    var dev = getActiveDeviceId();
+    if (!dev) throw rpcError({ code: -32050, message: "请先配对并选择远程电脑" });
+    var cache = remoteDesktopConfigCache;
+    if (!force && cache.deviceId === dev && cache.desktop && Date.now() - cache.ts < 3000) return cache.desktop;
+    var res = await deviceRpc(dev, "config/read", {
+      includeLayers: false, cwd: null, excludeOrigins: true,
+    }, { allowCached: false, timeoutMs: 20000 });
+    var rawDesktop = res && res.config && typeof res.config.desktop === "object" && res.config.desktop !== null
+      ? res.config.desktop : (res && typeof res.desktop === "object" && res.desktop !== null ? res.desktop : {});
+    var rootVal = typeof rawDesktop.projectlessWorkspaceRoot === "string" && rawDesktop.projectlessWorkspaceRoot.trim()
+      ? rawDesktop.projectlessWorkspaceRoot.trim() : null;
+    var localeVal = typeof rawDesktop.localeOverride === "string" && rawDesktop.localeOverride.trim()
+      ? rawDesktop.localeOverride.trim() : null;
+    var desktop = { projectlessWorkspaceRoot: rootVal, localeOverride: localeVal };
+    remoteDesktopConfigCache = { deviceId: dev, desktop: desktop, ts: Date.now() };
+    return desktop;
+  }
+
+  function validateProjectlessRootValue(value) {
+    if (value === null) return null;
+    var s = typeof value === "string" ? value.trim() : "";
+    var valid = s.length > 0 && !/^~(?:[\\/]|$)/.test(s) && s.indexOf("\0") === -1 &&
+      (/^[A-Za-z]:[\\/]/.test(s) || /^\\\\[^\\/]+[\\/][^\\/]+/.test(s) || /^\/\/[^/]+\/[^/]+/.test(s) ||
+        (s.startsWith("/") && !s.startsWith("//")));
+    if (!valid) throw rpcError({ code: -32602, message: "项目外聊天目录必须是绝对路径（或 null）" });
+    return s;
+  }
+
+  async function resolveProjectlessWorkspaceRootPath(deviceId) {
+    var dev = deviceId || getActiveDeviceId();
+    if (!dev) return null;
+    var desktop = await fetchRemoteDesktopConfig(false);
+    return desktop && typeof desktop.projectlessWorkspaceRoot === "string" && desktop.projectlessWorkspaceRoot
+      ? desktop.projectlessWorkspaceRoot : null;
+  }
+
+  function validateProjectlessPathsResult(result) {
+    if (!result || typeof result.cwd !== "string" || !result.cwd.trim() ||
+        typeof result.outputDirectory !== "string" || !result.outputDirectory.trim() ||
+        typeof result.workspaceRoot !== "string" || !result.workspaceRoot.trim()) {
+      throw rpcError({ code: -32603, message: "远端项目外目录创建结果缺少有效的 cwd / outputDirectory / workspaceRoot" });
+    }
+    return { cwd: result.cwd, workspaceRoot: result.workspaceRoot, outputDirectory: result.outputDirectory };
+  }
+
   async function createRemotePaths(opts, signal) {
+    opts = opts || {};
     var deviceId = getActiveDeviceId();
     if (!deviceId) throw rpcError({ code: -32050, message: "请先连接远程电脑" });
-    try {
-      var response = await apiJSON("/api/client/projects/create-paths", {
-        method: "POST", signal,
-        body: { deviceId, path: opts.path || selectedWorkspace(deviceId), directoryName: opts.directoryName },
-      });
-      signal.throwIfAborted();
-      if (deviceId !== getActiveDeviceId()) throw new Error("远程设备已切换");
-      if (response.ok === false || response.error || response.cached) throw rpcError(response);
-      var result = response.result || response;
-      var cwd = result.cwd || result.path || result.workspaceRoot;
-      if (typeof cwd === "string" && cwd.trim()) {
-        return { cwd, workspaceRoot: result.workspaceRoot || cwd, outputDirectory: result.outputDirectory || cwd };
-      }
-      throw new Error("远程电脑没有返回工作区路径");
-    } catch (err) {
-      var status = Number(err && err.status);
-      if (![404, 405, 501, 502].includes(status) && err?.code !== -32601 &&
-          !/unknown (?:codexrm )?method|method not found|not implemented|unsupported|不支持.*(?:方法|接口)|未实现|方法不存在/i.test(String(err && err.message || ""))) throw err;
+    var args = {
+      hostId: typeof opts.hostId === "string" && opts.hostId ? opts.hostId : "local",
+      createSplitDirectories: opts.createSplitDirectories !== false,
+    };
+    if (opts.directoryName !== undefined && opts.directoryName !== null) args.directoryName = opts.directoryName;
+    if (opts.prompt !== undefined && opts.prompt !== null) args.prompt = opts.prompt;
+    if (typeof opts.path === "string" && opts.path.trim()) {
+      args.path = opts.path.trim();
+    } else {
+      try {
+        var configured = await resolveProjectlessWorkspaceRootPath(deviceId);
+        if (configured) args.path = configured;
+      } catch (_) {}
     }
-    // Older agents have no dedicated projectless method. Use an existing
-    // directory from a fresh remote workspace query, never a guessed path.
-    var root = await remoteRoot(signal);
-    signal.throwIfAborted();
-    return { cwd: root, workspaceRoot: root, outputDirectory: root };
+    if (signal && typeof signal.throwIfAborted === "function") signal.throwIfAborted();
+    var res;
+    try {
+      res = await deviceRpc(deviceId, "codexrm/projectless/create-paths", args, {
+        allowCached: false, timeoutMs: 20000, signal: signal,
+      });
+    } catch (err) {
+      if (!err || err.code !== -32601) throw err;
+      if (signal && typeof signal.throwIfAborted === "function") signal.throwIfAborted();
+      try {
+        var legacyArgs = Object.assign({}, args, { projectless: true });
+        res = await deviceRpc(deviceId, "codexrm/projects/create-paths", legacyArgs, {
+          allowCached: false, timeoutMs: 20000, signal: signal,
+        });
+      } catch (legacyErr) {
+        if (legacyErr && legacyErr.name === "AbortError") throw legacyErr;
+        throw rpcError({
+          code: legacyErr?.code ?? err.code ?? -32601,
+          message: "远端 Agent 不支持新版项目外目录分配，请升级远端 Agent（" + (legacyErr?.message || err.message || "unknown method") + "）",
+        });
+      }
+    }
+    if (signal && typeof signal.throwIfAborted === "function") signal.throwIfAborted();
+    return validateProjectlessPathsResult(res);
   }
 
   function createWorkspaceTask(opts = {}) {
@@ -2403,7 +2622,14 @@
         }
         return { value: atomState[key] };
       },
-      write: async function (key, value) { await updateAtom(key, value); return { success: true }; },
+      write: async function (key, value) {
+        if (key === "project-order") throw new Error('State key "project-order" cannot be written directly');
+        if (["thread-project-assignments", "projectless-thread-ids", "queued-follow-ups"].indexOf(key) !== -1) {
+          return { success: false };
+        }
+        var res = await updateAtom(key, value);
+        return { success: res && typeof res.success === "boolean" ? res.success : true };
+      },
       subscribe: function (cbStub) {
         var cb = dupIfRpc(cbStub);
         if (typeof cb !== "function") return makeDisposable();
@@ -2491,8 +2717,56 @@
         return projectStore ? projectStore.pinnedThreads.deleteSection(opts) : { success: true };
       },
     },
+    projectlessWorkspace: {
+      chooseDirectory: async function (opts) {
+        var dev = getActiveDeviceId();
+        var defaultPath = "";
+        try {
+          defaultPath = await resolveProjectlessWorkspaceRootPath(dev) || "";
+          if (!defaultPath) {
+            var rootInfo = await explicitServices.projectlessThreads.readWorkspaceRoot();
+            defaultPath = rootInfo && typeof rootInfo.workspaceRoot === "string" ? rootInfo.workspaceRoot : "";
+          }
+        } catch (_) { defaultPath = defaultPath || ""; }
+        return new Promise(function (resolve) {
+          var settled = false;
+          var timer = setTimeout(function () {
+            if (settled) return;
+            settled = true;
+            resolve(null);
+          }, 5 * 60 * 1000);
+          function complete(value) {
+            if (settled) return;
+            settled = true;
+            try { clearTimeout(timer); } catch (_) {}
+            resolve(typeof value === "string" && value.trim() ? value.trim() : null);
+          }
+          try {
+            window.dispatchEvent(new CustomEvent("codexrm:pick-projectless-directory", {
+              detail: { defaultPath: defaultPath, deviceId: dev, complete: complete },
+            }));
+          } catch (_) {
+            settled = true;
+            try { clearTimeout(timer); } catch (_) {}
+            resolve(null);
+          }
+        });
+      },
+    },
     projectlessThreads: {
-      readWorkspaceRoot: function () { return remoteRoot(); },
+      readWorkspaceRoot: async function () {
+        var dev = getActiveDeviceId();
+        var configured = await resolveProjectlessWorkspaceRootPath(dev);
+        if (configured) return { workspaceRoot: configured };
+        try {
+          var r = await deviceRpc(dev, "codexrm/projectless/default-root", {}, { allowCached: false, timeoutMs: 15000 });
+          if (r && typeof r.workspaceRoot === "string" && r.workspaceRoot) return { workspaceRoot: r.workspaceRoot };
+          throw rpcError({ code: -32603, message: "远端未返回有效的项目外默认目录" });
+        } catch (e) {
+          if (e && e.code === -32601) return { workspaceRoot: await remoteRoot() };
+          throw e;
+        }
+      },
       createPaths: createWorkspaceTask,
     },
     tppLocalExecutor: {
@@ -2593,48 +2867,111 @@
     },
     settings: {
       read: async function (key) {
-        if (key === "localeOverride") return { value: currentLocale() };
-        return { value: Object.hasOwn(persistedSettings, key) ? persistedSettings[key] : null };
+        if (isRemoteConfigSetting(key)) {
+          var desktop = await fetchRemoteDesktopConfig(false);
+          var configured = desktop && typeof desktop[key] === "string" && desktop[key] ? desktop[key] : null;
+          return { configured: configured, effective: configured };
+        }
+        if (key === "localeOverride") {
+          var localLoc = typeof persistedSettings.localeOverride === "string" && persistedSettings.localeOverride.trim()
+            ? persistedSettings.localeOverride.trim() : null;
+          if (localLoc) return { configured: localLoc, effective: localLoc };
+          var remoteLoc = null;
+          try {
+            var rd = await fetchRemoteDesktopConfig(false);
+            remoteLoc = rd && typeof rd.localeOverride === "string" && rd.localeOverride ? rd.localeOverride : null;
+          } catch (_) {}
+          return { configured: remoteLoc, effective: remoteLoc || currentLocale() };
+        }
+        var localVal = Object.hasOwn(persistedSettings, key) && persistedSettings[key] !== undefined
+          ? persistedSettings[key] : null;
+        return { configured: localVal, effective: localVal };
       },
       readAll: async function () {
-        var values = Object.assign({}, persistedSettings, { localeOverride: currentLocale() });
-        return { values: values, configuredValues: values };
+        var dev = getActiveDeviceId();
+        var rd = null;
+        try {
+          rd = await fetchRemoteDesktopConfig(false);
+        } catch (_) {
+          if (dev && remoteDesktopConfigCache.deviceId === dev) rd = remoteDesktopConfigCache.desktop;
+        }
+        var values = Object.assign({}, persistedSettings);
+        var configuredValues = Object.assign({}, persistedSettings);
+        delete values.projectlessWorkspaceRoot;
+        delete configuredValues.projectlessWorkspaceRoot;
+        var rootConfigured = rd && typeof rd.projectlessWorkspaceRoot === "string" && rd.projectlessWorkspaceRoot
+          ? rd.projectlessWorkspaceRoot : null;
+        values.projectlessWorkspaceRoot = rootConfigured;
+        configuredValues.projectlessWorkspaceRoot = rootConfigured;
+        var localLoc = typeof persistedSettings.localeOverride === "string" && persistedSettings.localeOverride.trim()
+          ? persistedSettings.localeOverride.trim() : null;
+        var locConfigured = localLoc || (rd && typeof rd.localeOverride === "string" && rd.localeOverride ? rd.localeOverride : null);
+        values.localeOverride = locConfigured || currentLocale();
+        configuredValues.localeOverride = locConfigured;
+        return { values: values, configuredValues: configuredValues };
       },
       write: async function (key, value) {
-        if (typeof key === "string" && key) {
-          if (key === "localeOverride") setLocalePreference(value || "zh-CN");
-          else {
-            persistedSettings[key] = value;
-            savePersistedSettings();
-            var changed = {};
-            changed[key] = value;
-            notifySettingsSubscribers(changed);
+        if (typeof key !== "string" || !key) return;
+        if (isRemoteConfigSetting(key)) {
+          var normalized = validateProjectlessRootValue(value);
+          var dev = getActiveDeviceId();
+          if (!dev) throw rpcError({ code: -32050, message: "请先配对并选择远程电脑" });
+          await deviceRpc(dev, "config/batchWrite", {
+            edits: [{ keyPath: "desktop.projectlessWorkspaceRoot", mergeStrategy: "replace", value: normalized }],
+          }, { allowCached: false, timeoutMs: 20000 });
+          if (Object.hasOwn(persistedSettings, "projectlessWorkspaceRoot")) {
+            delete persistedSettings.projectlessWorkspaceRoot;
           }
+          savePersistedSettings();
+          var prevDesktop = remoteDesktopConfigCache.deviceId === dev && remoteDesktopConfigCache.desktop
+            ? remoteDesktopConfigCache.desktop : { projectlessWorkspaceRoot: null, localeOverride: null };
+          remoteDesktopConfigCache = {
+            deviceId: dev,
+            desktop: Object.assign({}, prevDesktop, { projectlessWorkspaceRoot: normalized }),
+            ts: Date.now(),
+          };
+          notifySettingsSubscribers("projectlessWorkspaceRoot", normalized, normalized);
+          return;
         }
-        return { success: true };
+        if (key === "localeOverride") {
+          setLocalePreference(value);
+          return;
+        }
+        persistedSettings[key] = value;
+        savePersistedSettings();
+        notifySettingsSubscribers(key, value === undefined ? null : value, value === undefined ? null : value);
       },
       set: async function (key, value) {
         return explicitServices.settings.write(key, value);
       },
       update: async function (patch) {
         if (patch && typeof patch === "object") {
-          Object.keys(patch).forEach(function (k) {
-            if (k === "localeOverride") setLocalePreference(patch[k] || "zh-CN");
-            else persistedSettings[k] = patch[k];
-          });
-          savePersistedSettings();
-          notifySettingsSubscribers(patch);
+          for (var k of Object.keys(patch)) {
+            await explicitServices.settings.write(k, patch[k]);
+          }
         }
-        var values = Object.assign({}, persistedSettings, { localeOverride: currentLocale() });
-        return { values: values };
+        return explicitServices.settings.readAll();
       },
-      subscribe: function (cbStub) {
-        var cb = dupIfRpc(cbStub);
+      subscribe: async function (keyOrNull, cbStub) {
+        var key = null;
+        var rawCb = cbStub;
+        if (cbStub === undefined && (typeof keyOrNull === "function" ||
+            (keyOrNull && typeof keyOrNull === "object" &&
+              (typeof keyOrNull.dup === "function" || typeof keyOrNull.call === "function")))) {
+          rawCb = keyOrNull;
+        } else {
+          key = keyOrNull == null ? null : String(keyOrNull);
+        }
+        var cb = dupIfRpc(rawCb);
         if (typeof cb !== "function") return makeDisposable();
-        settingsSubscribers.add(cb);
+        var entry = { key: key, cb: cb };
+        settingsSubscribers.add(entry);
         var dispose = makeDisposable(function () {
-          settingsSubscribers.delete(cb);
-          try { if (cb && cb[Symbol.dispose]) cb[Symbol.dispose](); } catch (_) {}
+          settingsSubscribers.delete(entry);
+          try {
+            if (cb && cb[Symbol.dispose]) cb[Symbol.dispose]();
+            else if (cb && typeof cb.dispose === "function") cb.dispose();
+          } catch (_) {}
         });
         try { if (cb && typeof cb.onRpcBroken === "function") cb.onRpcBroken(function () { dispose.unsubscribe(); }); } catch (_) {}
         return dispose;
@@ -2741,7 +3078,7 @@
     "statsig", "statsigEvaluations", "terminal", "threadReadState", "histogramCollector",
     "remoteConnections", "applicationMenu", "cumberbatch", "detachedWindows",
     "userVerification", "performanceTelemetry", "windowNavigation", "statsigClient",
-    "savedCustomSections",
+    "savedCustomSections", "copilot",
   ]);
 
   // --- Native in-process AppServerManager (sw) exposed as capnweb RpcTarget ---
@@ -3162,7 +3499,13 @@
       if (deviceId !== getActiveDeviceId()) throw new Error("远程设备已切换");
       await Promise.all(draftWrites.values());
       safeSetLS("codexrm:workspace:" + deviceId, path);
-      window.location.reload();
+      workspaceRootsCache = null;
+      if (typeof path === "string" && path.trim()) draftWorkspace = path.trim();
+      await refreshProjectsAndCatalog(deviceId, true);
+      try {
+        window.dispatchEvent(new CustomEvent("codexrm:workspace-changed", { detail: { deviceId: deviceId, path: path } }));
+      } catch (_) {}
+      return { ok: true, path: path };
     },
     switchDevice: async function (deviceId) {
       await Promise.all(draftWrites.values());
@@ -3241,10 +3584,18 @@
   };
   window.CodexRM = CodexRMApi;
 
+  function resolvePersistedAtomsReady() {
+    if (persistedAtomsReadyResolve) {
+      persistedAtomsReadyResolve();
+      persistedAtomsReadyResolve = null;
+    }
+  }
+  setTimeout(resolvePersistedAtomsReady, 5000);
+
   function start() {
     try {
       installImgScrubber();
-      if (!document.documentElement) return;
+      if (!document.documentElement) { resolvePersistedAtomsReady(); return; }
       bootstrapAuth().then(async function (boot) {
         connectEventsWS();
         await Promise.all([
@@ -3254,19 +3605,23 @@
               var dev = getActiveDeviceId();
               if (projectStore && dev) {
                 var pKey = projectStore.getStorageKey(dev);
-                if (res.state[pKey]) {
-                  try { projectStore.loadPersistedSnapshot(dev, res.state[pKey]); } catch (_) {}
+                if (res.state[pKey] != null && res.state[pKey] !== "") {
+                  try {
+                    projectStore.loadPersistedSnapshot(dev, res.state[pKey]);
+                    var snap = projectStore.getPersistedSnapshot(dev);
+                    safeSetLS(pKey, typeof snap === "string" ? snap : JSON.stringify(snap));
+                  } catch (_) {}
                 }
               }
               atomState = Object.assign({}, atomState, sharedAtoms(res.state));
-              if (projectStore) projectStore.applyDefaultAtoms(atomState);
-              safeSetLS("codexrm:persistedAtoms", JSON.stringify(sharedAtoms(atomState)));
-            } else if (projectStore) {
-              projectStore.applyDefaultAtoms(atomState);
             }
+            if (projectStore) projectStore.applyDefaultAtoms(atomState);
+            safeSetLS("codexrm:persistedAtoms", JSON.stringify(sharedAtoms(atomState)));
           }).catch(e => {
             if (projectStore) projectStore.applyDefaultAtoms(atomState);
             recordError("persisted-atoms", e.message);
+          }).finally(function () {
+            resolvePersistedAtomsReady();
           }),
         ]);
         var bootDev = getActiveDeviceId();

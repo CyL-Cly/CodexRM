@@ -90,6 +90,71 @@ func sandboxPolicyMap(mode string) map[string]any {
 	}
 }
 
+func filterWritableRootsWithoutTilde(v any) []any {
+	out := []any{}
+	switch list := v.(type) {
+	case []string:
+		for _, s := range list {
+			if s != "~" {
+				out = append(out, s)
+			}
+		}
+	case []any:
+		for _, item := range list {
+			if s, ok := item.(string); ok && s != "~" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func (req SendRequest) turnSandboxPolicy() map[string]any {
+	if len(req.SandboxPolicy) > 0 {
+		policy := make(map[string]any, len(req.SandboxPolicy))
+		for k, v := range req.SandboxPolicy {
+			policy[k] = v
+		}
+		if mode, ok := policy["type"].(string); ok {
+			switch mode {
+			case "workspace-write":
+				policy["type"] = "workspaceWrite"
+			case "read-only":
+				policy["type"] = "readOnly"
+			case "danger-full-access":
+				policy["type"] = "dangerFullAccess"
+			}
+		}
+		if roots, exists := policy["writableRoots"]; exists {
+			policy["writableRoots"] = filterWritableRootsWithoutTilde(roots)
+		}
+		return policy
+	}
+	policy := sandboxPolicyMap(req.Sandbox)
+	if policy["type"] == "workspaceWrite" && len(req.RuntimeWorkspaceRoots) > 0 {
+		roots := filterWritableRootsWithoutTilde(req.RuntimeWorkspaceRoots)
+		if len(roots) > 0 {
+			policy["writableRoots"] = roots
+		}
+	}
+	return policy
+}
+
+func (req SendRequest) applyTurnStartFields(params map[string]any) {
+	if req.Cwd != "" {
+		params["cwd"] = req.Cwd
+	}
+	if len(req.RuntimeWorkspaceRoots) > 0 {
+		params["runtimeWorkspaceRoots"] = req.RuntimeWorkspaceRoots
+	}
+	if len(req.ResponsesapiClientMetadata) > 0 {
+		params["responsesapiClientMetadata"] = req.ResponsesapiClientMetadata
+	}
+	if len(req.ResponsesapiClientMetadataSnake) > 0 {
+		params["responsesapi_client_metadata"] = req.ResponsesapiClientMetadataSnake
+	}
+}
+
 type SendRequest struct {
 	ThreadID          string      `json:"threadId"`
 	Cwd               string      `json:"cwd"`
@@ -111,6 +176,11 @@ type SendRequest struct {
 	ClientMsgID       string      `json:"clientMsgId"`
 	DeliveryID        string      `json:"deliveryId"`
 	AllowOfflineQueue bool        `json:"allowOfflineQueue"`
+
+	SandboxPolicy                   map[string]any `json:"sandboxPolicy,omitempty"`
+	RuntimeWorkspaceRoots           []string       `json:"runtimeWorkspaceRoots,omitempty"`
+	ResponsesapiClientMetadata      map[string]any `json:"responsesapiClientMetadata,omitempty"`
+	ResponsesapiClientMetadataSnake map[string]any `json:"responsesapi_client_metadata,omitempty"`
 }
 
 type SendResult struct {
@@ -434,8 +504,9 @@ func (s *Server) deliverOnline(ctx context.Context, dev *deviceSession, req Send
 	} else {
 		params = trackedID(map[string]any{
 			"threadId": threadID, "approvalPolicy": req.ApprovalPolicy,
-			"sandboxPolicy": sandboxPolicyMap(req.Sandbox), "input": input,
+			"sandboxPolicy": req.turnSandboxPolicy(), "input": input,
 		})
+		req.applyTurnStartFields(params)
 		if req.Model != "" {
 			params["model"] = req.Model
 		}

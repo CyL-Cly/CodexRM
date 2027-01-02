@@ -2224,7 +2224,227 @@ function handleTrayAction(p) {
   if (!STATE.ui.open) openPanel(STATE.ui.tab || 'devices');
 }
 
+let projectlessDirPicker = null;
+
+function renderProjectlessDirPicker() {
+  const state = projectlessDirPicker;
+  if (!state || !state.dialog) return;
+  const listEl = state.dialog.querySelector('#crm-pl-dir-list');
+  if (listEl) {
+    if (!state.browseAvailable) {
+      listEl.innerHTML = '<div class="crm-pl-empty">远端目录浏览不可用或需要手动输入，请直接填写下方远端绝对路径。</div>';
+    } else {
+      const page = state.page || {};
+      const rawEntries = page.path ? (page.directories || []) : (page.roots || page.directories || []);
+      const dirs = (Array.isArray(rawEntries) ? rawEntries : [])
+        .map(d => typeof d === 'string' ? { name: d, path: d } : d)
+        .filter(d => d && typeof d.path === 'string' && d.path);
+      listEl.innerHTML = dirs.length
+        ? dirs.map(d => `<button type="button" class="crm-btn crm-xs crm-pl-dir-item" data-crm-pl-dir="${esc(d.path)}" title="${esc(d.path)}">${esc(d.name || d.path)}</button>`).join('')
+        : '<div class="crm-pl-empty">该目录下暂无可进入的子目录（仍可确定选择此目录）</div>';
+    }
+  }
+  const currentEl = state.dialog.querySelector('#crm-pl-dir-current');
+  if (currentEl) currentEl.textContent = state.browseAvailable && state.browsePath
+    ? `远端当前位置：${state.browsePath}` : '输入模式：直接填写远端电脑上的绝对目录路径';
+  const upBtn = state.dialog.querySelector('[data-crm-pl-act="up"]');
+  if (upBtn) upBtn.disabled = !(state.browseAvailable && state.browsePath);
+  const useCurBtn = state.dialog.querySelector('[data-crm-pl-act="use-current"]');
+  if (useCurBtn) useCurBtn.disabled = !(state.browseAvailable && state.browsePath);
+  const statusEl = state.dialog.querySelector('#crm-pl-dir-status');
+  if (statusEl) statusEl.textContent = state.browseLoading ? '正在读取远端目录…' : (state.browseError || '');
+  const errEl = state.dialog.querySelector('#crm-pl-dir-error');
+  if (errEl) errEl.textContent = state.error || '';
+}
+
+function finishProjectlessDirPicker(value) {
+  const state = projectlessDirPicker;
+  if (!state || state.done) return;
+  state.done = true;
+  projectlessDirPicker = null;
+  try { if (state.dialog.open && typeof state.dialog.close === 'function') state.dialog.close(); } catch (_) {}
+  try { state.dialog.remove(); } catch (_) {}
+  try { state.complete(value); } catch (_) {}
+}
+
+function confirmProjectlessDirPicker() {
+  const state = projectlessDirPicker;
+  if (!state || state.done) return false;
+  const inputEl = state.dialog.querySelector('#crm-pl-dir-input');
+  const raw = inputEl && typeof inputEl.value === 'string' ? inputEl.value : state.inputValue;
+  const value = String(raw == null ? '' : raw).trim();
+  if (!value || value.startsWith('~')) {
+    state.error = '请输入非空的远端绝对路径（不能以 ~ 开头）';
+    renderProjectlessDirPicker();
+    return false;
+  }
+  finishProjectlessDirPicker(value);
+  return true;
+}
+
+async function browseProjectlessDir(path) {
+  const state = projectlessDirPicker;
+  if (!state || state.done) return;
+  const dev = state.deviceId || STATE.activeDeviceId || '';
+  const seq = ++state.browseSeq;
+  const target = typeof path === 'string' ? path.trim() : '';
+  state.browseLoading = true;
+  state.browseError = '';
+  renderProjectlessDirPicker();
+  let r = null;
+  try {
+    const params = target ? new URLSearchParams({ path: target }) : new URLSearchParams({ rootsOnly: '1' });
+    r = await api(`/api/client/devices/${encodeURIComponent(dev)}/fs?${params}`);
+  } catch (e) {
+    r = { ok: false, error: String(e?.message || e || 'browse failed') };
+  }
+  if (projectlessDirPicker !== state || state.done || seq !== state.browseSeq) return;
+  state.browseLoading = false;
+  const page = r?.result && typeof r.result === 'object' &&
+    (r.result.directories || r.result.roots || r.result.path !== undefined) ? r.result : r;
+  const status = typeof r?.status === 'number' ? r.status : 200;
+  const failed = !r || r.ok === false || r.allowed === false || page?.manualFallback || status === 403 || status >= 400;
+  if (failed) {
+    state.browseAvailable = false;
+    const msg = r?.error ? (typeof r.error === 'string' ? r.error : r.error.message) : '';
+    state.browseError = msg
+      ? `远端目录浏览不可用（${msg}），已切换为纯路径输入模式。`
+      : '远端目录浏览不可用，已切换为纯路径输入模式（请直接输入远端绝对路径）。';
+  } else {
+    state.browseAvailable = true;
+    state.browseError = '';
+    state.page = page && typeof page === 'object' ? page : {};
+    state.browsePath = typeof state.page.path === 'string' ? state.page.path : target;
+  }
+  renderProjectlessDirPicker();
+}
+
+function openProjectlessDirectoryPicker(detail) {
+  const d = detail && typeof detail === 'object' ? detail : {};
+  if (projectlessDirPicker) finishProjectlessDirPicker(null);
+  const completeRaw = typeof d.complete === 'function' ? d.complete : function () {};
+  let called = false;
+  const complete = value => {
+    if (called) return;
+    called = true;
+    completeRaw(value);
+  };
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    complete(null);
+    return null;
+  }
+  if (!root) {
+    try { mount(); } catch (_) {}
+  }
+  const defaultPath = typeof d.defaultPath === 'string' ? d.defaultPath : '';
+  const dialog = document.createElement('dialog');
+  dialog.className = 'crm-scanner crm-pl-picker';
+  dialog.setAttribute('aria-labelledby', 'crm-pl-dir-title');
+  dialog.innerHTML = `
+    <div class="crm-pl-picker-head">
+      <span class="crm-pl-picker-title" id="crm-pl-dir-title">选择项目外聊天文件夹（远端）</span>
+      <button type="button" class="crm-btn crm-xs" data-crm-pl-act="cancel">取消</button>
+    </div>
+    <div class="crm-pl-picker-toolbar">
+      <button type="button" class="crm-btn crm-xs" data-crm-pl-act="roots">盘符 / 根目录</button>
+      <button type="button" class="crm-btn crm-xs" data-crm-pl-act="up">上一级</button>
+      <button type="button" class="crm-btn crm-xs" data-crm-pl-act="browse">浏览输入的路径</button>
+    </div>
+    <div class="crm-pl-picker-current" id="crm-pl-dir-current"></div>
+    <div class="crm-pl-dir-list" id="crm-pl-dir-list"></div>
+    <label class="crm-pl-picker-label" for="crm-pl-dir-input">远端绝对路径</label>
+    <input class="crm-input crm-pl-picker-input" id="crm-pl-dir-input" data-crm-pl-input="1" value="${esc(defaultPath)}" placeholder="例如 E:\\root 或 /home/user/Codex" />
+    <div class="crm-pl-picker-status" id="crm-pl-dir-status" role="status"></div>
+    <div class="crm-pl-picker-error" id="crm-pl-dir-error"></div>
+    <div class="crm-pl-picker-footer">
+      <button type="button" class="crm-btn crm-xs" data-crm-pl-act="use-current">选择当前浏览目录</button>
+      <button type="button" class="crm-btn crm-primary" data-crm-pl-act="confirm">确定</button>
+    </div>`;
+
+  const initialInputEl = dialog.querySelector('#crm-pl-dir-input');
+  if (initialInputEl) initialInputEl.value = defaultPath;
+  const state = {
+    dialog,
+    complete,
+    defaultPath,
+    inputValue: defaultPath,
+    deviceId: typeof d.deviceId === 'string' ? d.deviceId : (STATE.activeDeviceId || ''),
+    page: null,
+    browsePath: '',
+    browseAvailable: true,
+    browseLoading: false,
+    browseError: '',
+    browseSeq: 0,
+    error: '',
+    done: false,
+  };
+  projectlessDirPicker = state;
+
+  dialog.addEventListener('click', e => {
+    const target = e.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const dirBtn = target.closest('[data-crm-pl-dir]');
+    if (dirBtn) {
+      const dirPath = dirBtn.dataset.crmPlDir;
+      browseProjectlessDir(dirPath);
+      return;
+    }
+    const actBtn = target.closest('[data-crm-pl-act]');
+    if (!actBtn) return;
+    const act = actBtn.dataset.crmPlAct;
+    if (act === 'cancel') { finishProjectlessDirPicker(null); return; }
+    if (act === 'confirm') { confirmProjectlessDirPicker(); return; }
+    if (act === 'roots') { browseProjectlessDir(''); return; }
+    if (act === 'up') { browseProjectlessDir(state.page?.parent || ''); return; }
+    if (act === 'browse') {
+      const inputEl = dialog.querySelector('#crm-pl-dir-input');
+      browseProjectlessDir(inputEl && typeof inputEl.value === 'string' ? inputEl.value : state.inputValue);
+      return;
+    }
+    if (act === 'use-current' && state.browseAvailable && state.browsePath) {
+      state.inputValue = state.browsePath;
+      const inputEl = dialog.querySelector('#crm-pl-dir-input');
+      if (inputEl) inputEl.value = state.browsePath;
+      state.error = '';
+      renderProjectlessDirPicker();
+    }
+  });
+  dialog.addEventListener('input', e => {
+    const inputEl = dialog.querySelector('#crm-pl-dir-input');
+    if (e.target === inputEl || e.target?.dataset?.crmPlInput !== undefined) {
+      if (inputEl && typeof inputEl.value === 'string') state.inputValue = inputEl.value;
+      state.error = '';
+    }
+  });
+  dialog.addEventListener('cancel', e => {
+    e.preventDefault?.();
+    finishProjectlessDirPicker(null);
+  });
+  dialog.addEventListener('close', () => {
+    if (!state.done) finishProjectlessDirPicker(null);
+  });
+  dialog.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      e.preventDefault?.();
+      finishProjectlessDirPicker(null);
+    }
+  });
+
+  const parentEl = root || document.body || document.documentElement;
+  parentEl.appendChild(dialog);
+  try { dialog.showModal(); } catch (_) {}
+  renderProjectlessDirPicker();
+  browseProjectlessDir(defaultPath || '');
+  return state;
+}
+
 function installHostAndBridgeListeners() {
+  window.addEventListener('codexrm:pick-projectless-directory', e => {
+    openProjectlessDirectoryPicker(e?.detail || {});
+  });
+  window.addEventListener('pagehide', () => {
+    if (projectlessDirPicker) finishProjectlessDirPicker(null);
+  });
   window.addEventListener('codexrm:event', e => {
     const detail = e.detail || {};
     const type = detail.type;

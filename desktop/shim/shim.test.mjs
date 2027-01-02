@@ -126,27 +126,61 @@ test('fallback manager and native bus preserve structured ambiguous errors', asy
   assert.equal(messages.find(m => m.message?.id === 9).message.error.data.ambiguous, true)
 })
 
-test('projectless task prefers remote path creation and sends the originating device', async () => {
-  const { services, calls } = await client(({ url }) => url.endsWith('/create-paths') ? ok({ cwd: '/linux/created', workspaceRoot: '/linux' }) : undefined)
-  const paths = await services.projectlessThreads.createPaths({ directoryName: 'example' }).wait()
-  assert.equal(paths.cwd, '/linux/created')
-  assert.equal(calls.at(-1).body.deviceId, 'a')
-  assert.equal(calls.at(-1).method, 'POST')
+test('projectless task creates paths through generic device RPC with prompt and split defaults', async () => {
+  const { services, calls } = await client(({ url, body }) => {
+    if (url.endsWith('/rpc') && body?.method === 'config/read') return ok({ config: { desktop: { projectlessWorkspaceRoot: '/linux/root' } } })
+    if (url.endsWith('/rpc') && body?.method === 'codexrm/projectless/create-paths') {
+      return ok({ cwd: '/linux/root/2027-01-02/example', workspaceRoot: '/linux/root', outputDirectory: '/linux/root/2027-01-02/example/outputs' })
+    }
+  })
+  const paths = await services.projectlessThreads.createPaths({ directoryName: 'example', prompt: 'Build example' }).wait()
+  assert.deepEqual(plain(paths), {
+    cwd: '/linux/root/2027-01-02/example',
+    workspaceRoot: '/linux/root',
+    outputDirectory: '/linux/root/2027-01-02/example/outputs',
+  })
+  const rpcCall = calls.filter(c => c.url === '/api/client/devices/a/rpc' && c.body?.method === 'codexrm/projectless/create-paths').at(-1)
+  assert.equal(rpcCall.method, 'POST')
+  assert.equal(rpcCall.url, '/api/client/devices/a/rpc')
+  assert.equal(rpcCall.body.params.directoryName, 'example')
+  assert.equal(rpcCall.body.params.prompt, 'Build example')
+  assert.equal(rpcCall.body.params.createSplitDirectories, true)
+  assert.equal(rpcCall.body.params.path, '/linux/root')
 })
 
-test('projectless task performs a fresh workspace request and fails offline', async () => {
-  let offline = false
-  const { services, calls } = await client(({ url }) => offline && url.endsWith('/workspaces') ? { ok: false, error: 'offline' } : undefined)
-  const before = calls.length
+test('projectless task keeps task handle contract, rejects business errors without fallback, and honors abort', async () => {
+  let failMode = null
+  const { services } = await client(({ url, body }) => {
+    if (url.endsWith('/rpc') && body?.method === 'config/read') return ok({ config: { desktop: {} } })
+    if (url.endsWith('/rpc') && body?.method === 'codexrm/projectless/default-root') return ok({ workspaceRoot: '/remote/Documents/Codex' })
+    if (url.endsWith('/rpc') && body?.method === 'codexrm/projectless/create-paths') {
+      if (failMode === 'denied') return { ok: false, code: -32602, error: { code: -32602, message: '目录创建权限不足' } }
+      if (failMode === 'offline') return { ok: false, code: -32050, error: { code: -32050, message: 'offline' } }
+      return ok({
+        cwd: '/remote/Documents/Codex/2027-01-02/example',
+        workspaceRoot: '/remote/Documents/Codex',
+        outputDirectory: '/remote/Documents/Codex/2027-01-02/example/outputs',
+      })
+    }
+  })
+  const root = await services.projectlessThreads.readWorkspaceRoot()
+  assert.deepEqual(plain(root), { workspaceRoot: '/remote/Documents/Codex' })
   const task = services.projectlessThreads.createPaths({ directoryName: 'example' })
   for (const k of ['wait', 'cancel', 'onRpcBroken', Symbol.dispose]) assert.equal(typeof task[k], 'function')
-  assert.deepEqual(plain(await task.wait()), { cwd: '/work', workspaceRoot: '/work', outputDirectory: '/work' })
-  assert.ok(calls.slice(before).some(c => c.url === '/api/client/devices/a/workspaces'))
+  const paths = plain(await task.wait())
+  assert.ok(paths.cwd.startsWith('/remote/Documents/Codex/'))
+  assert.notEqual(paths.cwd, '/work')
+  assert.notEqual(paths.cwd, paths.workspaceRoot)
   task[Symbol.dispose]()
+
+  failMode = 'denied'
+  await assert.rejects(services.projectlessThreads.createPaths().wait(), /目录创建权限不足/)
+
   const cancelled = services.projectlessThreads.createPaths()
   cancelled.cancel()
   await assert.rejects(cancelled.wait(), { name: 'AbortError' })
-  offline = true
+
+  failMode = 'offline'
   await assert.rejects(services.projectlessThreads.createPaths().wait(), /offline/)
 })
 

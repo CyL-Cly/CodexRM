@@ -107,6 +107,40 @@ func (a *Agent) modelCatalogWithSettings(ctx context.Context, app *appserver.Cli
 
 var errProviderUnavailable = errors.New("请切换到可用的供应商后继续对话")
 
+const copilotProviderID = "codex_vscode_copilot"
+
+func cleanCopilotProviderConfig(config map[string]any, removeModelProvider bool) {
+	if config == nil {
+		return
+	}
+	if removeModelProvider {
+		delete(config, "model_provider")
+		delete(config, "modelProvider")
+	} else {
+		if value, ok := config["model_provider"].(string); ok && value == copilotProviderID {
+			delete(config, "model_provider")
+		}
+		if value, ok := config["modelProvider"].(string); ok && value == copilotProviderID {
+			delete(config, "modelProvider")
+		}
+	}
+	copilotKey := "model_providers." + copilotProviderID
+	for key := range config {
+		if key == copilotKey || strings.HasPrefix(key, copilotKey+".") {
+			delete(config, key)
+		}
+	}
+}
+
+func cleanFallbackProviderParams(params map[string]any) {
+	if value, ok := params["modelProvider"].(string); ok && value == copilotProviderID {
+		delete(params, "modelProvider")
+	}
+	if config, ok := params["config"].(map[string]any); ok {
+		cleanCopilotProviderConfig(config, false)
+	}
+}
+
 // Recover the provider credentials and restore any model saved by CodexRM.
 func (a *Agent) prepareProvider(ctx context.Context, app *appserver.Client, method string, params map[string]any) error {
 	value, supplied := params["codexrmProvider"]
@@ -115,6 +149,9 @@ func (a *Agent) prepareProvider(ctx context.Context, app *appserver.Client, meth
 		return nil
 	}
 	id, _ := value.(string)
+	if id == "" {
+		cleanFallbackProviderParams(params)
+	}
 	if a.cfg.Mock || a.cfg.AppServerURL != "" {
 		if id != "" {
 			return fmt.Errorf("此连接器不支持本机模型供应商")
@@ -170,6 +207,9 @@ func (a *Agent) prepareProvider(ctx context.Context, app *appserver.Client, meth
 			return fmt.Errorf("此会话的接入点需使用第三方供应商")
 		}
 		params["modelProvider"] = runtimeID
+		if config, ok := params["config"].(map[string]any); ok {
+			cleanCopilotProviderConfig(config, true)
+		}
 		if method == "thread/start" && params["model"] == nil && p.DefaultModel != "" {
 			params["model"] = p.DefaultModel
 		}
