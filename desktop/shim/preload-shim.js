@@ -7,6 +7,41 @@
   var rootEl = document.documentElement;
   var DEFAULT_UA = "Codex Desktop/26.1218.102019 (Windows NT 10.0; x64)";
   var THEME_KEY = "codexrm.theme";
+  var LOCALE_KEY = "codexrm.locale";
+  var SETTINGS_KEY = "codexrm:settings:v1";
+  var settingsSubscribers = new Set();
+  var persistedSettings = {};
+  try {
+    var rawSettings = safeGetLS(SETTINGS_KEY);
+    if (rawSettings) {
+      var parsedSettings = JSON.parse(rawSettings);
+      if (parsedSettings && typeof parsedSettings === "object" && !Array.isArray(parsedSettings)) {
+        persistedSettings = parsedSettings;
+      }
+    }
+  } catch (_) {}
+  function currentLocale() {
+    var loc = persistedSettings.localeOverride || safeGetLS(LOCALE_KEY) || "zh-CN";
+    return typeof loc === "string" && loc.trim() ? loc.trim() : "zh-CN";
+  }
+  function savePersistedSettings() {
+    safeSetLS(SETTINGS_KEY, JSON.stringify(persistedSettings));
+  }
+  function notifySettingsSubscribers(changed) {
+    settingsSubscribers.forEach(function (cb) {
+      try { Promise.resolve(cb(changed)).catch(function () {}); } catch (_) {}
+    });
+  }
+  function setLocalePreference(locale) {
+    var next = typeof locale === "string" && locale.trim() ? locale.trim() : "zh-CN";
+    persistedSettings.localeOverride = next;
+    safeSetLS(LOCALE_KEY, next);
+    savePersistedSettings();
+    try { rootEl.lang = next; } catch (_) {}
+    notifySettingsSubscribers({ localeOverride: next });
+    try { window.dispatchEvent(new CustomEvent("codexrm:locale-changed", { detail: { locale: next } })); } catch (_) {}
+    return next;
+  }
 
   if (!Symbol.dispose) Symbol.dispose = Symbol.for("dispose");
   if (!Symbol.asyncDispose) Symbol.asyncDispose = Symbol.for("asyncDispose");
@@ -37,6 +72,7 @@
     }
   } catch (_) {}
   try {
+    rootEl.lang = currentLocale();
     rootEl.dataset.codexWindowType = "electron";
     rootEl.dataset.codexOs = "win32";
     rootEl.dataset.theme = initialTheme === "light" ? "light" : "dark";
@@ -731,7 +767,7 @@
     if (!thread?.id || (params.threadId && thread.id !== params.threadId)) {
       throw rpcError({ code: -32603, message: "Invalid thread response" });
     }
-    return normalizeThreadTimestamps({
+    var normalized = normalizeThreadTimestamps({
       ...thread,
       cwd: thread.cwd || params.cwd || "",
       preview: thread.preview || "",
@@ -740,6 +776,8 @@
       status: thread.status?.type ? thread.status : { type: "idle" },
       turns: Array.isArray(thread.turns) ? thread.turns.map(normalizeTurn) : [],
     });
+    rememberKnownThread(normalized);
+    return normalized;
   }
 
   function normalizeTurn(turn) {
@@ -913,6 +951,11 @@
     }
     if (Array.isArray(params.attachments)) attachments.push(...params.attachments);
     var mode = params.collaborationMode;
+    var rawModelInput = params.model ?? mode?.settings?.model;
+    var resolved = resolveRequestedModel(deviceId, rawModelInput, params.codexrmProvider, knownThreads.get(tid) || null, false);
+    if (resolved.providerId && resolved.model) {
+      await ensureThreadProviderSwitched(deviceId, tid, resolved.providerId, resolved.model, signal);
+    }
     var sandbox = params.sandboxPolicy?.type || params.sandbox;
     var clientMsgId = params.clientUserMessageId || params.clientMsgId || crypto.randomUUID();
     var rawApproval = params.approvalPolicy;
@@ -920,9 +963,9 @@
     var body = {
       threadId: tid, cwd: params.cwd || threadWorkspaces.get(tid) || draftWorkspace,
       clientMsgId, deliveryId: params.codexrmDeliveryId || crypto.randomUUID(),
-      text: text.join("\n"), attachments, model: params.model ?? mode?.settings?.model,
+      text: text.join("\n"), attachments, model: resolved.model || rawModelInput,
       effort: params.effort ?? mode?.settings?.reasoning_effort, mode: mode?.mode || "default",
-      approvalPolicy, providerId: params.codexrmProvider,
+      approvalPolicy, providerId: resolved.providerId || params.codexrmProvider,
       sandbox: ({ readOnly: "read-only", workspaceWrite: "workspace-write", dangerFullAccess: "danger-full-access" })[sandbox] || sandbox,
       steer: method === "turn/steer", expectedTurnId: params.expectedTurnId, queue: method === "thread/queue/add",
       allowOfflineQueue: !attachments.length && method !== "turn/steer",
@@ -1018,6 +1061,12 @@
     if (method === "account/rateLimits/read") return emptyRateLimits();
     if (method === "account/usage/read") return emptyAccountUsage();
     var deviceId = getActiveDeviceId();
+    if (method === "model/list") {
+      return loadMergedModelList(deviceId, params, options);
+    }
+    if (method === "thread/start" || method === "thread/resume" || method === "thread/settings/update") {
+      params = await prepareModelParams(deviceId, method, params, options.signal);
+    }
     if (["turn/start", "turn/addUserMessage", "turn/steer", "thread/queue/add"].includes(method)) {
       return normalizeRendererPayload(method, await sendNative(deviceId, method, params, options.signal));
     }
@@ -1186,6 +1235,20 @@
       return;
     }
 
+    if (method === "codexrm/thread/providerChanged" && raw.params?.threadId) {
+      var changedTid = raw.params.threadId;
+      var prevThread = knownThreads.get(changedTid) || { id: changedTid };
+      knownThreads.set(changedTid, Object.assign({}, prevThread, {
+        codexrmProvider: raw.params.providerId || prevThread.codexrmProvider || "",
+        model: raw.params.model || prevThread.model || "",
+      }));
+      if (catalog.has(changedTid) && raw.params.providerId) {
+        catalog.get(changedTid).modelProvider = raw.params.providerId;
+      }
+      window.dispatchEvent(new CustomEvent("codexrm:provider-changed", { detail: raw.params }));
+      return;
+    }
+
     if (method.indexOf("codexrm/") === 0) {
       // Non-standard agent extensions are handled by overlay; some carry UI hints.
       return;
@@ -1315,6 +1378,193 @@
   var draftWorkspace = "", draftDevice = null;
   function sharedAtoms(atoms) {
     return Object.fromEntries(Object.entries(atoms).filter(([k]) => !/^(?:composer-|chatgpt-conversation-prompt-drafts|codexrm:projects:)/.test(k)));
+  }
+
+  // --- Per-device CCSwitch model catalog & composite routing bridge ---
+  var modelCatalogMod = globalThis.CodexRMModelCatalog || null;
+  var modelSelectionStore = modelCatalogMod && typeof modelCatalogMod.createSelectionStore === "function"
+    ? modelCatalogMod.createSelectionStore() : null;
+  var knownThreads = new Map();
+  var modelCatalogCache = null; // { deviceId, fetchedAt, nativeResp, catalogResp, grouped }
+  var MODEL_CACHE_TTL_MS = 60000;
+
+  function modelDraftKey(deviceId) {
+    return "codexrm:modelDraft:" + deviceId;
+  }
+  function getDraftModelSelection(deviceId) {
+    if (!deviceId) return null;
+    if (modelSelectionStore) {
+      var cached = modelSelectionStore.getDraft(deviceId);
+      if (cached) return cached;
+    }
+    try {
+      var raw = safeGetLS(modelDraftKey(deviceId));
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.model === "string" && parsed.model.trim()) {
+        var sel = { providerId: typeof parsed.providerId === "string" ? parsed.providerId : "", model: parsed.model.trim() };
+        if (modelSelectionStore) modelSelectionStore.setDraft(deviceId, sel);
+        return sel;
+      }
+    } catch (_) {}
+    return null;
+  }
+  function setDraftModelSelection(deviceId, providerId, model) {
+    if (!deviceId || !model) return null;
+    var sel = { providerId: typeof providerId === "string" ? providerId.trim() : "", model: String(model).trim() };
+    if (modelSelectionStore) modelSelectionStore.setDraft(deviceId, sel);
+    safeSetLS(modelDraftKey(deviceId), JSON.stringify(sel));
+    try { window.dispatchEvent(new CustomEvent("codexrm:model-selection-changed", { detail: Object.assign({ deviceId: deviceId }, sel) })); } catch (_) {}
+    return sel;
+  }
+  function rememberKnownThread(thread) {
+    if (!thread || !thread.id) return;
+    var prev = knownThreads.get(thread.id) || {};
+    knownThreads.set(thread.id, {
+      id: thread.id,
+      cwd: thread.cwd || prev.cwd || "",
+      modelProvider: thread.modelProvider || prev.modelProvider || "",
+      codexrmProvider: thread.codexrmProvider || prev.codexrmProvider || "",
+      model: thread.model || prev.model || "",
+    });
+  }
+  async function fetchNativeModelList(deviceId, options = {}) {
+    var data = [];
+    var cursor = null;
+    var seenCursors = new Set();
+    for (var i = 0; i < 20; i++) {
+      var reqParams = { limit: 100, includeHidden: true };
+      if (cursor) reqParams.cursor = cursor;
+      var page = await deviceRpc(deviceId, "model/list", reqParams, options);
+      if (Array.isArray(page?.data)) data.push(...page.data);
+      if (!page?.nextCursor || seenCursors.has(page.nextCursor)) break;
+      seenCursors.add(page.nextCursor);
+      cursor = page.nextCursor;
+    }
+    return { data: data, nextCursor: null };
+  }
+  async function loadModelCatalogState(deviceId, options = {}) {
+    if (!deviceId) {
+      return { groups: [], flatItems: [], warnings: [], activeProviderId: "", nativeAliasOf: "", switchableRuntimeId: "", hasExternalProviders: false };
+    }
+    var now = Date.now();
+    var cache = modelCatalogCache;
+    var useCache = !options.force && cache && cache.deviceId === deviceId && (now - cache.fetchedAt < MODEL_CACHE_TTL_MS);
+    var nativeResp, catalogResp;
+    if (useCache) {
+      nativeResp = cache.nativeResp;
+      catalogResp = cache.catalogResp;
+    } else {
+      var nativePromise = fetchNativeModelList(deviceId, { signal: options.signal, allowCached: !options.force, timeoutMs: 20000 });
+      var catalogPromise = deviceRpc(deviceId, "codexrm/model/list", {}, { signal: options.signal, allowCached: !options.force, timeoutMs: 30000 }).catch(function (err) {
+        if (!isMethodUnavailable(err)) recordNote("codexrm/model/list unavailable: " + (err && err.message || err));
+        return null;
+      });
+      var results = await Promise.all([nativePromise, catalogPromise]);
+      if (deviceId !== getActiveDeviceId()) throw new Error("远程设备已切换");
+      nativeResp = results[0];
+      catalogResp = results[1];
+      modelCatalogCache = { deviceId: deviceId, fetchedAt: now, nativeResp: nativeResp, catalogResp: catalogResp, grouped: null };
+    }
+    var draft = getDraftModelSelection(deviceId);
+    var grouped = modelCatalogMod && typeof modelCatalogMod.buildGroupedCatalog === "function"
+      ? modelCatalogMod.buildGroupedCatalog(nativeResp, catalogResp, {
+          threadProviderId: options.threadProviderId || "",
+          selectedProviderId: draft ? draft.providerId : undefined,
+          selectedModel: draft ? draft.model : undefined,
+          includeHidden: !!options.includeHidden,
+        })
+      : { groups: [], flatItems: Array.isArray(nativeResp?.data) ? nativeResp.data : [], warnings: [], activeProviderId: "", nativeAliasOf: "", switchableRuntimeId: "", hasExternalProviders: false };
+    if (modelCatalogCache && modelCatalogCache.deviceId === deviceId) modelCatalogCache.grouped = grouped;
+    return grouped;
+  }
+  async function loadMergedModelList(deviceId, params = {}, options = {}) {
+    if (!modelCatalogMod || typeof modelCatalogMod.mergeModelListResponse !== "function") {
+      return deviceRpc(deviceId, "model/list", params, options);
+    }
+    var threadMeta = params && params.threadId ? knownThreads.get(params.threadId) : null;
+    var activeMeta = modelCatalogCache && modelCatalogCache.deviceId === deviceId ? modelCatalogCache.grouped : null;
+    var tpid = threadMeta && typeof modelCatalogMod.threadProviderId === "function"
+      ? modelCatalogMod.threadProviderId(threadMeta, activeMeta) : "";
+    var grouped = await loadModelCatalogState(deviceId, {
+      force: !!options.force,
+      signal: options.signal,
+      includeHidden: !!params.includeHidden,
+      threadProviderId: tpid,
+    });
+    if (!grouped.hasExternalProviders && !grouped.flatItems.length) {
+      return modelCatalogCache?.nativeResp || { data: [], nextCursor: null };
+    }
+    return { data: grouped.flatItems, nextCursor: null };
+  }
+  function resolveRequestedModel(deviceId, rawModel, explicitProviderId, thread, allowDraft) {
+    var providerId = typeof explicitProviderId === "string" ? explicitProviderId.trim() : "";
+    var model = typeof rawModel === "string" ? rawModel.trim() : "";
+    var meta = modelCatalogCache && modelCatalogCache.deviceId === deviceId ? modelCatalogCache.grouped : null;
+    if (modelCatalogMod && typeof modelCatalogMod.isCompositeModelKey === "function" && modelCatalogMod.isCompositeModelKey(model)) {
+      var decoded = modelCatalogMod.decodeModelKey(model);
+      return { providerId: decoded.providerId || providerId, model: decoded.model, isComposite: true };
+    }
+    if (allowDraft && !providerId && (!thread || !thread.id)) {
+      var draft = getDraftModelSelection(deviceId);
+      if (draft && draft.providerId && (!model || model === draft.model)) {
+        return { providerId: draft.providerId, model: draft.model, isComposite: false };
+      }
+    }
+    if (!providerId && model && meta && modelCatalogMod && typeof modelCatalogMod.resolveModelSelection === "function") {
+      var r = modelCatalogMod.resolveModelSelection(model, meta, thread ? modelCatalogMod.threadProviderId(thread, meta) : "");
+      return { providerId: r.providerId || "", model: r.model || model, isComposite: false };
+    }
+    return { providerId: providerId, model: model, isComposite: false };
+  }
+  async function ensureThreadProviderSwitched(deviceId, threadId, targetProviderId, rawModel, signal) {
+    if (!deviceId || !threadId || !targetProviderId || !modelCatalogMod) return false;
+    var meta = modelCatalogCache && modelCatalogCache.deviceId === deviceId ? modelCatalogCache.grouped : null;
+    var thread = knownThreads.get(threadId) || null;
+    if (!thread || !meta) {
+      try {
+        var loaded = await deviceRpc(deviceId, "thread/read", { threadId: threadId, includeTurns: false }, { signal: signal, allowCached: false });
+        if (loaded?.thread) {
+          rememberKnownThread(loaded.thread);
+          thread = knownThreads.get(threadId) || null;
+        }
+      } catch (_) {}
+      if (!meta) {
+        try { meta = await loadModelCatalogState(deviceId, { signal: signal }); } catch (_) {}
+      }
+    }
+    if (!thread || !meta || typeof modelCatalogMod.isProviderSwitchRequired !== "function") return false;
+    var check = modelCatalogMod.isProviderSwitchRequired(thread, targetProviderId, meta);
+    if (!check.required) return false;
+    if (!check.canSwitch) {
+      throw rpcError({ code: -32000, message: "当前会话不支持切换到所选模型组，请新建对话后再选择该模型组" });
+    }
+    await deviceRpc(deviceId, "codexrm/thread/switchProvider", {
+      threadId: threadId, providerId: targetProviderId, model: rawModel,
+    }, { signal: signal, allowCached: false });
+    rememberKnownThread(Object.assign({}, thread, { codexrmProvider: targetProviderId, model: rawModel }));
+    if (catalog.has(threadId)) catalog.get(threadId).modelProvider = targetProviderId;
+    window.dispatchEvent(new CustomEvent("codexrm:provider-changed", { detail: { threadId: threadId, providerId: targetProviderId, model: rawModel } }));
+    return true;
+  }
+  async function prepareModelParams(deviceId, method, params, signal) {
+    var next = Object.assign({}, params || {});
+    var thread = next.threadId ? (knownThreads.get(next.threadId) || null) : null;
+    var rawModel = next.model ?? next.collaborationMode?.settings?.model;
+    var resolved = resolveRequestedModel(deviceId, rawModel, next.codexrmProvider, thread, method === "thread/start");
+    if (resolved.model && next.model !== undefined) next.model = resolved.model;
+    else if (resolved.model && method === "thread/start") next.model = resolved.model;
+    if (next.collaborationMode?.settings?.model && resolved.model) {
+      next.collaborationMode = Object.assign({}, next.collaborationMode, {
+        settings: Object.assign({}, next.collaborationMode.settings, { model: resolved.model }),
+      });
+    }
+    if (method === "thread/start") {
+      if (resolved.providerId) next.codexrmProvider = resolved.providerId;
+    } else if (method === "thread/settings/update" && next.threadId && resolved.providerId && resolved.model) {
+      await ensureThreadProviderSwitched(deviceId, next.threadId, resolved.providerId, resolved.model, signal);
+    }
+    return next;
   }
 
   // --- Per-device project catalog & sidebar grouping bridge ---
@@ -1738,23 +1988,47 @@
   async function readCatalogPage({ hostId = "local", cursor, limit = 50, sortKey, filter = {} } = {}) {
     var dev = getActiveDeviceId();
     if (!catalogEnabled || hostId !== "local" || !dev) return { entries: [], nextCursor: null, hasSourceMore: false };
-    var params = { limit, cursor: cursor || null, archived: !!filter?.archived, modelProviders: [] };
-    if (sortKey) params.sortKey = sortKey;
-    if (filter?.cwdValues?.length === 1 && !filter?.cwdPrefixes?.length) {
-      var onlyCwd = filter.cwdValues[0];
-      if (!projectCatalogMod || !/[\\/]$/.test(String(onlyCwd || ""))) params.cwd = onlyCwd;
+    var useInMemory = !filter?.archived && projectCatalogMod && typeof projectCatalogMod.queryCatalogEntries === "function";
+    if (useInMemory) {
+      if (!catalogComplete) {
+        try { await syncCatalog(["local"]); } catch (e) { recordNote("Catalog sync before readPage failed: " + (e && e.message || e)); }
+      }
+      if (dev !== getActiveDeviceId()) return { entries: [], nextCursor: null, hasSourceMore: false };
+      if (catalogComplete) {
+        return projectCatalogMod.queryCatalogEntries(Array.from(catalog.values()), { filter, sortKey, cursor, limit });
+      }
     }
-    var page = await deviceRpc(dev, "thread/list", params);
-    if (!Array.isArray(page?.data)) throw new Error("Invalid catalog page");
-    var entries = observeThreads(page.data, false).entries;
-    if (projectCatalogMod && typeof projectCatalogMod.filterCatalogEntries === "function") {
-      entries = projectCatalogMod.filterCatalogEntries(entries, filter);
-    } else {
-      entries = entries.filter(entry =>
-        (!filter?.cwdValues?.length || filter.cwdValues.includes(entry.cwd)) &&
-        !filter?.excludeThreadIds?.includes(entry.threadId));
+    var targetLimit = Number.isFinite(limit) && limit > 0 ? Math.min(200, Math.trunc(limit)) : 50;
+    var scanCursor = cursor || null;
+    var seenCursors = new Set();
+    var collected = [];
+    var hasMore = false;
+    var scopedFilter = !!(filter?.cwdValues?.length || filter?.cwdPrefixes?.length || filter?.includeThreadIds?.length || filter?.excludeThreadIds?.length);
+    var maxScanPages = scopedFilter ? 25 : 1;
+    for (var i = 0; i < maxScanPages; i++) {
+      var params = { limit: scopedFilter ? Math.max(targetLimit, 100) : targetLimit, cursor: scanCursor, archived: !!filter?.archived };
+      if (sortKey) params.sortKey = sortKey;
+      if (filter?.cwdValues?.length === 1 && !filter?.cwdPrefixes?.length) {
+        var onlyCwd = filter.cwdValues[0];
+        if (!projectCatalogMod || !/[\\/]$/.test(String(onlyCwd || ""))) params.cwd = onlyCwd;
+      }
+      var page = await deviceRpc(dev, "thread/list", params);
+      if (!Array.isArray(page?.data)) throw new Error("Invalid catalog page");
+      var entries = observeThreads(page.data, false).entries;
+      if (projectCatalogMod && typeof projectCatalogMod.filterCatalogEntries === "function") {
+        entries = projectCatalogMod.filterCatalogEntries(entries, filter);
+      } else {
+        entries = entries.filter(entry =>
+          (!filter?.cwdValues?.length || filter.cwdValues.includes(entry.cwd)) &&
+          !filter?.excludeThreadIds?.includes(entry.threadId));
+      }
+      collected.push(...entries);
+      scanCursor = page.nextCursor || null;
+      hasMore = !!scanCursor;
+      if (!scanCursor || seenCursors.has(scanCursor) || collected.length >= targetLimit) break;
+      seenCursors.add(scanCursor);
     }
-    return { entries, nextCursor: page.nextCursor || null, hasSourceMore: !!page.nextCursor };
+    return { entries: collected, nextCursor: hasMore ? scanCursor : null, hasSourceMore: hasMore };
   }
   function syncCatalog(hostIds = ["local"]) {
     var dev = getActiveDeviceId();
@@ -1766,12 +2040,14 @@
       var allEntries = [];
       var seenIds = new Set();
       var complete = false;
-      var maxPages = 20;
+      var maxPages = 200;
       for (var i = 0; i < maxPages; i++) {
-        var page = await readCatalogPage({ hostId: "local", cursor: cursor, limit: 100 });
+        var page = await deviceRpc(dev, "thread/list", { limit: 100, cursor: cursor || null, archived: false }, { allowCached: false });
         if (dev !== getActiveDeviceId()) return;
-        for (var j = 0; j < page.entries.length; j++) {
-          var entry = page.entries[j];
+        if (!Array.isArray(page?.data)) throw new Error("Invalid catalog page");
+        var pageEntries = observeThreads(page.data, false).entries;
+        for (var j = 0; j < pageEntries.length; j++) {
+          var entry = pageEntries[j];
           if (!seenIds.has(entry.threadId)) {
             seenIds.add(entry.threadId);
             allEntries.push(entry);
@@ -1784,10 +2060,19 @@
         seenCursors.add(page.nextCursor);
         cursor = page.nextCursor;
       }
+      var removedThreadIds = [];
+      if (complete) {
+        catalog.forEach(function (val, id) {
+          if (!val.archived && !seenIds.has(id)) {
+            catalog.delete(id);
+            removedThreadIds.push(id);
+          }
+        });
+      }
       catalogReady = true;
       catalogComplete = complete;
       if (projectStore) await refreshProjectsAndCatalog(dev, false);
-      emitCatalog(catalogStatusListeners, 1, { hostId: "local", entries: allEntries, removedThreadIds: [] });
+      emitCatalog(catalogStatusListeners, 1, { hostId: "local", entries: allEntries, removedThreadIds: removedThreadIds });
     })().finally(() => {
       catalogSync = null;
       emitCatalog(catalogStatusListeners, 0, catalogStatus(), "local");
@@ -1798,12 +2083,21 @@
     var dev = getActiveDeviceId();
     if (!dev) return [];
     var local = (Array.isArray(keys) ? keys : []).filter(k => k && k.hostId === "local" && k.threadId);
-    if (!catalogReady && local.length > 1) await syncCatalog();
+    if (!catalogComplete && local.length > 1) {
+      try { await syncCatalog(); } catch (_) {}
+    }
+    var missing = local.filter(k => !catalog.has(k.threadId));
     // A point lookup is also used before resume. Missing catalog metadata
     // must not prevent an uncatalogued thread from being opened.
-    if (local.length === 1 && !catalog.has(local[0].threadId)) {
-      var res = await deviceRpc(dev, "thread/read", { threadId: local[0].threadId, includeTurns: false });
+    if (local.length === 1 && missing.length === 1) {
+      var res = await deviceRpc(dev, "thread/read", { threadId: missing[0].threadId, includeTurns: false });
       if (res?.thread) observeThreads([res.thread], false);
+    } else if (missing.length > 0 && missing.length <= 20) {
+      await Promise.all(missing.map(function (item) {
+        return deviceRpc(dev, "thread/read", { threadId: item.threadId, includeTurns: false })
+          .then(function (r) { if (r?.thread) observeThreads([r.thread], false); })
+          .catch(function () {});
+      }));
     }
     return local.map(k => catalog.get(k.threadId)).filter(Boolean);
   }
@@ -2267,17 +2561,58 @@
       get: async function () { return getAppInfoPayload(); },
       getSystemInfo: async function () { return getAppInfoPayload(); },
       getPackagingInfo: async function () { return { isPackaged: false }; },
-      getLocaleInfo: async function () { return { ideLocale: "zh-CN", systemLocale: "zh-CN" }; },
+      getLocaleInfo: async function () { var loc = currentLocale(); return { ideLocale: loc, systemLocale: loc }; },
       getThirdPartyNotices: async function () { return { text: null }; },
       getDockIconPreviews: async function () { return null; },
     },
     settings: {
-      read: async function () { return { value: null }; },
-      readAll: async function () { return { values: {}, configuredValues: {} }; },
-      write: async function () { return { success: true }; },
-      set: async function () { return { success: true }; },
-      update: async function () { return { values: {} }; },
-      subscribe: async function () { return null; },
+      read: async function (key) {
+        if (key === "localeOverride") return { value: currentLocale() };
+        return { value: Object.hasOwn(persistedSettings, key) ? persistedSettings[key] : null };
+      },
+      readAll: async function () {
+        var values = Object.assign({}, persistedSettings, { localeOverride: currentLocale() });
+        return { values: values, configuredValues: values };
+      },
+      write: async function (key, value) {
+        if (typeof key === "string" && key) {
+          if (key === "localeOverride") setLocalePreference(value || "zh-CN");
+          else {
+            persistedSettings[key] = value;
+            savePersistedSettings();
+            var changed = {};
+            changed[key] = value;
+            notifySettingsSubscribers(changed);
+          }
+        }
+        return { success: true };
+      },
+      set: async function (key, value) {
+        return explicitServices.settings.write(key, value);
+      },
+      update: async function (patch) {
+        if (patch && typeof patch === "object") {
+          Object.keys(patch).forEach(function (k) {
+            if (k === "localeOverride") setLocalePreference(patch[k] || "zh-CN");
+            else persistedSettings[k] = patch[k];
+          });
+          savePersistedSettings();
+          notifySettingsSubscribers(patch);
+        }
+        var values = Object.assign({}, persistedSettings, { localeOverride: currentLocale() });
+        return { values: values };
+      },
+      subscribe: function (cbStub) {
+        var cb = dupIfRpc(cbStub);
+        if (typeof cb !== "function") return makeDisposable();
+        settingsSubscribers.add(cb);
+        var dispose = makeDisposable(function () {
+          settingsSubscribers.delete(cb);
+          try { if (cb && cb[Symbol.dispose]) cb[Symbol.dispose](); } catch (_) {}
+        });
+        try { if (cb && typeof cb.onRpcBroken === "function") cb.onRpcBroken(function () { dispose.unsubscribe(); }); } catch (_) {}
+        return dispose;
+      },
     },
     httpFetch: {
       fetch: async function (id, opts) {
@@ -2779,6 +3114,16 @@
     getDebug: function () { return debug; },
     getProjectStore: function () { return projectStore; },
     refreshProjects: function () { return refreshProjectsAndCatalog(getActiveDeviceId(), true); },
+    getLocale: currentLocale,
+    setLocale: setLocalePreference,
+    models: {
+      list: function (opts) { return loadModelCatalogState(getActiveDeviceId(), opts || {}); },
+      select: function (providerId, model) { return setDraftModelSelection(getActiveDeviceId(), providerId, model); },
+      getSelection: function () { return getDraftModelSelection(getActiveDeviceId()); },
+      switchThread: function (threadId, providerId, model) {
+        return ensureThreadProviderSwitched(getActiveDeviceId(), threadId, providerId, model);
+      },
+    },
     postNative: postNative,
     api: apiJSON,
     nativeFetch: localFetch,

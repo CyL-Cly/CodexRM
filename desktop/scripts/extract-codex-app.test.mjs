@@ -14,6 +14,7 @@ import {
   patchIndexHtml,
   patchRendererChunkForRemoteClient,
   patchMessagingRoomViewChunk,
+  patchI18nChunk,
   buildCapnwebIife,
   copyRepoShimFiles,
   extractWebviewAsar,
@@ -70,7 +71,7 @@ function buildMiniAsar(files) {
   return { buf: Buffer.concat([hdr, ...blocksData]), headerSize: hdr.length, dataOffset: hdr.length }
 }
 
-const fixtureShims = ['project-catalog.js', 'preload-shim.js', 'overlay.js', 'overlay.css']
+const fixtureShims = ['project-catalog.js', 'model-catalog.js', 'preload-shim.js', 'overlay.js', 'overlay.css']
 
 function makeFixtureShims(dir, names = fixtureShims) {
   const shimSrcDir = path.join(dir, 'fixture-shim')
@@ -155,6 +156,7 @@ test('patchIndexHtml cleans html tag with comment inside data-build and removes 
   assert.deepEqual(head.match(/<script\b[^>]*><\/script>/gi), [
     '<script src="/codexrm/capnweb-iife.js"></script>',
     '<script src="/codexrm/project-catalog.js"></script>',
+    '<script src="/codexrm/model-catalog.js"></script>',
     '<script src="/codexrm/preload-shim.js"></script>',
   ])
   assert.ok(out.includes('<script type="module" src="/codexrm/overlay.js"></script>'))
@@ -183,6 +185,16 @@ test('patchMessagingRoomViewChunk removes the remote-only load-error fallback', 
   assert.equal(out, 'errorFallback:null')
   assert.equal(patchMessagingRoomViewChunk('const ok = true'), 'const ok = true')
   assert.throws(() => patchMessagingRoomViewChunk('restricted.aeonMessaging.loadError'), /anchor/i)
+})
+
+test('patchI18nChunk defaults enable_i18n to true idempotently and rejects ambiguous chunks', () => {
+  const input = 'D=p.O("72216192");x[0]!==D?(t=D?.get("enable_i18n",!1),x[0]=D,x[1]=t):t=x[1];let L=t,U=D?.get("locale_source","IDE")'
+  const out = patchI18nChunk(input)
+  assert.equal(out, 'D=p.O("72216192");x[0]!==D?(t=(D?.get("enable_i18n",!0)??!0),x[0]=D,x[1]=t):t=x[1];let L=t,U=D?.get("locale_source","IDE")')
+  assert.equal(patchI18nChunk(out), out)
+  assert.equal(patchI18nChunk('const x = D?.get("enable_i18n",!1)'), 'const x = D?.get("enable_i18n",!1)')
+  assert.throws(() => patchI18nChunk('"72216192" "enable_i18n" "locale_source"'), /anchor/i)
+  assert.throws(() => patchI18nChunk('"72216192" "locale_source" a?.get("enable_i18n",!1) b?.get("enable_i18n",!1)'), /anchor/i)
 })
 
 test('extractWebviewAsar streams, verifies SHA256 integrity, patches index and stages shim', (t) => {

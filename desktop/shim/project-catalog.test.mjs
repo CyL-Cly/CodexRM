@@ -7,7 +7,7 @@ import "./project-catalog.js";
 const api = globalThis.CodexRMProjectCatalog;
 const { GLOBAL_KEYS: K, cleanDisplayPath: clean, comparableProjectPath: key, officialPathKey: official,
   isProjectlessCwd, projectDisplayName, makeProjectId, validateAppearance, validateThreadOrder,
-  filterCatalogEntries, createProjectStore } = api;
+  filterCatalogEntries, CATALOG_CURSOR_PREFIX, queryCatalogEntries, createProjectStore } = api;
 
 const path = "E:\\代码\\项目";
 const local = projectId => ({ projectKind: "local", projectId });
@@ -89,8 +89,12 @@ test("comparison merges drive spellings and WSL, retains POSIX case and distingu
 });
 
 test("projectless sentinels do not absorb ordinary tilde-prefixed names", () => {
-  for (const value of ["", "  ", "///", "\\/\\", "~", " ~/临时 ", "~\\chat", undefined]) assert.ok(isProjectlessCwd(value));
-  for (const value of ["~me", "C:\\", "/work", "D:/~/test"]) assert.equal(isProjectlessCwd(value), false);
+  for (const value of ["", "  ", "/", "\\", "///", "\\/\\", "~", "~/foo", " ~/临时 ", "~\\chat", undefined]) {
+    assert.ok(isProjectlessCwd(value));
+  }
+  for (const value of ["~me", "C:\\", "/work", "D:/~/test", "E:\\root\\2027-01-02\\search", "C:\\Documents\\期末\\数据结构"]) {
+    assert.equal(isProjectlessCwd(value), false);
+  }
 });
 
 test("stable 64-bit project IDs include the full device and path, even for same-name folders", () => {
@@ -152,6 +156,184 @@ test("catalog scopes union exact roots, bounded prefixes and included IDs, with 
   assert.deepEqual(query({ archived: true }), ["old"]);
   assert.deepEqual(query({ cwdValues: [], cwdPrefixes: [] }), []);
   assert.deepEqual(filterCatalogEntries(entries), entries);
+});
+
+test("catalog matches extended drive and UNC paths with mixed slashes only at directory boundaries", () => {
+  const entries = [
+    thread("app", "\\\\?\\E:\\code\\App\\"), thread("sub", "//?/e:/code/app\\sub/"),
+    thread("other", "E:\\code\\app2"), thread("nested", "e:/code/app2/sub"),
+    thread("share", "\\\\?\\UNC\\Server\\Share\\dir\\"), thread("child", "\\\\?\\UNC/Server/Share/dir\\子目录"),
+    thread("sibling", "\\\\server\\share\\dir2"),
+  ];
+  const query = filter => filterCatalogEntries(entries, filter).map(row => row.id);
+  for (const root of ["E:\\code\\app", "E:\\code\\app\\", "e:/code/app/", "\\\\?\\E:/code/app"]) {
+    assert.deepEqual(query({ cwdValues: [root] }), ["app"]);
+    assert.deepEqual(query({ cwdPrefixes: [root] }), ["app", "sub"]);
+  }
+  for (const root of ["\\\\server\\share\\dir", "//SERVER/share/dir/", "//?/UNC/server/share/dir"]) {
+    assert.deepEqual(query({ cwdValues: [root] }), ["share"]);
+    assert.deepEqual(query({ cwdPrefixes: [root] }), ["share", "child"]);
+  }
+  assert.equal(official("//?/E:/code/App/"), "/mnt/e/code/app/");
+  assert.equal(clean("//?/UNC/Server/Share/dir/"), "\\\\Server\\Share\\dir");
+});
+
+test("catalog queries keep distinct Chinese project names and match their descendants", () => {
+  const root = "C:\\Documents\\期末\\";
+  const course = "习近平新时代中国特色社会主义思想概论";
+  const entries = [
+    thread("a", "\\\\?\\" + root + "数据结构"), thread("b", root + course),
+    thread("c", root + course + "\\复习资料"), thread("d", root + "数据结构实验"),
+  ];
+  const query = filter => queryCatalogEntries(entries, { filter }).entries.map(row => row.id);
+  assert.deepEqual(query({ cwdValues: ["c:/documents/期末/数据结构/"] }), ["a"]);
+  assert.deepEqual(query({ cwdValues: ["\\\\?\\" + root + course] }), ["b"]);
+  assert.deepEqual(query({ cwdPrefixes: ["c:/documents/期末/" + course + "/"] }), ["b", "c"]);
+});
+
+test("source kinds and model providers are independent optional restrictions, including for explicitly included IDs", () => {
+  const entries = [
+    { threadId: "a", sourceKind: "subagent", modelProvider: "openai" },
+    { threadId: "b", sourceKind: "exec", modelProvider: "custom" },
+    { threadId: "c", sourceKind: "vscode", modelProvider: "openai" },
+    { threadId: "d" },
+  ];
+  const query = filter => filterCatalogEntries(entries, filter).map(row => row.threadId);
+  assert.deepEqual(query({}), ["a", "b", "c", "d"]);
+  assert.deepEqual(query({ sourceKinds: [], modelProviders: [] }), ["a", "b", "c", "d"]);
+  assert.deepEqual(query({ sourceKinds: ["subagent", "exec"], modelProviders: [] }), ["a", "b"]);
+  assert.deepEqual(query({ sourceKinds: [], modelProviders: ["openai"] }), ["a", "c"]);
+  assert.deepEqual(query({ sourceKinds: ["vscode"], modelProviders: ["openai", "custom"] }), ["c"]);
+  assert.deepEqual(query({ includeThreadIds: ["a", "b", "c"], sourceKinds: ["exec"], modelProviders: ["openai"] }), []);
+  const filter = { sourceKinds: ["exec", "vscode"], modelProviders: ["openai"] };
+  assert.deepEqual(queryCatalogEntries(entries, { filter }).entries, [entries[2]]);
+});
+
+test("included IDs extend the path scope but never override exclusions or archive status", () => {
+  const entries = [
+    thread("a"), thread("b", "~"), { ...thread("c", "~"), archived: true },
+    { ...thread("d"), archived: true }, thread("e", "D:/elsewhere"),
+  ];
+  const filter = { cwdValues: [path], includeThreadIds: ["b", "c", "d", "e"], excludeThreadIds: ["d", "e"] };
+  const query = archived => queryCatalogEntries(entries, { filter: { ...filter, archived } }).entries.map(row => row.id);
+  assert.deepEqual(query(undefined), ["a", "b", "c"]);
+  assert.deepEqual(query(false), ["a", "b"]);
+  assert.deepEqual(query(true), ["c"]);
+});
+
+test("catalog pagination exhausts 960 threads across 160 projects, including partial and exact final pages", () => {
+  assert.equal(CATALOG_CURSOR_PREFIX, "crm-cat:v1:");
+  const entries = Array.from({ length: 960 }, (_, i) => ({
+    threadId: "t-" + i, cwd: "\\\\?\\E:\\code\\项目" + (i % 160), sourceUpdatedAt: i,
+  }));
+  function checkPages(filter, limit, expected) {
+    const collected = [];
+    let cursor = null;
+    for (let offset = 0; offset < expected.length; offset += limit) {
+      const page = queryCatalogEntries(entries, { filter, cursor, limit });
+      const end = offset + limit;
+      assert.equal(page.total, expected.length);
+      assert.equal(page.entries.length, Math.min(limit, expected.length - offset));
+      assert.equal(page.hasSourceMore, end < expected.length);
+      assert.equal(page.nextCursor, end < expected.length ? CATALOG_CURSOR_PREFIX + end : null);
+      collected.push(...page.entries.map(row => row.threadId));
+      cursor = page.nextCursor;
+    }
+    assert.equal(new Set(collected).size, expected.length);
+    assert.deepEqual(collected, expected);
+  }
+  checkPages({ cwdPrefixes: ["e:/code/"] }, 48, entries.map(row => row.threadId).reverse());
+  checkPages({ cwdValues: ["E:\\code\\项目1"] }, 4, ["t-801", "t-641", "t-481", "t-321", "t-161", "t-1"]);
+});
+
+test("catalog sorts descending by both clocks, then ascending by host and thread ID", () => {
+  const entries = [
+    { threadId: "c", hostId: "one", sourceCreatedAt: 10, sourceUpdatedAt: 30 },
+    { threadId: "a", hostId: "two", sourceCreatedAt: 10, sourceUpdatedAt: 30 },
+    { id: "b", hostId: "one", sourceCreatedAt: 10, sourceUpdatedAt: 30 },
+    { threadId: "middle", sourceCreatedAt: 15, sourceUpdatedAt: 30 },
+    { threadId: "recent", sourceCreatedAt: 15, sourceUpdatedAt: 20, sourceRecencyAt: 40 },
+    { threadId: "new", sourceCreatedAt: 25, sourceUpdatedAt: 25 },
+  ];
+  const ids = rows => rows.map(row => row.threadId ?? row.id);
+  const byUpdate = ["recent", "middle", "b", "c", "a", "new"];
+  for (const sortKey of [undefined, "updated_at", "other"]) {
+    assert.deepEqual(ids(queryCatalogEntries(entries, { sortKey }).entries), byUpdate);
+  }
+  const created = queryCatalogEntries(entries, { sortKey: "created_at" });
+  assert.deepEqual(ids(created.entries), ["new", "recent", "middle", "b", "c", "a"]);
+
+  // Split the equal timestamps across pages and change input order between reads.
+  const first = queryCatalogEntries(entries, { limit: 3 });
+  const second = queryCatalogEntries([...entries].reverse(), { limit: 3, cursor: first.nextCursor });
+  assert.deepEqual(ids([...first.entries, ...second.entries]), byUpdate);
+});
+
+test("catalog sorting skips non-finite timestamps, respects zero and converts local milliseconds to seconds", () => {
+  const entries = [
+    { id: "z" }, { id: "y", sourceRecencyAt: NaN, sourceCreatedAt: null, updatedAt: Infinity, createdAt: NaN },
+    { id: "source", sourceCreatedAt: 4, recencyAt: 90000 },
+    { id: "local", recencyAt: 6000, updatedAt: 1000, createdAt: 2000 },
+    { id: "updated", sourceRecencyAt: NaN, sourceUpdatedAt: 5, createdAt: 99000 },
+    { id: "created", createdAt: 3500 }, { id: "ms", recencyAt: null, updatedAt: 4500 },
+    { id: "zero", sourceRecencyAt: 0, sourceCreatedAt: 3, updatedAt: 80000 },
+  ];
+  const query = sortKey => queryCatalogEntries(entries, { sortKey }).entries.map(row => row.id);
+  assert.deepEqual(query("updated_at"), ["local", "updated", "ms", "source", "created", "zero", "y", "z"]);
+  assert.deepEqual(query("created_at"), ["updated", "ms", "source", "created", "zero", "local", "y", "z"]);
+});
+
+test("catalog deduplicates valid IDs before filtering, preferring newer records and later ties", () => {
+  const newest = { threadId: "a", id: "alias", sourceRecencyAt: 10, sourceUpdatedAt: 1, archived: true };
+  const tied = { id: "b", updatedAt: 8000, cwd: path };
+  const localUpdate = { threadId: null, id: "c", updatedAt: 7000, recencyAt: 5000 };
+  const entries = [
+    null, {}, { id: 1 }, { id: "__proto__" }, { threadId: "", id: "invalid" },
+    { id: "a", sourceCreatedAt: 9 }, newest, { threadId: "a", updatedAt: 9500 },
+    { threadId: "b", sourceUpdatedAt: 8, cwd: "~" }, tied,
+    localUpdate, { threadId: "c", sourceUpdatedAt: 6 },
+  ];
+  assert.deepEqual(queryCatalogEntries(entries), {
+    entries: [newest, tied, localUpdate], total: 3, nextCursor: null, hasSourceMore: false,
+  });
+  assert.deepEqual(queryCatalogEntries(entries, { filter: { archived: false } }).entries, [tied, localUpdate]);
+});
+
+test("foreign, malformed and overflowing cursors terminate with the filtered total, valid offsets may be exhausted", () => {
+  const entries = [thread("a"), thread("b"), thread("c", "~")];
+  const filter = { cwdValues: [path] };
+  const query = cursor => queryCatalogEntries(entries, { filter, cursor, limit: 1 });
+  for (const cursor of ["upstream-token", "crm-cat:v0:1", "crm-cat:v1:", "crm-cat:v1:-1", "crm-cat:v1:1.5",
+    "crm-cat:v1:2x", "crm-cat:v1:9007199254740992", 0, false, {}]) {
+    assert.deepEqual(query(cursor), { entries: [], nextCursor: null, hasSourceMore: false, total: 2, invalidCursor: true });
+  }
+  for (const cursor of [null, "", "crm-cat:v1:0"]) {
+    assert.deepEqual(query(cursor), { entries: [entries[0]], nextCursor: "crm-cat:v1:1", hasSourceMore: true, total: 2 });
+  }
+  assert.deepEqual(query("crm-cat:v1:001"), { entries: [entries[1]], nextCursor: null, hasSourceMore: false, total: 2 });
+  for (const cursor of ["crm-cat:v1:2", "crm-cat:v1:9007199254740991"]) {
+    assert.deepEqual(query(cursor), { entries: [], nextCursor: null, hasSourceMore: false, total: 2 });
+  }
+});
+
+test("catalog limits clamp to 1..1000 and default to 50 for missing or non-finite values", () => {
+  const entries = Array.from({ length: 1001 }, (_, i) => ({ id: String(i), sourceUpdatedAt: i }));
+  for (const [limit, count] of [[0, 1], [-5, 1], [2.9, 2], [9999, 1000], [NaN, 50], [Infinity, 50], [undefined, 50]]) {
+    const page = queryCatalogEntries(entries, { limit });
+    assert.equal(page.entries.length, count);
+    assert.equal(page.nextCursor, CATALOG_CURSOR_PREFIX + count);
+    assert.equal(page.hasSourceMore, true);
+  }
+});
+
+test("catalog queries leave frozen inputs, filters and nested lists untouched", () => {
+  const entries = Object.freeze([Object.freeze(thread("b")), Object.freeze(thread("a"))]);
+  const filter = Object.freeze({
+    cwdValues: Object.freeze([path + "\\"]), cwdPrefixes: Object.freeze(["e:/代码/"]),
+    includeThreadIds: Object.freeze(["b", "a"]), excludeThreadIds: Object.freeze([]),
+    sourceKinds: Object.freeze([]), modelProviders: Object.freeze([]),
+  });
+  assert.deepEqual(queryCatalogEntries(entries, Object.freeze({ filter })).entries, [entries[1], entries[0]]);
 });
 
 test("default atoms fill only absent keys and never share nested mutable values", () => {

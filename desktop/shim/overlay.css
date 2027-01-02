@@ -410,6 +410,9 @@ html.codexrm-has-wallpaper body::before {
 }
 .crm-hr { height: 1px; background: var(--crm-border); margin: 12px 0; }
 .crm-empty { color: var(--crm-muted); text-align: center; padding: 20px 8px; font-size: 12px; }
+.crm-model-group { padding-top: 8px; margin-top: 8px; border-top: 1px solid var(--crm-border); }
+.crm-model-group:first-of-type { margin-top: 6px; }
+.crm-model-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 
 @media (max-width: 700px) {
   .crm-panel { width: calc(100vw - 16px); right: 8px; top: 56px; }

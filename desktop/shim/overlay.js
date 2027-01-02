@@ -40,6 +40,9 @@ const STATE = {
     workspaceSaveSequence: 0,
     workspaceListSequence: 0,
     fileListSequence: 0,
+    modelCatalog: null,
+    modelCatalogLoading: false,
+    modelCatalogError: '',
     conflict: null,
     toasts: [],
   },
@@ -562,7 +565,10 @@ function hydrateAfterOpen() {
   if (tab === 'transport' && STATE.activeDeviceId && !STATE.ui.workspaceList) {
     browseWorkspace().catch(e => toast('工作区读取失败', e.message, 'warn'));
   } else if (tab === 'queue') loadReceiptsAndOffline();
-  else if (tab === 'settings') { api('/api/client/update').then(u => { STATE.update = u; updateDynamicSections(); }).catch(() => {}); }
+  else if (tab === 'settings') {
+    api('/api/client/update').then(u => { STATE.update = u; updateDynamicSections(); }).catch(() => {});
+    loadModelCatalog(false);
+  }
 }
 
 function renderDock() {
@@ -1162,12 +1168,87 @@ function renderQueueTab() {
 
 // ---------- Settings & Updates ----------
 
+function currentLocaleChoice() {
+  try {
+    return window.CodexRM?.getLocale?.() || window.localStorage?.getItem('codexrm.locale') || 'zh-CN';
+  } catch (_) {
+    return 'zh-CN';
+  }
+}
+
+async function loadModelCatalog(force = false) {
+  if (!STATE.activeDeviceId || !window.CodexRM?.models?.list) return;
+  if (STATE.ui.modelCatalogLoading) return;
+  STATE.ui.modelCatalogLoading = true;
+  STATE.ui.modelCatalogError = '';
+  if (STATE.ui.open && STATE.ui.tab === 'settings') renderPanel();
+  try {
+    const res = await window.CodexRM.models.list({ force: !!force });
+    STATE.ui.modelCatalog = res || null;
+  } catch (e) {
+    STATE.ui.modelCatalogError = String(e && e.message || e || '加载模型组失败');
+  } finally {
+    STATE.ui.modelCatalogLoading = false;
+    if (STATE.ui.open && STATE.ui.tab === 'settings') renderPanel();
+  }
+}
+
+function renderModelGroupsCard() {
+  const cat = STATE.ui.modelCatalog;
+  const groups = Array.isArray(cat?.groups) ? cat.groups : [];
+  const selected = window.CodexRM?.models?.getSelection?.() || null;
+  const body = STATE.ui.modelCatalogLoading
+    ? '<div class="crm-sub">正在读取 CCSwitch 模型组与模型列表…</div>'
+    : STATE.ui.modelCatalogError
+      ? `<div class="crm-sub" style="color:var(--crm-red)">${esc(STATE.ui.modelCatalogError)}</div>`
+      : !groups.length
+        ? '<div class="crm-sub">暂未读取到额外模型组。点击「刷新模型组」重试，或直接打开输入框下方「选择模型」。</div>'
+        : groups.map(g => {
+            const models = Array.isArray(g.models) ? g.models : [];
+            const activeBadge = g.isActiveGroup
+              ? '<span class="crm-badge green">当前默认</span>'
+              : (g.unavailable ? '<span class="crm-badge red">不可用</span>' : '<span class="crm-badge blue">CCSwitch</span>');
+            const chips = models.length
+              ? `<div class="crm-model-chips">${models.map(m => {
+                  const raw = m.codexrmRawModel || m.model;
+                  const pid = m.codexrmProviderId ?? g.id ?? '';
+                  const isSel = selected && selected.providerId === pid && selected.model === raw;
+                  return `<button class="crm-btn crm-xs ${isSel ? 'crm-primary' : ''}" data-act="select-model-group" data-provider-id="${esc(pid)}" data-model="${esc(raw)}" data-provider-name="${esc(g.name || '')}" ${g.unavailable ? 'disabled' : ''} title="${esc((g.name || '') + ' · ' + raw)}">${esc(m.rawDisplayName || raw)}</button>`;
+                }).join('')}</div>`
+              : `<div class="crm-sub">${esc(g.warning || '暂无可用模型')}</div>`;
+            return `<div class="crm-model-group">
+              <div class="crm-card-title"><span>${esc(g.name || '当前 Codex 配置')}</span>${activeBadge}</div>
+              ${g.notes ? `<div class="crm-sub">${esc(g.notes)}</div>` : ''}
+              ${g.warning && models.length ? `<div class="crm-sub" style="color:var(--crm-amber)">${esc(g.warning)}</div>` : ''}
+              ${chips}
+            </div>`;
+          }).join('');
+  return `
+    <div class="crm-card">
+      <div class="crm-card-title">
+        <span>CCSwitch 模型组</span>
+        <button class="crm-btn crm-xs" data-act="refresh-model-catalog" ${STATE.ui.modelCatalogLoading ? 'disabled' : ''}>刷新模型组</button>
+      </div>
+      <div class="crm-sub">输入框下方的「选择模型」已合并所有 CCSwitch 模型组；也可在此快速浏览并设为新对话默认模型。</div>
+      ${body}
+    </div>
+  `;
+}
+
 function renderSettingsTab() {
   const p = STATE.prefs;
   const u = STATE.update || {};
+  const locale = currentLocaleChoice();
   return `
     <div class="crm-card">
       <div class="crm-card-title">外观与主题</div>
+      <label class="crm-label" for="crm-pref-locale">界面语言</label>
+      <select class="crm-input" id="crm-pref-locale" data-field="prefLocale">
+        <option value="zh-CN" ${locale === 'zh-CN' ? 'selected' : ''}>简体中文</option>
+        <option value="zh-TW" ${locale === 'zh-TW' ? 'selected' : ''}>繁體中文</option>
+        <option value="en-US" ${locale === 'en-US' ? 'selected' : ''}>English (US)</option>
+      </select>
+      <div class="crm-sub">切换语言后将自动同步到 Codex 主界面。</div>
       <label class="crm-label">颜色主题</label>
       <select class="crm-input" id="crm-pref-theme" data-field="prefTheme">
         <option value="dark" ${p.theme === 'dark' ? 'selected' : ''}>深色</option>
@@ -1190,6 +1271,8 @@ function renderSettingsTab() {
       <label class="crm-label">壁纸不透明度 (${Math.round((p.wallpaperOpacity || 0.16) * 100)}%)</label>
       <input type="range" min="0.04" max="0.6" step="0.02" value="${Number(p.wallpaperOpacity || 0.16)}" data-field="prefWallpaperOpacity" style="width:100%" />
     </div>
+
+    ${renderModelGroupsCard()}
 
     <div class="crm-card">
       <div class="crm-card-title">声音与通知</div>
@@ -1743,6 +1826,22 @@ async function handleAction(act, el) {
         else toast('电脑 Agent 更新检查', (r && r.error) || '当前 Agent 未开启远程更新', 'warn');
         return;
       }
+      case 'refresh-model-catalog': {
+        await loadModelCatalog(true);
+        return;
+      }
+      case 'select-model-group': {
+        const providerId = el.dataset.providerId || '';
+        const model = el.dataset.model || '';
+        const providerName = el.dataset.providerName || '当前 Codex 配置';
+        if (!model) return;
+        if (window.CodexRM?.models?.select) {
+          await window.CodexRM.models.select(providerId, model);
+          toast('已选择模型', `${providerName} · ${model}（新对话生效；已有对话请在「选择模型」中切换）`, 'ok');
+          renderPanel();
+        }
+        return;
+      }
       case 'copy-diagnostics': {
         const snap = window.CodexRM.startSmokeScreenshotState();
         try { await navigator.clipboard.writeText(JSON.stringify(snap, null, 2)); toast('已复制诊断 JSON', '', 'ok'); } catch (_) { toast('复制失败', '可通过 DevTools 查看 window.__CodexRMDebug', 'warn'); }
@@ -1788,6 +1887,14 @@ function onPanelChange(e) {
     case 'autoReceiveFiles':
       STATE.prefs.autoReceiveFiles = !!t.checked;
       savePrefs({ autoReceiveFiles: STATE.prefs.autoReceiveFiles });
+      break;
+    case 'prefLocale':
+      if (window.CodexRM?.setLocale) window.CodexRM.setLocale(t.value);
+      else {
+        try { window.localStorage?.setItem('codexrm.locale', t.value); } catch (_) {}
+      }
+      toast('界面语言已切换', t.value === 'en-US' ? 'Switched to English (US)' : (t.value === 'zh-TW' ? '已切換為繁體中文' : '已切换为简体中文'), 'ok');
+      renderPanel();
       break;
     case 'prefTheme':
       STATE.prefs.theme = t.value;

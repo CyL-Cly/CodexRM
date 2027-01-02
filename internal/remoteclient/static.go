@@ -185,6 +185,7 @@ func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
 			`<link rel="stylesheet" href="/codexrm/overlay.css">` +
 			`<script src="/codexrm/capnweb-iife.js"></script>` +
 			`<script src="/codexrm/project-catalog.js"></script>` +
+			`<script src="/codexrm/model-catalog.js"></script>` +
 			`<script src="/codexrm/preload-shim.js"></script>`
 		if idx := strings.Index(html, "</head>"); idx >= 0 {
 			html = html[:idx] + inject + html[idx:]
@@ -213,6 +214,19 @@ func (s *Server) serveStaticFile(w http.ResponseWriter, r *http.Request, root *o
 	lower := strings.ToLower(rel)
 	ext := strings.ToLower(path.Ext(rel))
 	if strings.HasSuffix(lower, ".codex-gzip") {
+		if strings.HasPrefix(lower, "assets/locales/") {
+			// Locale loaders pipe the response through DecompressionStream("gzip"),
+			// so serve the raw gzip bytes without Content-Encoding.
+			w.Header().Set("Content-Type", "application/gzip")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			if st, serr := f.Stat(); serr == nil {
+				http.ServeContent(w, r, path.Base(rel), st.ModTime(), f)
+				return
+			}
+			_, _ = io.Copy(w, f)
+			return
+		}
 		gz, zerr := gzip.NewReader(f)
 		if zerr != nil {
 			http.Error(w, "invalid compressed asset", http.StatusInternalServerError)

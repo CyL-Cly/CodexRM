@@ -2,6 +2,7 @@ package remoteclient
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -279,5 +280,49 @@ t.Fatal("session flags wrong")
 	doneItem, _ := s.transfers.get(item2.ID)
 	if doneItem.Status != "done" {
 		t.Fatalf("second transfer after cancel did not complete: %+v", doneItem)
+	}
+}
+
+func TestStaticCodexGzipLocalesServedRaw(t *testing.T) {
+	dir := writeFixtureWebDir(t)
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	if _, err := gw.Write([]byte(`["hello"]`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	localeDir := filepath.Join(dir, "assets", "locales")
+	blockDir := filepath.Join(dir, "assets", "learning-block")
+	if err := os.MkdirAll(localeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(blockDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localeDir, "zh-CN.keys.json.codex-gzip"), gzBuf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blockDir, "demo.json.codex-gzip"), gzBuf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s := startTestServer(t, Options{WebDir: dir})
+	base := strings.TrimRight(s.URL(), "/")
+
+	code, hdr, body := doTestRequest(t, "GET", base+"/assets/locales/zh-CN.keys.json.codex-gzip", nil, "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("locale codex-gzip status=%d", code)
+	}
+	if hdr.Get("Content-Encoding") != "" {
+		t.Fatalf("locale codex-gzip must not set Content-Encoding, got %q", hdr.Get("Content-Encoding"))
+	}
+	if !bytes.Equal(body, gzBuf.Bytes()) {
+		t.Fatalf("locale codex-gzip was modified instead of served raw (len=%d want=%d)", len(body), gzBuf.Len())
+	}
+
+	code, hdr, body = doTestRequest(t, "GET", base+"/assets/learning-block/demo.json.codex-gzip", nil, "", nil)
+	if code != http.StatusOK || string(body) != `["hello"]` || !strings.Contains(hdr.Get("Content-Type"), "application/json") {
+		t.Fatalf("non-locale codex-gzip unexpected: status=%d ct=%q body=%q", code, hdr.Get("Content-Type"), body)
 	}
 }

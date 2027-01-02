@@ -35,8 +35,8 @@
   const trim = value => isString(value) ? value.trim() : "";
   const copy = value => value == null ? value : JSON.parse(JSON.stringify(value));
   const ok = () => ({ success: true });
-  const stripExtended = path => /^\\\\\?\\(?:UNC\\|[a-z]:[\\/])/i.test(path)
-    ? path.slice(4).replace(/^UNC\\/i, "\\\\") : path;
+  const stripExtended = path => /^[\\/]{2}\?[\\/](?:UNC[\\/]|[a-z]:[\\/])/i.test(path)
+    ? path.slice(4).replace(/^UNC[\\/]/i, "\\\\") : path;
 
   // Keep this separate from filesystem comparison. The sidebar uses the literal
   // separators (including trailing slashes) to count unique canonical aliases.
@@ -132,22 +132,83 @@
     return result;
   }
 
+  const catalogId = entry => entry?.threadId ?? entry?.id;
+
   function filterCatalogEntries(entries, filter) {
     const f = record(filter);
     const values = new Set(list(f.cwdValues).filter(isString).map(comparableProjectPath));
     const prefixes = list(f.cwdPrefixes).map(comparableProjectPath).filter(Boolean);
     const include = new Set(ids(f.includeThreadIds));
     const exclude = new Set(ids(f.excludeThreadIds));
+    const sourceKinds = new Set(list(f.sourceKinds));
+    const modelProviders = new Set(list(f.modelProviders));
     const scoped = Array.isArray(f.cwdValues) || Array.isArray(f.cwdPrefixes) || include.size > 0;
     return list(entries).filter(entry => {
-      const id = entry?.threadId ?? entry?.id;
+      const id = catalogId(entry);
       if (!isId(id) || exclude.has(id)) return false;
       if (typeof f.archived === "boolean" && !!entry.archived !== f.archived) return false;
+      if (sourceKinds.size && !sourceKinds.has(entry.sourceKind)) return false;
+      if (modelProviders.size && !modelProviders.has(entry.modelProvider)) return false;
       if (!scoped || include.has(id)) return true;
       const path = comparableProjectPath(entry.cwd);
       return values.has(path) || prefixes.some(prefix =>
         path === prefix || path.startsWith(prefix === "/" ? "/" : prefix + "/"));
     });
+  }
+
+  const CATALOG_CURSOR_PREFIX = "crm-cat:v1:";
+  const catalogCursorPattern = new RegExp("^" + CATALOG_CURSOR_PREFIX + "(\\d+)$");
+  const finite = value => Number.isFinite(value) ? value : undefined;
+  const sourceRecencySec = entry =>
+    finite(entry.sourceRecencyAt) ?? finite(entry.sourceUpdatedAt) ?? finite(entry.sourceCreatedAt);
+
+  // Without source timestamps, deduplicate by local update time even when activity differs.
+  function revisionSec(entry) {
+    return sourceRecencySec(entry) ?? (finite(entry.updatedAt) ?? 0) / 1000;
+  }
+
+  function recencySec(entry) {
+    return sourceRecencySec(entry) ??
+      (finite(entry.recencyAt) ?? finite(entry.updatedAt) ?? finite(entry.createdAt) ?? 0) / 1000;
+  }
+
+  function createdAtSec(entry) {
+    return finite(entry.sourceCreatedAt) ?? finite(entry.sourceUpdatedAt) ??
+      (finite(entry.createdAt) ?? finite(entry.updatedAt) ?? 0) / 1000;
+  }
+
+  function queryCatalogEntries(entries, options = {}) {
+    const { filter = {}, sortKey = "updated_at", cursor = null, limit } = record(options);
+    const latest = new Map();
+    for (const entry of list(entries)) {
+      const id = catalogId(entry);
+      if (!isId(id)) continue;
+      const previous = latest.get(id);
+      if (!previous || revisionSec(entry) >= revisionSec(previous)) latest.set(id, entry);
+    }
+
+    const sorted = filterCatalogEntries([...latest.values()], filter);
+    const total = sorted.length;
+    let offset = 0;
+    if (cursor != null && cursor !== "") {
+      const match = isString(cursor) && catalogCursorPattern.exec(cursor);
+      offset = match ? Number(match[1]) : NaN;
+      if (!Number.isSafeInteger(offset)) {
+        return { entries: [], nextCursor: null, hasSourceMore: false, total, invalidCursor: true };
+      }
+    }
+
+    const [primary, secondary] = sortKey === "created_at" ? [createdAtSec, recencySec] : [recencySec, createdAtSec];
+    sorted.sort((a, b) => primary(b) - primary(a) || secondary(b) - secondary(a) ||
+      String(a.hostId || "").localeCompare(String(b.hostId || "")) || catalogId(a).localeCompare(catalogId(b)));
+
+    const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(1000, Math.trunc(limit))) : 50;
+    const end = offset + safeLimit;
+    const hasSourceMore = end < total;
+    return {
+      entries: sorted.slice(offset, end), nextCursor: hasSourceMore ? CATALOG_CURSOR_PREFIX + end : null,
+      hasSourceMore, total,
+    };
   }
 
   function validMap(raw, validate, allowCleared = false) {
@@ -999,6 +1060,6 @@
   globalThis.CodexRMProjectCatalog = Object.freeze({
     version: 1, GLOBAL_KEYS, DEFAULT_SIDEBAR_ATOMS, cleanDisplayPath, comparableProjectPath, officialPathKey,
     isProjectlessCwd, projectDisplayName, makeProjectId, validateAppearance, validateThreadOrder,
-    filterCatalogEntries, createProjectStore,
+    filterCatalogEntries, CATALOG_CURSOR_PREFIX, queryCatalogEntries, createProjectStore,
   });
 })();

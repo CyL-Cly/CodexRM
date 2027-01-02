@@ -100,6 +100,7 @@ export function patchIndexHtml(html, opts = {}) {
   const classicScripts = [
     '<script src="/codexrm/capnweb-iife.js"></script>',
     '<script src="/codexrm/project-catalog.js"></script>',
+    '<script src="/codexrm/model-catalog.js"></script>',
     '<script src="/codexrm/preload-shim.js"></script>',
   ].join('')
 
@@ -270,7 +271,9 @@ function findChunkFilesForCapnweb(archive, files) {
 export function copyRepoShimFiles(shimSrcDir, destDir) {
   fs.mkdirSync(destDir, { recursive: true })
   const names = ['preload-shim.js', 'overlay.js', 'overlay.css']
-  if (fs.existsSync(path.join(shimSrcDir, 'project-catalog.js'))) names.unshift('project-catalog.js')
+  for (const helper of ['model-catalog.js', 'project-catalog.js']) {
+    if (fs.existsSync(path.join(shimSrcDir, helper))) names.unshift(helper)
+  }
   for (const name of names) {
     fs.copyFileSync(path.join(shimSrcDir, name), path.join(destDir, name))
   }
@@ -319,6 +322,23 @@ export function patchMessagingRoomViewChunk(text) {
   return out
 }
 
+export function patchI18nChunk(text) {
+  if (typeof text !== 'string' || !text.includes('"72216192"') || !text.includes('"enable_i18n"') || !text.includes('"locale_source"')) {
+    return text
+  }
+  const enabledAnchor = /\(?[A-Za-z_$][\w$]*\?\.get\(\s*"enable_i18n"\s*,\s*!0\s*\)\s*\?\?\s*!0\)?/g
+  const disabledPattern = /([A-Za-z_$][\w$]*)\?\.get\(\s*"enable_i18n"\s*,\s*!1\s*\)/g
+  const disabledMatches = [...text.matchAll(disabledPattern)]
+  if (disabledMatches.length === 0) {
+    if (enabledAnchor.test(text) || /\.get\(\s*"enable_i18n"\s*,\s*!0\s*\)/.test(text)) return text
+    throw new Error('i18n enable_i18n anchor missing or ambiguous')
+  }
+  if (disabledMatches.length !== 1) {
+    throw new Error('i18n enable_i18n anchor missing or ambiguous')
+  }
+  return text.replace(disabledPattern, '($1?.get("enable_i18n",!0)??!0)')
+}
+
 export function extractWebviewTree(archive, outDir, opts = {}) {
   const webRoot = findWebviewRoot(archive.header)
   const files = walkAsarFiles({ files: webRoot }, '', [])
@@ -347,6 +367,9 @@ export function extractWebviewTree(archive, outDir, opts = {}) {
       }
       if (text.includes('AeonMessagingRoomView') && text.includes('restricted.aeonMessaging.loadError')) {
         text = patchMessagingRoomViewChunk(text)
+      }
+      if (text.includes('"72216192"') && text.includes('"enable_i18n"') && text.includes('"locale_source"')) {
+        text = patchI18nChunk(text)
       }
       bytes = Buffer.from(text)
     }
@@ -385,6 +408,9 @@ export function extractWebviewTree(archive, outDir, opts = {}) {
   const hasPreload = fs.existsSync(path.join(shimSrcDir, 'preload-shim.js'))
   if (hasPreload && !fs.existsSync(path.join(shimSrcDir, 'project-catalog.js'))) {
     throw new Error(`Missing project-catalog.js required by preload-shim.js in ${shimSrcDir}`)
+  }
+  if (hasPreload && !fs.existsSync(path.join(shimSrcDir, 'model-catalog.js'))) {
+    throw new Error(`Missing model-catalog.js required by preload-shim.js in ${shimSrcDir}`)
   }
 
   for (const { dest, bytes } of pendingWrites) {
